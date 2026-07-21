@@ -75,6 +75,11 @@ feishu:
 日净值记录：
 
 ```bash
+# 手工单账户入口默认不覆盖；只有明确修订时才加 --overwrite
+./pm nav record --account lx --write --confirm --json
+./pm daily --account lx --write --confirm --json
+./pm nav record --account lx --write --confirm --overwrite --json
+
 # dry-run，默认取运行日前最近业务日
 ./pm daily-job --json
 
@@ -98,7 +103,7 @@ dry-run 不发消息。需要配置 `feishu.receipt.app_id`、
 `OM_FEISHU_BOT_USER_OPEN_ID`。通知失败会记录在返回值的 `receipt` 字段，
 不会覆盖已经完成的 holdings 同步结果。
 
-`daily-job` 是单账户和多账户的统一入口。未显式传 `--nav-date` 时，它会取运行日前最近业务日；周六任务会记录周五，周一通常会因周五已存在而幂等跳过。真实执行完成后会通过同一“mino”应用发送一条多账户 NAV 汇总回执；dry-run 不发送，通知失败不会覆盖 NAV 写入结果。
+`daily-job` 是单账户和多账户的统一入口。未显式传 `--nav-date` 时，它会取运行日前最近业务日。只有带受支持 `details.finality`、明确 `status=final` 且日期匹配的同日记录才会幂等返回 `skipped_existing_nav`；旧记录、手工记录或 finality 不匹配会阻断为 `existing_nav_not_final`，不会因“行已存在”而误判完成。真实执行完成后会通过同一“mino”应用发送一条多账户 NAV 汇总回执；dry-run 不发送，通知失败不会覆盖 NAV 写入结果。
 
 生产 installer 生成两组独立 timer：周一至周六 `08:10 Asia/Shanghai` 先同步 lx/sy Futu holdings，再单次执行 `daily-job --accounts lx,hb,sy`；周一至周五 `17:10` 只同步 lx/sy，不写 NAV。完整 Futu 同步位于外层调度脚本，不属于 `daily-job`。
 
@@ -128,9 +133,11 @@ HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`，且当前不带�
 
 ```bash
 python scripts/publish_daily_report.py --account lx
+# 如确实要随日报写 NAV：
+python scripts/publish_daily_report.py --account lx --write-nav --confirm
 ```
 
-它会优先调用服务端 `daily_report_bundle`，用同一个估值快照完成 NAV 写入、日报 payload 和 HTML 数据组装。`scripts/generate_daily_report_html.py` 只是 renderer，不负责拉数据。
+它会优先调用服务端 `daily_report_bundle`，用同一个估值快照完成 NAV 预览、日报 payload 和 HTML 数据组装；默认仍会写 HTML 静态产物，但不会写 `nav_history`。只有显式传 `--write-nav --confirm` 才持久化 NAV，且仍默认拒绝覆盖同日记录。`scripts/generate_daily_report_html.py` 只是 renderer，不负责拉数据。
 
 旧的日报公网域名已经失效。当前发布只保证生成本地静态产物：
 
