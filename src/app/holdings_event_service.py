@@ -9,15 +9,20 @@ from typing import Any, Dict, Optional
 
 from src import config
 
+from .bitable_event_contract import (
+    BITABLE_FILE_TYPE,
+    BITABLE_RECORD_CHANGED_EVENT_TYPE,
+    BITABLE_SUBSCRIPTION_EVENT_TYPE,
+    MAX_EVENT_ACTIONS,
+    MAX_EVENT_IDENTIFIER_LENGTH,
+    MAX_EVENT_PAYLOAD_BYTES,
+)
 
-HOLDINGS_EVENT_TYPE = "drive.file.bitable_record_changed_v1"
-HOLDINGS_SUBSCRIPTION_EVENT_TYPE = "bitable_record_changed_v1"
-HOLDINGS_FILE_TYPE = "bitable"
+HOLDINGS_EVENT_TYPE = BITABLE_RECORD_CHANGED_EVENT_TYPE
+HOLDINGS_SUBSCRIPTION_EVENT_TYPE = BITABLE_SUBSCRIPTION_EVENT_TYPE
+HOLDINGS_FILE_TYPE = BITABLE_FILE_TYPE
 ACTIONABLE_HOLDING_ACTIONS = frozenset({"record_added", "record_edited"})
 IGNORED_HOLDING_ACTIONS = frozenset({"record_deleted"})
-MAX_EVENT_PAYLOAD_BYTES = 1_000_000
-MAX_EVENT_ACTIONS = 500
-MAX_EVENT_IDENTIFIER_LENGTH = 256
 
 
 class HoldingEventTargetMismatch(ValueError):
