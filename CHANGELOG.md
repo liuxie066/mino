@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.41 - 2026-12-20
+
+- Require LX and SY for SQLite cutover parity and rehearsal while retaining HB history in integrity checks and recovery sets.
+- Accept missing daily PNL for LX or SY only for a proved trading-day gap, and missing annual PNL for SY only when the previous calendar year has no records. Require fresh dual-backend evidence and matching isolated rehearsal.
+- Include the Mino web login and read-only interface with responsive controls.
+
 ## 0.2.40 - 2026-12-19
 
 - Return cash flows from `GET /api/v1/cash-flows` in ascending Beijing business date order, then by record ID for the same day, so Feishu and SQLite return the same sequence.

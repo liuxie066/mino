@@ -277,15 +277,79 @@ def _trial(raw, trial, account, target):
     return item, model, inputs, output, history, baseline, projection
 
 
+def _annotation(account, field, target, history, baseline, projection, calendar,
+                daily_cash_flow, gap_cash_flow):
+    annotation = {
+        "account": account,
+        "target_date": target.isoformat(),
+        "baseline_date": baseline["date"],
+        "baseline": baseline,
+        "field": field,
+        "value": None,
+        "daily_cash_flow": daily_cash_flow,
+        "gap_cash_flow": gap_cash_flow,
+        "history_count": len(history),
+        "history_digest": hashlib.sha256(
+            json.dumps(projection, sort_keys=True).encode()
+        ).hexdigest(),
+    }
+    if field == "pnl":
+        missing, closed = [], []
+        day = _day(baseline["date"]) + timedelta(days=1)
+        while day < target:
+            explanation = calendar.explain(day)
+            state = explanation.get("business_day")
+            if type(state) is not bool:
+                raise ValueError(
+                    "intermediate calendar decision is unavailable"
+                )
+            if state:
+                missing.append(day.isoformat())
+            elif explanation.get("reason") in {
+                "weekend",
+                "holiday",
+                "all_markets_closed",
+            }:
+                closed.append(day.isoformat())
+            else:
+                raise ValueError(
+                    "intermediate closed-day evidence is unavailable"
+                )
+            day += timedelta(days=1)
+        annotation.update(
+            reason="history_gap" if missing else "normal_market_closure",
+            missing_business_dates=missing,
+            closed_dates=closed,
+        )
+    else:
+        annotation.update(
+            reason="missing_previous_calendar_year",
+            annual_baseline=None,
+            missing_baseline_year=target.year - 1,
+            period_start=f"{target.year}-01-01",
+            period_end=target.isoformat(),
+        )
+    return annotation
+
+
 def assess_nav_nulls(backends, accounts, target, calendar):
     """Return per-field permissions; never repair or replace a trial metric."""
+    return _assess_trials([backends["feishu"], backends["sqlite"]], accounts, target, calendar)
+
+
+def assess_rehearsal_nulls(raw, trial, accounts, target, calendar):
+    """Rebuild evidence on the isolated T0 copy for comparison with the dual trial."""
+    return _assess_trials([{"raw_b": raw, "trial": trial}], accounts, target, calendar)
+
+
+def _assess_trials(trials, accounts, target, calendar):
     target = _day(target)
     allowed = {account: set() for account in accounts}
     accepted, refused = [], []
     for account in accounts:
         try:
-            for name in ("feishu", "sqlite"):
-                raw = backends[name]["raw_b"]
+            for backend in trials:
+                raw = backend["raw_b"]
                 actual = [item.get("account") for item in raw.get("items", [])]
                 if (
                     len(actual) != len(accounts)
@@ -297,15 +361,15 @@ def assess_nav_nulls(backends, accounts, target, calendar):
                     )
             sides = [
                 _trial(
-                    backends[name]["raw_b"], backends[name]["trial"], account, target
+                    backend["raw_b"], backend["trial"], account, target
                 )
-                for name in ("feishu", "sqlite")
+                for backend in trials
             ]
             if all(side is None for side in sides):
                 continue
             if any(side is None for side in sides):
                 raise ValueError("actual model null state differs between backends")
-            if sides[0][6] != sides[1][6]:
+            if any(side[6] != sides[0][6] for side in sides[1:]):
                 raise ValueError("complete histories differ between backends")
         except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
             refused.append(
@@ -336,24 +400,6 @@ def assess_nav_nulls(backends, accounts, target, calendar):
                     raise ValueError(
                         "actual NAV model does not explicitly contain null"
                     )
-                annotation = {
-                    "account": account,
-                    "target_date": target.isoformat(),
-                    "baseline_date": baseline["date"],
-                    "baseline": baseline,
-                    "field": field,
-                    "value": None,
-                    "daily_cash_flow": canonical_decimal_text(
-                        NavCalculator.quantize_money(inputs["daily_cash_flow"])
-                    ),
-                    "gap_cash_flow": canonical_decimal_text(
-                        NavCalculator.quantize_money(inputs["gap_cash_flow"])
-                    ),
-                    "history_count": len(history),
-                    "history_digest": hashlib.sha256(
-                        json.dumps(sides[0][6], sort_keys=True).encode()
-                    ).hexdigest(),
-                }
                 if field == "pnl":
                     if any(
                         side[3].get("daily_appreciation", "missing") is not None
@@ -362,33 +408,6 @@ def assess_nav_nulls(backends, accounts, target, calendar):
                         raise ValueError(
                             "formal daily calculation did not produce explicit null"
                         )
-                    missing, closed = [], []
-                    day = _day(baseline["date"]) + timedelta(days=1)
-                    while day < target:
-                        explanation = calendar.explain(day)
-                        state = explanation.get("business_day")
-                        if type(state) is not bool:
-                            raise ValueError(
-                                "intermediate calendar decision is unavailable"
-                            )
-                        if state:
-                            missing.append(day.isoformat())
-                        elif explanation.get("reason") in {
-                            "weekend",
-                            "holiday",
-                            "all_markets_closed",
-                        }:
-                            closed.append(day.isoformat())
-                        else:
-                            raise ValueError(
-                                "intermediate closed-day evidence is unavailable"
-                            )
-                        day += timedelta(days=1)
-                    annotation.update(
-                        reason="history_gap" if missing else "normal_market_closure",
-                        missing_business_dates=missing,
-                        closed_dates=closed,
-                    )
                 else:
                     if any(
                         side[3].get("year_appreciation", "missing") is not None
@@ -403,13 +422,16 @@ def assess_nav_nulls(backends, accounts, target, calendar):
                         raise ValueError(
                             "formal annual rule did not produce explicit null"
                         )
-                    annotation.update(
-                        reason="missing_previous_calendar_year",
-                        annual_baseline=None,
-                        missing_baseline_year=target.year - 1,
-                        period_start=f"{target.year}-01-01",
-                        period_end=target.isoformat(),
-                    )
+                flows = [
+                    tuple(canonical_decimal_text(NavCalculator.quantize_money(side[2][key]))
+                          for key in ("daily_cash_flow", "gap_cash_flow"))
+                    for side in sides
+                ]
+                if len(set(flows)) != 1:
+                    raise ValueError("trial cash-flow bases differ")
+                annotation = _annotation(
+                    account, field, target, history, baseline, sides[0][6], calendar, *flows[0]
+                )
                 allowed[account].add(field)
                 accepted.append(annotation)
             except (
@@ -421,3 +443,47 @@ def assess_nav_nulls(backends, accounts, target, calendar):
             ) as exc:
                 refused.append({"account": account, "field": field, "reason": str(exc)})
     return allowed, accepted, refused
+
+
+def cutover_nulls_allowed(annotations, target_date):
+    """Business parity also permits ordinary closures and other configured accounts."""
+    if not isinstance(annotations, list):
+        return False
+    seen = set()
+    for row in annotations:
+        if not isinstance(row, dict) or row.get("target_date") != target_date or row.get("value", 0) is not None:
+            return False
+        account, field = row.get("account"), row.get("field")
+        if account not in ("lx", "sy"):
+            return False
+        if field == "pnl":
+            if row.get("reason") != "history_gap" or not row.get("missing_business_dates"):
+                return False
+        elif field != "ytd_pnl" or account != "sy" or row.get("reason") != "missing_previous_calendar_year":
+            return False
+        if (account, field) in seen:
+            return False
+        seen.add((account, field))
+    return True
+
+
+def verify_cutover_history(annotations, target_date, histories, calendar):
+    """Match the exact trial projection against a fresh, complete SQLite read."""
+    target = _day(target_date)
+    if not calendar.is_business_day(target):
+        raise ValueError("trial target is no longer a business day")
+    for row in annotations:
+        account = row["account"]
+        history = histories[account]
+        latest = NavHistoryIndex.find_latest_before(history, target)
+        baseline = _valid_reference(latest, account)
+        if row["field"] == "ytd_pnl" and any(nav.date.year == target.year - 1 for nav in history):
+            raise ValueError("previous calendar year contains NAV history")
+        expected = _annotation(
+            account, row["field"], target, history, baseline,
+            sorted((_project(nav) for nav in history), key=lambda item: item["date"]),
+            calendar, canonical_decimal_text(row["daily_cash_flow"]),
+            canonical_decimal_text(row["gap_cash_flow"]),
+        )
+        if json.dumps(expected, sort_keys=True) != json.dumps(row, sort_keys=True):
+            raise ValueError("current NAV evidence differs from the trial")

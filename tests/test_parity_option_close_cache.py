@@ -43,7 +43,7 @@ class CountingCloses:
         return rows
 
 
-def seed_options(tmp_path, monkeypatch):
+def seed_options(tmp_path, monkeypatch, *, include_options=True):
     data, effects, op, _, storage = _seed_complete_parity_env(tmp_path, monkeypatch)
     tables = storage.client.tables
     for rows in tables.values():
@@ -56,7 +56,7 @@ def seed_options(tmp_path, monkeypatch):
                     f = extra['fields']
                     f['dedup_key'] = _dedup(f['flow_date'], 'sy', f['broker'], f['amount'], f['currency'])
                 rows.append(extra)
-    symbols = [f"{('US.AAPL' if i % 2 else 'HK.TCH')}260220C{200000 + i}" for i in range(26)]
+    symbols = [f"{('US.AAPL' if i % 2 else 'HK.TCH')}260220C{200000 + i}" for i in range(26)] if include_options else []
     for account, codes in [('lx', symbols[:16]), ('sy', symbols[12:])]:
         for code in codes:
             tables['holdings'].append({'record_id': account + code.replace('.', '_'), 'fields': {

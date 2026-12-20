@@ -34,6 +34,10 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optio
 import unicodedata
 
 from src import config
+from src.maintenance.parity_nav_nulls import (
+    ParityNavTrial, assess_nav_nulls, assess_rehearsal_nulls,
+    cutover_nulls_allowed, verify_cutover_history,
+)
 from src.app.nav_account_scope import nav_accounts, resolve_nav_accounts
 from src.app.business_calendar_service import BusinessCalendarService
 from src.app.cash_flow_effect_service import CashFlowEffectService
@@ -118,7 +122,8 @@ ALL_FEISHU_TABLES: tuple[str, ...] = CORE_FEISHU_TABLES + OPTIONAL_FEISHU_TABLES
 
 EXPORT_MANIFEST_VERSION = "pm.feishu_export.v1"
 CUTOVER_BASELINE_VERSION = "pm.cutover_baseline.v1"
-SHADOW_BINDING_VERSION = "pm.shadow_effects_binding.v1"
+SHADOW_BINDING_VERSION = "pm.shadow_effects_binding.v3"
+_CUTOVER_ACCOUNTS = ("lx", "sy")
 _PLAIN_DECIMAL_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 _GROUPED_DECIMAL_RE = re.compile(r"^[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?$")
 
@@ -3594,10 +3599,25 @@ def _compute_portfolio_effects_input_digests(sqlite_path: Path) -> Dict[str, str
         conn.close()
 
 
-def _sqlite_account_ids(path: Path) -> list[str]:
+def _cutover_accounts_match(accounts: Any) -> bool:
+    return (
+        isinstance(accounts, list)
+        and len(accounts) == len(_CUTOVER_ACCOUNTS)
+        and all(account in accounts for account in _CUTOVER_ACCOUNTS)
+    )
+
+
+def _cutover_storage_matches(path: Path) -> bool:
+    # HB may remain in the physical archive. No other extra account is exempt.
     conn = _open_readonly(path)
     try:
-        return [str(r[0]) for r in conn.execute("SELECT account_id FROM accounts ORDER BY account_id")]
+        rows = conn.execute(
+            "SELECT account_id, status, nav_enabled FROM accounts WHERE account_id <> 'hb'"
+        ).fetchall()
+        return (
+            _cutover_accounts_match([row["account_id"] for row in rows])
+            and all(row["status"] == "active" and row["nav_enabled"] == 1 for row in rows)
+        )
     finally:
         conn.close()
 
@@ -3926,7 +3946,7 @@ def run_shadow_workflow_parity(
             binding_payload = {
                 "binding_version": SHADOW_BINDING_VERSION,
                 "business_accounts": target_accounts,
-                "complete_account_scope": not _l2_pending and set(target_accounts) == set(_sqlite_account_ids(resolved_sqlite)),
+                "complete_account_scope": False,
                 "l2_verification_pending": _l2_pending,
                 "portfolio_database_id": seed_portfolio_digests["portfolio_database_id"],
                 "import_manifest_sha256": seed_portfolio_digests["import_manifest_sha256"],
@@ -4706,6 +4726,12 @@ class _IsolatedParityFutuSyncService:
         }
 
 
+_REQUIRED_NAV_METRICS = (
+    "total_value", "nav", "shares", "share_change", "mtd_nav_change", "ytd_nav_change",
+    "pnl", "mtd_pnl", "ytd_pnl", "snapshot_plan_digest",
+)
+
+
 def _extract_nav_metrics_for_parity(item: Mapping[str, Any]) -> Dict[str, Any]:
     """Extract comparable calculated NAV fields + snapshot_plan_digest from a daily-job item."""
     nav_result = item.get("nav_result") if isinstance(item.get("nav_result"), Mapping) else {}
@@ -4871,7 +4897,6 @@ def verify_l2_parity(
     futu_sync_service_factory: Optional[Callable[[Any, str], Any]] = None,
 ) -> Dict[str, Any]:
     """Phase 2 L2: Isolated 13-route OM V1 HTTP parity + dual-scenario daily-job dry-run parity."""
-    from src.maintenance.parity_nav_nulls import ParityNavTrial, assess_nav_nulls
 
     target_accounts = resolve_nav_accounts(accounts)
     from fastapi.testclient import TestClient
@@ -5612,7 +5637,7 @@ def verify_l2_parity(
                     "reason": "account did not calculate non-skipped NAV successfully",
                     "item": item,
                 })
-            elif any(item.get(m) is None and m not in null_permissions.get(item.get("account"), set()) for m in ("total_value", "nav", "shares", "share_change", "mtd_nav_change", "ytd_nav_change", "pnl", "mtd_pnl", "ytd_pnl", "snapshot_plan_digest")):
+            elif any(item.get(m) is None and m not in null_permissions.get(item.get("account"), set()) for m in _REQUIRED_NAV_METRICS):
                 nav_diffs.append({
                     "scenario": "scenario_b_calculable_day",
                     "backend": label,
@@ -5651,7 +5676,40 @@ def verify_l2_parity(
     }
 
 
-def _bind_combined_shadow_result(path: Path, *, eligible: bool, null_exceptions: list) -> None:
+def _nav_trial_digest(binding, fields):
+    """Commit the observed null set to this trial and the underlying import."""
+    return _sha256_canonical({
+        "portfolio": binding["portfolio_database_id"],
+        "import": binding["import_manifest_sha256"],
+        "cash_flows": binding["cash_flow_digest"],
+        "date": binding["calculable_nav_date"],
+        "observed_nulls": fields,
+        "evidence": binding["nav_null_exceptions"],
+    })
+
+
+def _trial_null_fields(l2):
+    """Require the two actual scenario B outputs to match the proof exactly."""
+    target = l2["calculable_nav_date"]
+    if date.fromisoformat(target).isoformat() != target:
+        raise ValueError("invalid trial date")
+    fields = sorted([row["account"], row["field"]] for row in l2["nav_null_exceptions"])
+    for backend in ("feishu", "sqlite"):
+        items = l2["nav_scenarios"][backend]["scenario_b_calculable_day"]["items"]
+        if not _cutover_accounts_match([item["account"] for item in items]):
+            raise ValueError("incomplete trial accounts")
+        actual = []
+        for item in items:
+            if item["date"] != target or item["status"] != "dry_run" or item["success"] is not True:
+                raise ValueError("invalid trial result")
+            actual.extend([item["account"], field] for field in _REQUIRED_NAV_METRICS if item[field] is None)
+        if sorted(actual) != fields:
+            raise ValueError("unmatched trial nulls")
+    return fields
+
+
+def _bind_combined_shadow_result(path: Path, *, eligible: bool, null_exceptions: list,
+                                 target_date, null_fields) -> None:
     conn = sqlite3.connect(path)
     try:
         with conn:
@@ -5660,8 +5718,17 @@ def _bind_combined_shadow_result(path: Path, *, eligible: bool, null_exceptions:
             if hashlib.sha256(raw.encode()).hexdigest() != meta["shadow_binding_sha256"]:
                 raise MigrationError("shadow binding changed before L2 completion", code="STALE_SHADOW_EFFECTS_DB")
             binding = json.loads(raw)
+            if (
+                meta.get("shadow_scan_binding_version") != SHADOW_BINDING_VERSION
+                or binding.get("binding_version") != SHADOW_BINDING_VERSION
+                or binding.get("l2_verification_pending") is not True
+                or binding.get("complete_account_scope") is not False
+            ):
+                raise MigrationError("expected pending L2 binding", code="STALE_SHADOW_EFFECTS_DB")
             binding.update(complete_account_scope=eligible, l2_verification_pending=False,
-                           nav_null_exceptions=null_exceptions)
+                           nav_null_exceptions=null_exceptions, calculable_nav_date=target_date)
+            if eligible:
+                binding["nav_trial_sha256"] = _nav_trial_digest(binding, null_fields)
             serialized = _canonical_json(binding)
             conn.executemany("UPDATE effect_meta SET value=? WHERE key=?", [
                 (serialized, "shadow_binding_json"),
@@ -5772,19 +5839,31 @@ def run_parity_check(
     if include_l2:
         all_ok = all_ok and (result["l2"] is not None and bool(result["l2"]["ok"]))
 
-    null_exceptions = (result.get("l2") or {}).get("nav_null_exceptions", [])
-    null_refusals = (result.get("l2") or {}).get("nav_null_refusals", [])
+    l2 = result.get("l2") or {}
+    null_exceptions = l2.get("nav_null_exceptions", [])
+    target_date = l2.get("calculable_nav_date")
     business_complete = business_requested and set(resolved_accounts) == set(nav_accounts())
-    full_storage_scope = set(resolved_accounts) == set(_sqlite_account_ids(Path(sqlite_path)))
-    if mode == "full_parity":
-        mode = ("full_parity" if full_storage_scope else "business_parity") if business_complete else "partial_diagnostic"
-    if (null_exceptions or null_refusals) and mode == "full_parity":
-        mode = "business_parity"
+    cutover_scope = (
+        business_complete
+        and _cutover_accounts_match(resolved_accounts)
+        and _cutover_storage_matches(Path(sqlite_path))
+    )
+    null_fields = None
+    if (cutover_scope and include_shadow and include_l2 and all_ok
+            and l2.get("nav_null_refusals") == []
+            and cutover_nulls_allowed(null_exceptions, target_date)):
+        try:
+            null_fields = _trial_null_fields(l2)
+        except (KeyError, ValueError, TypeError):
+            pass  # Incomplete scenario evidence can never authorize cutover.
+    eligible = null_fields is not None
+    if mode == "full_parity" and not eligible:
+        mode = "business_parity" if business_complete else "partial_diagnostic"
     if include_l2 and result.get("shadow") and result["shadow"].get("shadow_effects_path"):
         _bind_combined_shadow_result(
             Path(result["shadow"]["shadow_effects_path"]),
-            eligible=bool(all_ok and full_storage_scope and business_complete and not null_exceptions),
-            null_exceptions=null_exceptions,
+            eligible=eligible,
+            null_exceptions=null_exceptions, target_date=target_date, null_fields=null_fields,
         )
     result["accounts"] = resolved_accounts
     result["mode"] = mode
@@ -5796,17 +5875,7 @@ def run_parity_check(
         "complete_business_parity": bool(business_complete and include_shadow and include_l2),
         "shadow": result["shadow"] is not None,
         "l2": result["l2"] is not None,
-        "complete_cutover_parity": bool(
-            not null_exceptions
-            and not null_refusals
-            and full_storage_scope
-            and business_complete
-            and from_export_dir is None
-            and include_shadow
-            and include_l2
-            and result["shadow"] is not None
-            and result["l2"] is not None
-        ),
+        "complete_cutover_parity": eligible,
     }
     result["shadow_effects_path"] = (
         result["shadow"].get("shadow_effects_path")
@@ -5946,12 +6015,14 @@ def _run_isolated_live_effects_rescan(
         ):
             sqlite_storage = SqliteStorage(db_path=iso_portfolio, data_dir=iso_dir)
             iso_store = CashFlowEffectStore(iso_eff, data_dir=iso_dir)
-            CashFlowEffectService(
-                storage=sqlite_storage,
-                store=iso_store,
-                calendar=frozen_calendar,
-                futu_provider_factory=_forbid_futu_provider,
-            ).scan(enqueue_receipts=False)
+            inputs = _shadow_scan_inputs(sqlite_storage, iso_eff, _CUTOVER_ACCOUNTS)
+            for account in _CUTOVER_ACCOUNTS:
+                CashFlowEffectService(
+                    storage=_ShadowScanInputStorage(sqlite_storage, inputs[account]),
+                    store=iso_store,
+                    calendar=frozen_calendar,
+                    futu_provider_factory=_forbid_futu_provider,
+                ).scan(account=account, enqueue_receipts=False)
 
         return _read_effects_snapshot(iso_eff)
 
@@ -5962,6 +6033,8 @@ def _verify_shadow_binding(
     shadow_chains: Mapping[tuple[str, str], List[Dict[str, Any]]],
     live_effects_database_id: str,
     live_portfolio_digests: Optional[Mapping[str, str]] = None,
+    live_portfolio_path: Optional[Path] = None,
+    calendar=None,
 ) -> Dict[str, Any]:
     """Verify shadow effects DB provenance binding against live effects & portfolio DB (closes R01)."""
     conn = _open_readonly(shadow_path)
@@ -6006,9 +6079,28 @@ def _verify_shadow_binding(
             code="STALE_SHADOW_EFFECTS_DB",
         ) from exc
 
-    if binding.get("complete_account_scope") is False:
+    target = binding.get("calculable_nav_date")
+    try:
+        valid_date = isinstance(target, str) and date.fromisoformat(target).isoformat() == target
+    except ValueError:
+        valid_date = False
+    annotations = binding.get("nav_null_exceptions")
+    if (
+        binding.get("binding_version") != SHADOW_BINDING_VERSION
+        or binding.get("complete_account_scope") is not True
+        or binding.get("l2_verification_pending") is not False
+        or not valid_date
+        or not cutover_nulls_allowed(annotations, target)
+        or not all(binding.get(key) for key in ("portfolio_database_id", "import_manifest_sha256", "cash_flow_digest"))
+        or binding.get("nav_trial_sha256") != _nav_trial_digest(
+            binding, sorted([r["account"], r["field"]] for r in annotations)
+        )
+        or (annotations and (live_portfolio_path is None or live_portfolio_digests is None))
+        or not _cutover_accounts_match(binding.get("business_accounts"))
+        or not _cutover_accounts_match(nav_accounts())
+    ):
         raise MigrationError(
-            "business-scoped shadow is not full-storage cutover evidence",
+            "cutover requires complete LX/SY parity with verifiable NAV evidence",
             code="SCOPED_SHADOW_NOT_CUTOVER_READY",
         )
     mismatches: Dict[str, Dict[str, Any]] = {}
@@ -6043,6 +6135,22 @@ def _verify_shadow_binding(
             code="STALE_SHADOW_EFFECTS_DB",
             details={"mismatches": mismatches},
         )
+    if annotations:
+        from src.storage.sqlite.repositories.nav_history import _row_to_nav
+
+        conn = _open_readonly(live_portfolio_path)
+        try:
+            histories = {
+                account: [_row_to_nav(row, scoped_account=account) for row in conn.execute(
+                    "SELECT * FROM nav_history WHERE account=? ORDER BY date", (account,)
+                )]
+                for account in {item["account"] for item in annotations}
+            }
+            verify_cutover_history(annotations, target, histories, _freeze_parity_calendar(calendar))
+        except (ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as exc:
+            raise MigrationError("cannot confirm live NAV history", code="STALE_SHADOW_EFFECTS_DB") from exc
+        finally:
+            conn.close()
     return binding
 
 
@@ -6136,6 +6244,11 @@ def check_effects_scan_lag(
             if live_data_dir is not None
             else resolved_portfolio.parent
         )
+        if not _cutover_storage_matches(resolved_portfolio):
+            raise MigrationError(
+                "cutover requires LX and SY with only optional HB history",
+                code="SCOPED_SHADOW_NOT_CUTOVER_READY",
+            )
         live_portfolio_digests = _compute_portfolio_effects_input_digests(resolved_portfolio)
         live_rescan_chains = _run_isolated_live_effects_rescan(
             live_portfolio_db_path=resolved_portfolio,
@@ -6176,7 +6289,7 @@ def check_effects_scan_lag(
         shadow_path,
         shadow_chains=shadow_chains,
         live_effects_database_id=str(live_effects_meta["database_id"]),
-        live_portfolio_digests=live_portfolio_digests,
+        live_portfolio_digests=live_portfolio_digests, live_portfolio_path=resolved_portfolio, calendar=calendar,
     )
     if live_rescan_chains is not None and _effects_chains_digest(
         live_rescan_chains,
@@ -6511,6 +6624,7 @@ def run_t0_isolated_rehearsal(
     calendar: Optional[BusinessCalendarService] = None,
     force_non_business_day: bool = True,
     post_copy_hook: Optional[Callable[[Path], None]] = None,
+    shadow_binding: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run T0 business rehearsal (daily-job dry-run) strictly on an isolated copy of recovery_set.
 
@@ -6565,18 +6679,30 @@ def run_t0_isolated_rehearsal(
                     root=iso_dir / "nav_valuation_evidence"
                 ),
             )
-            job_result = job.run(
-                accounts=target_accounts,
-                nav_date=nav_date,
-                dry_run=True,
-                confirm=False,
-                force_non_business_day=force_non_business_day,
-            )
+            with ParityNavTrial(portfolio) as trial:
+                job_result = job.run(
+                    accounts=target_accounts,
+                    nav_date=nav_date,
+                    dry_run=True,
+                    confirm=False,
+                    force_non_business_day=force_non_business_day,
+                )
 
     items = list(job_result.get("items") or [])
     calculated_accounts: List[str] = []
     skipped_accounts: List[str] = []
     issues: List[Dict[str, Any]] = []
+
+    permissions = {}
+    if shadow_binding is not None:
+        target = shadow_binding["calculable_nav_date"]
+        permissions, observed, refusals = assess_rehearsal_nulls(
+            job_result, trial, target_accounts, target, _freeze_parity_calendar(calendar)
+        )
+        expected = shadow_binding["nav_null_exceptions"]
+        if (refusals or not cutover_nulls_allowed(observed, target)
+                or sorted(map(_canonical_json, observed)) != sorted(map(_canonical_json, expected))):
+            issues.append({"reason": "nav_trial_evidence_mismatch", "refusals": refusals})
 
     if job_result.get("success") is not True:
         issues.append({
@@ -6619,8 +6745,8 @@ def run_t0_isolated_rehearsal(
             continue
         metrics = _extract_nav_metrics_for_parity(item)
         missing_metrics = [
-            m for m in ("total_value", "nav", "shares", "snapshot_plan_digest")
-            if metrics.get(m) is None
+            m for m in _REQUIRED_NAV_METRICS
+            if metrics.get(m) is None and m not in permissions.get(acc, set())
         ]
         if missing_metrics:
             issues.append({
@@ -6727,6 +6853,11 @@ def prepare_cutover_baseline(
             "cutover-baseline requires rehearsal_accounts for mandatory isolated T0 rehearsal (v7 §6.5)",
             code="MISSING_REHEARSAL_ACCOUNTS",
         )
+    if not _cutover_accounts_match(target_rehearsal_accounts):
+        raise MigrationError(
+            "cutover rehearsal requires both LX and SY only",
+            code="INVALID_REHEARSAL_ACCOUNTS",
+        )
     if rehearsal_nav_date is not None and str(rehearsal_nav_date).strip() != "auto":
         rehearsal_nav_date = _validate_iso_date_arg(
             str(rehearsal_nav_date),
@@ -6803,6 +6934,7 @@ def prepare_cutover_baseline(
             rehearsal_result = run_t0_isolated_rehearsal(
                 baseline_path=resolved_baseline,
                 accounts=target_rehearsal_accounts,
+                shadow_binding=lag_check["shadow_binding"],
                 nav_date=rehearsal_nav_date,
                 price_fetcher=price_fetcher,
                 calendar=frozen_calendar,
