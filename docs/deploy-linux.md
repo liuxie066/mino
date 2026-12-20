@@ -566,3 +566,44 @@ whole NAV group if either sync fails; resume uses already confirmed captures.
 is retained and queryable. Custom deployments must explicitly configure their
 business account scope. This code change does not modify installed schedules or
 activate a new release; those require a separately authorized upgrade.
+
+## 可选只读 Web 服务
+
+`portfolio-web.service` 默认只生成 unit，不启用。先在 `config.yaml` 配置嵌套
+`web:`（配置规则见 `src/web/config.py`），例如：
+
+```yaml
+web:
+  listen_host: 127.0.0.1
+  port: 8767
+  allowed_cidrs: [127.0.0.1/32, '::1/128']
+  state_dir: /var/lib/portfolio-management-web
+  visible_accounts: [lx, sy]
+  default_account: lx
+```
+
+在已发布版本的安装目录，配置 `web:` 后先由 root 准备状态目录，再以服务用户
+和相同配置/环境初始化认证，最后显式启用。三步顺序不可省略：
+
+```bash
+sudo scripts/install.sh --apply
+sudo -u "${PM_RUN_USER}" pm web auth init
+sudo scripts/install.sh --apply --enable-web-service
+```
+
+若使用自定义安装目录或配置路径，三步须保持相同的 `--dir` 和
+`PORTFOLIO_CONFIG_FILE`/环境文件绑定。也支持仅在环境文件配置 `PM_WEB_*`；
+例行 `--apply` 会严格校验并保留这些设置。
+
+安装器按需准备 `web.state_dir`（服务用户属主、`0700`），不生成密码。
+启用前要求 `auth/` 为 `0700`、`auth/auth.sqlite3` 为 `0600` 常规单链文件，
+两者均属于服务用户；状态目录、认证目录和认证库均不得为 symlink。
+单独启用 Web 不运行飞书凭据预检，也不向 Web 配置 `LoadCredentialEncrypted`。
+Web 内存软/硬限制为 `MemoryHigh=96M`、`MemoryMax=160M`。
+`ProtectHome` 按代码读取路径和状态/三库 WAL-shm 目录动态设定；
+`ReadWritePaths` 只开放这些目录，业务库通过 SQLite `mode=ro` 和 `query_only=ON` 保持只读。
+
+受控 `release_upgrade` 会将升级前 active 的 Web 与必选服务一起停服、切换、启动及验收，
+失败时一同回滚；未安装或 inactive 的 Web 不会被自动启动。
+T0 切库必须将 Web 纳入停服清单，在 `cutover-baseline` 至 `verify-t0` 之间保持停止，
+进入 T1 并验证完成后再启动，详见 [迁移步骤](migrations.md#phase-3-short-maintenance-window-cutover-t0)。

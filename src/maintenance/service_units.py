@@ -20,6 +20,9 @@ QUALITY_LOCK_FILE = "/var/lock/portfolio-management-quality.lock"
 RECEIPT_LOCK_FILE = "/var/lock/portfolio-management-receipts.lock"
 SQLITE_BACKUP_LOCK_FILE = "/var/lock/portfolio-management-sqlite-backup.lock"
 
+WEB_SERVICE_NAME = "portfolio-web.service"
+OPTIONAL_SERVICES = (WEB_SERVICE_NAME,)
+
 SERVICES = (API_SERVICE_NAME, HOLDINGS_EVENT_SERVICE_NAME)
 TIMERS = (
     TIMER_NAME,

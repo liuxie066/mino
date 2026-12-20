@@ -155,9 +155,15 @@ def _show(unit):
         raise ValueError("required installed PM unit is unavailable")
     execution = result.pop("ExecStart", "")
     result["ExecStartSha256"] = hashlib.sha256(execution.encode()).hexdigest()
-    if unit in units.SERVICES:
+    _check_entrypoint(unit, result)
+    return result
+
+
+def _check_entrypoint(unit, result):
+    if unit in (*units.SERVICES, *units.OPTIONAL_SERVICES):
         root = result.get("WorkingDirectory", "")
-        script = "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/pm.py"
+        script = ("scripts/serve_web.py" if unit == units.WEB_SERVICE_NAME else
+                  "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/pm.py")
         # The installed listener uses the pm launcher, which execs Python.
         # Bind the actual running entry rather than requiring a different unit.
         pid = result.get("MainPID", "0")
@@ -167,7 +173,6 @@ def _show(unit):
                 raw = source.read(65537)
             expected = [str(Path(root) / ".venv/bin/python").encode(), str(Path(root) / script).encode()]
             result["StableEntrypoint"] = len(raw) <= 65536 and raw.endswith(b"\0") and raw.split(b"\0")[:2] == expected
-    return result
 
 
 def _show_optional(unit):
@@ -187,6 +192,8 @@ def _show_optional(unit):
     execution = result.pop("ExecStart", "")
     result["ExecStartSha256"] = hashlib.sha256(execution.encode()).hexdigest()
     result["installed"] = True
+    if result["ActiveState"] == "active":
+        _check_entrypoint(unit, result)
     return result
 
 
@@ -322,14 +329,21 @@ def _snapshot(current_link, release_dir, config_dir, runtime_dir):
         raise ValueError("target must be a newer prepared direct release sibling")
     prepared = _prepared(release_dir)
     states = {unit: _show(unit) for unit in (*units.TIMERS, *units.SERVICES, *units.JOBS)}
-    for unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS):
+    for unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS, *units.OPTIONAL_SERVICES):
         states[unit] = _show_optional(unit)
     for unit in (*units.SERVICES, *units.JOBS):
         if states[unit].get("WorkingDirectory") != str(current_link):
             raise ValueError("PM services must already bind the stable link")
-    for unit in units.OPTIONAL_JOBS:
+    for unit in (*units.OPTIONAL_JOBS, *units.OPTIONAL_SERVICES):
         if states[unit].get("installed") and states[unit].get("WorkingDirectory") != str(current_link):
             raise ValueError("PM services must already bind the stable link")
+    for unit in units.OPTIONAL_SERVICES:
+        info = states[unit]
+        if info.get("installed") and info.get("ActiveState") in BUSY:
+            if (info.get("ActiveState") != "active" or info.get("SubState") != "running"
+                    or not info.get("StableEntrypoint")
+                    or (_PROC_ROOT / info["MainPID"] / "cwd").resolve(strict=True) != previous):
+                raise ValueError("optional PM worker must execute the stable release entry point and cwd")
     if not all(states[unit].get("StableEntrypoint") for unit in units.SERVICES):
         raise ValueError("PM workers must execute the stable release entry points")
     _instance_binding(current_link, config_dir, runtime_dir, states)
@@ -353,12 +367,12 @@ def _preflight():
     return {"ok": True, "invocation_id": next(iter(invocations)), "command_pids": sorted(pids)}
 
 
-def _accept(target):
+def _accept(target, active_optional_services=()):
     deadline = time.monotonic() + 10
     identity_ready = False
     while time.monotonic() < deadline:
         try:
-            states = {unit: _show(unit) for unit in units.SERVICES}
+            states = {unit: _show(unit) for unit in (*units.SERVICES, *active_optional_services)}
             identity_ready = all(
                 info.get("ActiveState") == "active" and info.get("SubState") == "running"
                 and info.get("StableEntrypoint")
@@ -448,6 +462,12 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
         installed_optional_timers = [
             u for u in units.OPTIONAL_TIMERS if plan["units"][u].get("installed")
         ]
+        active_optional_services = [
+            u for u in units.OPTIONAL_SERVICES
+            if plan["units"][u].get("installed") and plan["units"][u]["ActiveState"] == "active"
+        ]
+        managed_services = [*units.SERVICES, *active_optional_services]
+        out["active_optional_services"] = active_optional_services
         managed_timers = [*units.TIMERS, *installed_optional_timers]
         active_timers = [u for u in managed_timers if plan["units"][u]["ActiveState"] == "active"]
         paused = stopped = switched = False
@@ -471,13 +491,18 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
                 raise ValueError("configuration/current release changed")
             _prepared(release_dir)
             _run([str(release_dir / ".venv/bin/python"), "-I", "-m", "pip", "check"])
+            if any(
+                _show_optional(unit)["ActiveState"] in BUSY
+                for unit in units.OPTIONAL_SERVICES if unit not in active_optional_services
+            ):
+                raise RuntimeError("unmanaged optional PM service became busy")
             stopped = True
-            _run(["systemctl", "stop", *units.SERVICES])
+            _run(["systemctl", "stop", *managed_services])
             _switch(current_link, release_dir)
             switched = True
             out["preflight"] = _preflight()
-            _run(["systemctl", "start", *units.SERVICES])
-            out["acceptance"] = _accept(release_dir)
+            _run(["systemctl", "start", *managed_services])
+            out["acceptance"] = _accept(release_dir, active_optional_services)
             if _configuration(config_dir) != plan["configuration"]:
                 raise ValueError("production configuration changed during activation")
             out.update(success=True, status="upgraded", changed=True)
@@ -487,14 +512,14 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
             out.update(success=False, status="activation_failed", error=type(exc).__name__)
             if stopped:
                 try:
-                    _run(["systemctl", "stop", *units.SERVICES])
+                    _run(["systemctl", "stop", *managed_services])
                     if current_link.resolve() == release_dir:
                         _switch(current_link, previous)
                     if current_link.resolve() != previous:
                         raise RuntimeError("current link changed outside this transition")
                     out["rollback_preflight"] = _preflight()
-                    _run(["systemctl", "start", *units.SERVICES])
-                    out["rollback_acceptance"] = _accept(previous)
+                    _run(["systemctl", "start", *managed_services])
+                    out["rollback_acceptance"] = _accept(previous, active_optional_services)
                     out.update(status="activation_failed_restored", changed=False)
                 except Exception as rollback:  # noqa: BLE001 -- preserve failed compensation evidence
                     out.update(status="rollback_failed", rollback_error=type(rollback).__name__, changed=switched)
