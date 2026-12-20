@@ -2,30 +2,60 @@
 {% block title %}Mino · 个人投资工作台{% endblock %}
 {% block page_id %}workspace{% endblock %}
 {% block body %}
-  <div class="workspace-app">
-    <header class="topbar">
-      <div class="topbar-left">
-        <div class="brand-inline">
-          <span class="brand-mark brand-mark-sm" aria-hidden="true"></span>
-          <span class="brand-wordmark">Mino</span>
+  <div class="mino-workspace">
+    <aside class="sidebar">
+      <a class="brand-inline" href="/" aria-label="Mino 总览"><span class="brand-mark brand-mark-sm" aria-hidden="true"></span><span class="brand-wordmark">Mino</span></a>
+      <nav id="workspace-nav" aria-label="组合管理"><p class="nav-label">组合管理</p></nav>
+      <div class="account-settings">
+        <button class="btn-secondary" id="account-menu-btn" aria-expanded="false" aria-controls="account-menu">账号设置 · <span id="current-username">{{ account_user }}</span></button>
+        <div id="account-menu" class="account-menu" hidden>
+          <p>登录账号 · {{ account_user }}</p>
+          <button id="workspace-theme-toggle">深色模式</button>
+          <button id="open-password-btn">修改密码</button>
+          <button id="logout-btn">退出登录</button>
         </div>
       </div>
-
-      <div class="topbar-right" role="group" aria-label="账号设置">
-        <span class="user-pill" role="group" aria-label="登录账号" id="current-username" title="{{ account_user }}">{{ account_user }}</span>
-        <button type="button" class="btn-secondary" id="workspace-theme-toggle">深色模式</button>
-        <button type="button" class="btn-secondary" id="open-password-btn">修改密码</button>
-        <button type="button" class="btn-secondary btn-danger-ghost" id="logout-btn">退出登录</button>
-      </div>
-    </header>
-
-    <main class="workspace-main">
-      <section class="shell-card" aria-labelledby="shell-title">
-        <h1 class="shell-title" id="shell-title">欢迎使用 Mino</h1>
-        <p class="shell-desc">投资组合功能暂未开放。你可以在这里修改密码或切换外观。</p>
+    </aside>
+    <main class="business-main">
+      <header class="portfolio-context">
+        <div><label for="investment-account">投资账户</label><select id="investment-account" aria-label="投资账户"></select></div>
+        <div class="context-times"><span id="snapshot-time">快照时间 —</span><span id="sync-time">富途最近同步 —</span></div>
+        <button class="quality-badge" id="quality-btn" aria-expanded="false" aria-controls="quality-popover">质量待核实</button>
+        <section id="quality-popover" class="quality-popover" aria-label="数据质量" hidden></section>
+      </header>
+      <p id="business-notice" role="alert" hidden></p>
+      <p id="refresh-notice" class="subtle-notice" role="status" hidden></p>
+      <section id="overview-view" aria-labelledby="overview-title">
+        <h1 id="overview-title">总览</h1>
+        <p id="overview-update" class="subtle-notice" role="status" hidden></p>
+        <div id="kpi-grid" class="kpi-grid"></div>
+        <section class="business-card chart-card">
+          <div class="section-head"><h2>组合走势</h2><button class="btn-secondary" id="history-btn">历史明细</button></div>
+          <div class="chart-controls"><div id="chart-metrics" class="segmented" aria-label="走势指标"></div><div id="chart-ranges" class="segmented" aria-label="走势区间"></div></div>
+          <p id="chart-readout" class="muted" aria-live="polite">—</p>
+          <svg id="nav-chart" viewBox="0 0 900 260" role="img" aria-label="投资账户历史走势"></svg>
+          <p id="chart-note" class="muted"></p>
+        </section>
+        <div class="allocation-grid"><section class="business-card"><h2>资产分布</h2><div id="category-allocation"></div></section><section class="business-card"><h2>券商分布</h2><div id="broker-allocation"></div></section></div>
+      </section>
+      <section id="holdings-view" aria-labelledby="holdings-title" hidden>
+        <h1 id="holdings-title">持仓快照</h1>
+        <div class="toolbar"><label>快照日期 <select id="snapshot-select"></select></label><button class="btn-secondary" id="latest-snapshot-btn">回到最新</button><button class="btn-secondary" id="holdings-mode-btn" aria-pressed="false">合并视图</button><label>类别 <select id="category-filter"><option value="">全部类别</option><option value="equity">股票</option><option value="fund">基金</option><option value="option">期权</option><option value="cash_and_mmf">现金及货基</option><option value="pending_asset">在途资产</option><option value="other">其他</option></select></label><label>搜索 <input id="holdings-search" type="search" placeholder="名称或代码"></label></div>
+        <p id="holdings-context" class="muted"></p><p id="historical-notice" class="subtle-notice" hidden></p><p id="holdings-update" class="subtle-notice" hidden></p>
+        <div class="business-card table-scroll"><table id="holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>资产区域</th><th>数量</th><th>单价 / 币种</th><th>平均成本</th><th>市值 CNY</th><th>占比</th></tr></thead><tbody></tbody></table></div>
+      </section>
+      <section id="cash-view" aria-labelledby="cash-title" hidden>
+        <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <select id="cash-year"></select></label><label>类型 <select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select></label></div>
+        <p id="cash-summary" class="muted"></p><div class="business-card table-scroll"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>类型</th><th>金额 / 币种</th><th>汇率</th><th>折合 CNY</th><th>说明</th></tr></thead><tbody></tbody></table></div>
       </section>
     </main>
   </div>
+  <dialog id="history-dialog" class="history-drawer" aria-labelledby="history-title">
+    <div class="section-head"><button id="history-close" class="btn-secondary">返回</button><h2 id="history-title">历史净值明细</h2></div>
+    <p class="muted">缺值以 — 展示；点击日期可查看当日持仓快照。</p>
+    <div class="table-scroll"><table id="history-table"><thead><tr><th>日期</th><th>总资产</th><th>单位净值</th><th>份额</th><th>当日盈亏</th><th>现金流</th><th>本月收益率</th><th>本月盈亏</th><th>今年收益率</th><th>今年盈亏</th><th>股票占比</th><th>现金占比</th><th>确认状态</th></tr></thead><tbody></tbody></table></div>
+    <button class="btn-secondary" id="history-expand">展开全部</button>
+  </dialog>
 
   <dialog id="password-dialog" class="modal-dialog" aria-labelledby="pw-dialog-title" aria-describedby="pw-dialog-description">
     <div class="modal-head">

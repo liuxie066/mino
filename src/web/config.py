@@ -69,6 +69,11 @@ class WebSettings:
     visible_accounts: tuple[str, ...]
     default_account: str
     rate_limit: RateLimitConfig
+    operation_state_db_path: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.operation_state_db_path is None:
+            object.__setattr__(self, "operation_state_db_path", self.data_dir / "pm_operation_state.sqlite3")
 
 
 def _default_repo_root() -> Path:
@@ -301,6 +306,8 @@ def load_web_settings(
         data_dir=data_dir,
         sqlite_db_path=sqlite_db_path,
         effects_db_path=effects_db_path,
+        operation_state_db_path=_resolve_path(env["PM_OPERATION_STATE_DB_PATH"], repo_root=root)
+        if env.get("PM_OPERATION_STATE_DB_PATH") else data_dir / "pm_operation_state.sqlite3",
         session_ttl_seconds=session_ttl_seconds,
         visible_accounts=visible_accounts,
         default_account=default_account,
