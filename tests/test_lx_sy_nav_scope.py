@@ -88,7 +88,7 @@ def test_two_account_full_parity_rounds_restore_keep_hb(tmp_path, monkeypatch):
         assert storage.client.tables == before
         with sqlite3.connect(path) as conn:
             assert conn.execute("SELECT count(*) FROM nav_history WHERE account='hb'").fetchone()[0] > 0
-        assert result['coverage']['complete_cutover_parity'] is False
+        assert result['coverage']['complete_cutover_parity'] is True
 
 
 @pytest.mark.parametrize('selection', [['hb'], ['lx', 'hb'], [], 'lx,hb'])
@@ -269,6 +269,7 @@ def test_both_cli_default_entries_run_real_scoped_parity(tmp_path, monkeypatch, 
             arguments.insert(0, 'storage')
         assert entry(arguments) == 0
         result = json.loads(capsys.readouterr().out)
+        assert result['coverage']['complete_cutover_parity'] is True
         assert result['accounts'] == result['shadow']['accounts'] == result['l2']['accounts'] == ['lx', 'sy']
         assert result['l2']['verified_case_count'] == 25
 
@@ -461,3 +462,14 @@ def test_ordinary_account_scanner_keeps_complete_source_proof(tmp_path, monkeypa
         store=CashFlowEffectStore(data / 'cash_flow_effects.sqlite3', data_dir=data), calendar=calendar,
         futu_provider_factory=migration._forbid_futu_provider).scan(account='lx', enqueue_receipts=False)
     assert result['scan_run']['source_record_count'] == 4
+
+
+@pytest.mark.parametrize('accounts', [['lx'], ['sy'], ['lx', 'sy', 'hb'], ['lx', 'other']])
+def test_cutover_rehearsal_requires_both_business_accounts(tmp_path, accounts):
+    with pytest.raises(migration.MigrationError, match='INVALID_REHEARSAL_ACCOUNTS'):
+        migration.prepare_cutover_baseline(
+            recovery_dir=tmp_path / 'recovery', baseline_out=tmp_path / 'baseline.json',
+            data_dir=tmp_path, shadow_effects_db_path=tmp_path / 'shadow.sqlite3',
+            rehearsal_accounts=accounts,
+        )
+    assert not (tmp_path / 'recovery').exists()

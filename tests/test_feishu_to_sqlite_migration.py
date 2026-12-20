@@ -1020,7 +1020,7 @@ def test_phase3_lag_check_catches_post_scan_deletion_passes_after_catchup_and_re
             baseline_out=baseline_out,
             data_dir=data_dir,
             shadow_effects_db_path=shadow_eff_out,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             calendar=_offline_calendar(),
         )
@@ -1035,12 +1035,12 @@ def test_phase3_lag_check_catches_post_scan_deletion_passes_after_catchup_and_re
         calendar=_offline_calendar(),
     ).scan(enqueue_receipts=False)
 
-    lag_caught_up = check_effects_scan_lag(
-        live_effects_db_path=live_eff_path,
-        shadow_effects_db_path=shadow_eff_out,
-    )
-    assert lag_caught_up["ok"] is True
-    assert lag_caught_up["lag_count"] == 0
+    # Catch-up clears lag but a standalone scan still lacks L2 evidence.
+    with pytest.raises(MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"):
+        check_effects_scan_lag(
+            live_effects_db_path=live_eff_path,
+            shadow_effects_db_path=shadow_eff_out,
+        )
 
     # Forging previous_source_hash on a deleted v2 row in shadow DB must be rejected fail-closed!
     forged_db = tmp_path / "forged_effects.sqlite3"
@@ -1075,8 +1075,36 @@ def test_phase3_lag_check_catches_post_scan_deletion_passes_after_catchup_and_re
 # ==============================================================================
 
 
+def _wal_parity(monkeypatch, **kwargs):
+    # This WAL fixture isolates recovery faults. Real L2 through T0 is covered
+    # separately with the complete offline parity book.
+    from src.maintenance import sqlite_migration as migration
+
+    target = "2026-01-16"
+    items = [
+        {**dict.fromkeys(migration._REQUIRED_NAV_METRICS, "1"), "account": account,
+         "date": target, "status": "dry_run", "success": True}
+        for account in ("lx", "sy")
+    ]
+    with monkeypatch.context() as patch:
+        patch.setattr(migration, "verify_l2_parity", lambda **kw: {
+            "calculable_nav_date": target,
+            "nav_scenarios": {side: {"scenario_b_calculable_day": {"items": items}}
+                              for side in ("feishu", "sqlite")},
+            "ok": True, "nav_null_exceptions": [], "nav_null_refusals": [],
+        })
+        result = migration.run_parity_check(**kwargs)
+    assert result["coverage"]["complete_cutover_parity"]
+    return result
+
+
 def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Build a realistic live cutover data_dir with active on-disk WAL + -wal + -shm files."""
+    from src import config
+
+    original_get = config.get
+    monkeypatch.setattr(config, "get", lambda key, default=None:
+                        ["lx", "sy"] if key == "nav.accounts" else original_get(key, default))
     data_dir = tmp_path / "live_data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
@@ -1093,7 +1121,12 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
     op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
 
     tables = _build_clean_feishu_tables(include_pending_withdrawal=False)
-    # Remove rec_cf_usd_02 or add valid FX confirmation so calculable day has zero FX blockers
+    # Supply actual numeric daily, monthly and annual bases for both T0 accounts.
+    for account, day in (("lx", "2025-12-31"), ("sy", "2025-12-31"), ("sy", "2026-01-15")):
+        fields = dict(tables["nav_history"][0]["fields"], account=account, date=day)
+        fields["details"] = fields["details"].replace("2026-01-15", day)
+        tables["nav_history"].append({"record_id": f"wal_{account}_{day}", "fields": fields})
+    # Add valid FX confirmation so calculable day has zero FX blockers
     usd_raw = RawCashFlowRecord(
         record_id="rec_cf_usd_02",
         raw_fields=tables["cash_flow"][1]["fields"],
@@ -1113,7 +1146,7 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
     )
     feishu_storage = _make_storage(tables)
 
-    # Pre-scan effects so live effects DB matches Feishu, while leaving hb manual cash
+    # Pre-scan effects so live effects DB matches Feishu, while leaving LX manual cash
     # without a prior fingerprint so T0 isolated rehearsal exercises first-time manual baseline!
     live_eff_store = CashFlowEffectStore(effects_path, data_dir=data_dir)
     _confirm_futu_cash_fingerprint(live_eff_store, storage=feishu_storage, account="sy")
@@ -1122,11 +1155,14 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
         store=live_eff_store,
         calendar=_offline_calendar(),
     ).scan(enqueue_receipts=False)
-    # Remove hb's manual cash fingerprint before cutover so isolated T0 rehearsal triggers
+    for effect in live_eff_store.list_effects(latest_only=True):
+        if effect["effect_kind"] == "cash_flow":
+            live_eff_store.update_effect(effect["effect_id"], state="applied", event_type="offline_seed")
+    # Remove LX's manual cash fingerprint before cutover so isolated T0 rehearsal triggers
     # first-time manual cash baseline creation inside the isolated copy only!
     eff_conn = sqlite3.connect(effects_path)
     try:
-        eff_conn.execute("DELETE FROM cash_holding_fingerprints WHERE holding_identity = 'CNY-CASH|hb|招行'")
+        eff_conn.execute("DELETE FROM cash_holding_fingerprints WHERE holding_identity IN ('CNY-CASH|lx|招行', 'CNY-CASH|hb|招行')")
         eff_conn.commit()
     finally:
         eff_conn.close()
@@ -1167,7 +1203,7 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # Produce an independent verified shadow effects DB outside live data_dir
     shadow_eff_path = tmp_path / "independent_shadow_effects.sqlite3"
-    shadow_res = run_shadow_workflow_parity(
+    shadow_res = _wal_parity(monkeypatch,
         feishu_storage=feishu_storage,
         sqlite_path=portfolio_path,
         effects_db_path=effects_path,
@@ -1236,7 +1272,7 @@ def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verificati
         quiesce_mode="maintenance",
         timeout=5.0,
         shadow_effects_db_path=shadow_eff_path,
-        rehearsal_accounts=["hb"],
+        rehearsal_accounts=["lx", "sy"],
         rehearsal_nav_date="2026-01-16",  # calculable non-skipped day!
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
@@ -1247,9 +1283,8 @@ def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verificati
     assert res["rehearsal"] is not None
     assert res["rehearsal"]["success"] is True
     rehearsal_items = res["rehearsal"]["daily_job"]["items"]
-    assert len(rehearsal_items) == 1
-    assert rehearsal_items[0]["account"] == "hb"
-    assert rehearsal_items[0]["status"] != "skipped_existing_nav"
+    assert [row["account"] for row in rehearsal_items] == ["lx", "sy"]
+    assert all(row["status"] != "skipped_existing_nav" for row in rehearsal_items)
 
     # Confirm backup copy has DIFFERENT byte SHA-256 from live original (WAL header vs DELETE header),
     # proving recovery_set and live_target_snapshot are strictly separated!
@@ -1266,7 +1301,7 @@ def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verificati
     assert pure_fs_check["ok"] is True
     assert pure_fs_check["pure_filesystem_only"] is True
     monkeypatch.undo()
-    nav_scope_config(['lx', 'hb', 'sy'])
+    nav_scope_config(['lx', 'sy'])
 
     # Injected failure during isolated T0 rehearsal still leaves live target 100% untouched!
     def _inject_failure(iso_dir: Path) -> None:
@@ -1275,7 +1310,7 @@ def test_phase3_real_wal_dual_baseline_isolated_rehearsal_and_pure_fs_verificati
 
     failed_rehearsal = run_t0_isolated_rehearsal(
         baseline_path=baseline_out,
-        accounts=["hb"],
+        accounts=["lx", "sy"],
         nav_date="2026-01-16",
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
@@ -1353,7 +1388,7 @@ def test_phase4_diff_baseline_covers_all_three_dbs_and_rejects_tampered_recovery
         data_dir=data_dir,
         quiesce_mode="maintenance",
         shadow_effects_db_path=shadow_eff_path,
-        rehearsal_accounts=["hb"],
+        rehearsal_accounts=["lx", "sy"],
         rehearsal_nav_date="2026-01-16",
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
@@ -2135,12 +2170,12 @@ def test_finding05_pending_withdrawal_shadow_hash_parity_first_scan_and_inherite
         assert inherited_shadow["effect_diff_count"] == 0
         assert inherited_shadow["new_or_changed_vs_baseline_count"] == 0
 
-        lag = check_effects_scan_lag(
-            live_effects_db_path=effects_path,
-            shadow_effects_db_path=shadow_out,
-        )
-        assert lag["ok"] is True
-        assert lag["lag_count"] == 0
+        # No lag means the verifier reaches the standalone proof rejection.
+        with pytest.raises(MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"):
+            check_effects_scan_lag(
+                live_effects_db_path=effects_path,
+                shadow_effects_db_path=shadow_out,
+            )
 
         # Editing the pending row on SQLite invalidates the preserved raw fingerprint and advances to v2
         with sqlite3.connect(staging) as sconn:
@@ -2180,7 +2215,7 @@ def test_finding10_cutover_lag_check_inside_lock_and_mandatory_inputs(
             recovery_dir=tmp_path / "rec_no_shadow",
             baseline_out=tmp_path / "b_no_shadow.json",
             data_dir=data_dir,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2213,7 +2248,7 @@ def test_finding10_cutover_lag_check_inside_lock_and_mandatory_inputs(
             baseline_out=tmp_path / "b_self.json",
             data_dir=data_dir,
             shadow_effects_db_path=eff_symlink,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2242,7 +2277,7 @@ def test_finding10_cutover_lag_check_inside_lock_and_mandatory_inputs(
         baseline_out=tmp_path / "b_locked.json",
         data_dir=data_dir,
         shadow_effects_db_path=shadow_eff_path,
-        rehearsal_accounts=["hb"],
+        rehearsal_accounts=["lx", "sy"],
         rehearsal_nav_date="2026-01-16",
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
@@ -2270,7 +2305,7 @@ def test_finding11_cutover_baseline_verifies_runtime_config_and_actual_db_paths(
             recovery_dir=tmp_path / "rec_feishu",
             baseline_out=tmp_path / "b_feishu.json",
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2287,7 +2322,7 @@ def test_finding11_cutover_baseline_verifies_runtime_config_and_actual_db_paths(
             recovery_dir=tmp_path / "rec_bad_path",
             baseline_out=tmp_path / "b_bad_path.json",
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2304,7 +2339,7 @@ def test_finding11_cutover_baseline_verifies_runtime_config_and_actual_db_paths(
             recovery_dir=tmp_path / "rec_bad_cutover",
             baseline_out=tmp_path / "b_bad_cutover.json",
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2390,7 +2425,7 @@ def test_finding14_diff_baseline_atomic_snapshot_prevents_torn_reads(
         data_dir=data_dir,
         quiesce_mode="maintenance",
         shadow_effects_db_path=shadow_eff_path,
-        rehearsal_accounts=["hb"],
+        rehearsal_accounts=["lx", "sy"],
         rehearsal_nav_date="2026-01-16",
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
@@ -2501,7 +2536,7 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
             baseline_out=base_stale,
             data_dir=data_dir,
             shadow_effects_db_path=shadow_v1,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2527,7 +2562,7 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
             baseline_out=tmp_path / "base_r01_edit.json",
             data_dir=data_dir,
             shadow_effects_db_path=shadow_v1,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2562,7 +2597,7 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
             baseline_out=tmp_path / "base_r01_stale_after.json",
             data_dir=data_dir,
             shadow_effects_db_path=shadow_v1,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2579,7 +2614,7 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
             baseline_out=tmp_path / "base_r01_raw_copy.json",
             data_dir=data_dir,
             shadow_effects_db_path=raw_copy_shadow,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-16",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -2587,7 +2622,7 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
     assert exc_raw_copy.value.code == "STALE_SHADOW_EFFECTS_DB"
 
     shadow_v2 = tmp_path / "fresh_shadow_v2.sqlite3"
-    shadow_v2_res = run_shadow_workflow_parity(
+    shadow_v2_res = _wal_parity(monkeypatch,
         feishu_storage=feishu_r2,
         sqlite_path=portfolio_path,
         effects_db_path=effects_path,
@@ -2598,19 +2633,25 @@ def test_r01_stale_shadow_db_catches_new_row_edited_row_raw_copy_and_passes_afte
     )
     assert shadow_v2_res["ok"] is True
 
-    ok_res = prepare_cutover_baseline(
-        recovery_dir=tmp_path / "rec_r01_ok",
-        baseline_out=tmp_path / "base_r01_ok.json",
-        data_dir=data_dir,
-        shadow_effects_db_path=shadow_v2,
-        rehearsal_accounts=["hb"],
-        rehearsal_nav_date="2026-01-16",
-        price_fetcher=price_fetcher,
-        calendar=_offline_calendar(),
+    lag = check_effects_scan_lag(
+        live_effects_db_path=effects_path, shadow_effects_db_path=shadow_v2,
+        live_portfolio_db_path=portfolio_path, live_operation_db_path=op_path,
+        live_data_dir=data_dir, calendar=_offline_calendar(),
     )
-    assert ok_res["ok"] is True
-    assert ok_res["lag_check"]["live_rescan_checked"] is True
-    assert ok_res["lag_check"]["shadow_binding_verified"] is True
+    assert lag["ok"] and lag["live_rescan_checked"] and lag["shadow_binding_verified"]
+    # The pending LX withdrawal still blocks a real NAV rehearsal after catch-up.
+    with pytest.raises(MigrationError, match="T0_REHEARSAL_FAILED") as pending:
+        prepare_cutover_baseline(
+            recovery_dir=tmp_path / "rec_r01_pending",
+            baseline_out=tmp_path / "base_r01_pending.json",
+            data_dir=data_dir,
+            shadow_effects_db_path=shadow_v2,
+            rehearsal_accounts=["lx", "sy"],
+            rehearsal_nav_date="2026-01-16",
+            price_fetcher=price_fetcher,
+            calendar=_offline_calendar(),
+        )
+    assert "rec_cf_pending_03" in str(pending.value.details["rehearsal"]["issues"])
 
 
 def test_r02_missing_explicit_or_configured_effects_db_blocks_apply_on_api_and_both_clis(
@@ -3513,9 +3554,9 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
         monkeypatch,
     )
 
-    # Upgrade hb's 2026-01-15 nav_history row to finalized (with finality.version & valuation_as_of);
-    # sy has no 2026-01-15 nav_history row, so 2026-01-15 is all-skipped for [hb] and mixed for [hb, sy].
-    final_hb_details = json.dumps({
+    # Upgrade lx's 2026-01-15 nav_history row to finalized (with finality.version & valuation_as_of);
+    # Add a finalized SY row for the all-skipped case, then restore the mixed case.
+    final_lx_details = json.dumps({
         "finality": {
             "version": 1,
             "status": "final",
@@ -3523,19 +3564,22 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
             "write_reason": "canonical_daily_nav_job",
             "valuation_as_of": "2026-01-15T16:00:00+08:00",
             "nav_date": "2026-01-15",
-            "run_id": "run-hb-2026-01-15",
+            "run_id": "run-lx-2026-01-15",
         },
         "snapshot_status": "complete",
         "snapshot_persisted": True,
     })
     with sqlite3.connect(portfolio_path) as conn:
         conn.execute(
-            "UPDATE nav_history SET details_json = ? WHERE account = 'hb' AND date = '2026-01-15'",
-            (final_hb_details,),
+            "UPDATE nav_history SET details_json = ? WHERE account = 'lx' AND date = '2026-01-15'",
+            (final_lx_details,),
         )
-        conn.commit()
+        conn.execute(
+            "UPDATE nav_history SET details_json=? WHERE record_id='wal_sy_2026-01-15'",
+            (final_lx_details.replace("run-lx", "run-sy"),),
+        )
 
-    # 1. All-skipped ([hb] on finalized 2026-01-15) -> rejected with T0_REHEARSAL_FAILED, no baseline file
+    # 1. All-skipped ([lx, sy] on finalized 2026-01-15) -> rejected with T0_REHEARSAL_FAILED, no baseline file
     baseline_all_skip = tmp_path / "base_r06_all_skip.json"
     with pytest.raises(MigrationError) as exc_all_skip:
         prepare_cutover_baseline(
@@ -3543,17 +3587,22 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
             baseline_out=baseline_all_skip,
             data_dir=data_dir,
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-15",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
         )
     assert exc_all_skip.value.code == "T0_REHEARSAL_FAILED"
     assert not baseline_all_skip.exists()
-    assert exc_all_skip.value.details["rehearsal"]["skipped_accounts"] == ["hb"]
+    assert exc_all_skip.value.details["rehearsal"]["skipped_accounts"] == ["lx", "sy"]
     assert exc_all_skip.value.details["rehearsal"]["calculated_accounts"] == []
 
-    # 2. Mixed skip + dry_run ([hb, sy] on 2026-01-15) -> rejected because hb skipped calculation
+    # 2. Mixed skip + dry_run ([lx, sy] on 2026-01-15) -> rejected because lx skipped calculation
+    with sqlite3.connect(portfolio_path) as conn:
+        conn.execute(
+            "UPDATE nav_history SET date='2026-01-14', details_json=? WHERE record_id='wal_sy_2026-01-15'",
+            (final_lx_details.replace("run-lx", "run-sy").replace("2026-01-15", "2026-01-14"),),
+        )
     baseline_mixed = tmp_path / "base_r06_mixed.json"
     with pytest.raises(MigrationError) as exc_mixed:
         prepare_cutover_baseline(
@@ -3561,14 +3610,14 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
             baseline_out=baseline_mixed,
             data_dir=data_dir,
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb", "sy"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="2026-01-15",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
         )
     assert exc_mixed.value.code == "T0_REHEARSAL_FAILED"
     assert not baseline_mixed.exists()
-    assert exc_mixed.value.details["rehearsal"]["skipped_accounts"] == ["hb"]
+    assert exc_mixed.value.details["rehearsal"]["skipped_accounts"] == ["lx"]
     assert exc_mixed.value.details["rehearsal"]["calculated_accounts"] == ["sy"]
 
     # 3. Invalid rehearsal_nav_date fails upfront before creating recovery_dir or baseline
@@ -3580,7 +3629,7 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
             baseline_out=base_bad_date,
             data_dir=data_dir,
             shadow_effects_db_path=shadow_eff_path,
-            rehearsal_accounts=["hb"],
+            rehearsal_accounts=["lx", "sy"],
             rehearsal_nav_date="not-a-date",
             price_fetcher=price_fetcher,
             calendar=_offline_calendar(),
@@ -3589,20 +3638,25 @@ def test_r06_t0_rehearsal_rejects_all_skipped_and_mixed_skipped_existing_nav(
     assert not rec_bad_date.exists()
     assert not base_bad_date.exists()
 
-    # 4. Choosing calculable non-finalized 2026-01-16 succeeds for BOTH hb and sy!
+    with sqlite3.connect(portfolio_path) as conn:
+        conn.execute(
+            "UPDATE nav_history SET date='2026-01-15', details_json=? WHERE record_id='wal_sy_2026-01-15'",
+            (final_lx_details.replace("run-lx", "run-sy"),),
+        )
+    # 4. Choosing calculable non-finalized 2026-01-16 succeeds for BOTH lx and sy!
     ok_res = prepare_cutover_baseline(
         recovery_dir=tmp_path / "rec_r06_ok",
         baseline_out=tmp_path / "base_r06_ok.json",
         data_dir=data_dir,
         shadow_effects_db_path=shadow_eff_path,
-        rehearsal_accounts=["hb", "sy"],
+        rehearsal_accounts=["lx", "sy"],
         rehearsal_nav_date="2026-01-16",
         price_fetcher=price_fetcher,
         calendar=_offline_calendar(),
     )
     assert ok_res["ok"] is True
     assert ok_res["rehearsal"]["skipped_accounts"] == []
-    assert ok_res["rehearsal"]["calculated_accounts"] == ["hb", "sy"]
+    assert ok_res["rehearsal"]["calculated_accounts"] == ["lx", "sy"]
 
 @pytest.mark.parametrize('currency', ['USD', 'HKD'])
 @pytest.mark.parametrize('change,expected', [

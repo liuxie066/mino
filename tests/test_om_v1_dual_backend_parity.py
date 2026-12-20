@@ -1096,7 +1096,7 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
     assert out_pm["l1"]["ok"] is True
     assert out_pm["shadow"]["ok"] is True
     assert out_pm["l2"]["ok"] is True
-    assert out_pm["coverage"]["complete_cutover_parity"] is True
+    assert out_pm["coverage"]["complete_cutover_parity"] is False  # LX/HB lacks SY
     assert shadow_out_1.is_file()
 
     # 2. standalone scripts/migrate_feishu_to_sqlite.py parity-check full L1 + shadow + L2
@@ -1129,6 +1129,7 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
     assert out_st["l1"]["ok"] is True
     assert out_st["shadow"]["ok"] is True
     assert out_st["l2"]["ok"] is True
+    assert out_st["coverage"]["complete_cutover_parity"] is False
     assert shadow_out_2.is_file()
 
 

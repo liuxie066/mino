@@ -190,7 +190,8 @@ mode 不接受明文 Secret。通知失败会记录在返回值的 `receipt` 字
 核验。
 
 `nav.accounts` 是每日结算及业务影子对账的共享账户范围，未配置时为 `[lx, sy]`。
-HB 保留持仓、交易、现金流和历史 NAV 查询及独立历史维护入口，不参与每日结算和业务影子对账。
+HB 保留持仓、交易、现金流和历史 NAV 查询及独立历史维护入口，不参与每日结算、业务影子对账或切库演练。
+[SQLite 切库校验](docs/migrations.md#cutover-eligibility-and-replay)要求 LX、SY 两户均通过。只有双端试算和隔离演练都能证明的交易日缺口导致的日盈亏空值、SY 上一自然年确无记录导致的年盈亏空值可以放行。全库完整性检查仍包含 HB。
 显式传入范围外账户会在结算、同步或通知前拒绝；`include_disabled_accounts` 不绕过此范围。
 省略账户时，daily-job 仅从当前持仓中发现范围内账户；结果的 `configured_accounts` 和
 `complete_account_scope` 区分完整范围与单户结果。自定义部署应显式设置自己的 `nav.accounts`，
