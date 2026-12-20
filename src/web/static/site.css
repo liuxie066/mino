@@ -63,33 +63,27 @@
   box-shadow: var(--login-card-shadow);
   backdrop-filter: blur(20px) saturate(140%);
   -webkit-backdrop-filter: blur(20px) saturate(140%);
-  padding: 32px 28px 26px;
+  padding: 32px 28px 28px;
 }
 
 .brand-row {
   display: flex;
+  justify-content: center;
   align-items: center;
   gap: 10px;
   margin-bottom: 8px;
 }
 
 .brand-mark {
+  background: var(--brand-icon) center / contain no-repeat;
   width: 28px;
   height: 28px;
-  border-radius: 7px;
-  background: var(--accent);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #FFFFFF;
   flex-shrink: 0;
-  box-shadow: 0 2px 8px rgba(99, 91, 255, 0.35);
 }
 
 .brand-mark-sm {
   width: 24px;
   height: 24px;
-  border-radius: 6px;
 }
 
 .brand-name {
@@ -102,6 +96,7 @@
 }
 
 .login-sub {
+  text-align: center;
   margin: 0 0 24px;
   font-size: 13px;
   color: var(--login-muted);
@@ -177,7 +172,7 @@
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-body[data-page="login"] .input {
+:where(body[data-page="login"]) .input {
   border-color: var(--login-border);
   border-radius: var(--radius-login-ctl);
   background: var(--login-input-bg);
@@ -208,33 +203,30 @@ body[data-page="login"] .input {
   justify-content: center;
 }
 
-.eye-btn:hover {
-  color: var(--text);
-  background: var(--surface-subtle);
-}
-
+.modal-close-btn:focus-visible,
 .eye-btn:focus-visible {
   outline: 2px solid var(--accent);
 }
 
+.btn-primary,
+.btn-secondary {
+  height: 44px;
+  padding-inline: 12px;
+  border-radius: 8px;
+}
+
 .btn-primary {
   width: 100%;
-  height: 40px;
   margin-top: 4px;
   border: 0;
-  border-radius: var(--radius-login-ctl);
-  background: var(--accent);
+  background: var(--accent-button);
   color: #FFFFFF;
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
   transition: background 0.15s ease, opacity 0.15s ease;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 4px 12px rgba(99, 91, 255, 0.28);
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  box-shadow: 0 4px 12px var(--accent-shadow);
 }
 
 .btn-primary:disabled {
@@ -249,18 +241,14 @@ body[data-page="login"] .input {
 
 .btn-inline {
   width: auto;
-  height: 36px;
+  padding-block: 0;
   margin-top: 0;
-  padding: 0 16px;
-  border-radius: var(--radius-ctl);
   box-shadow: none;
 }
 
 .btn-secondary {
-  height: 34px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-ctl);
+  padding-block: 0;
+  border: 1px solid color-mix(in srgb, var(--muted) 88%, var(--surface));
   background: var(--surface);
   color: var(--text-2);
   font-size: 13px;
@@ -268,11 +256,6 @@ body[data-page="login"] .input {
   cursor: pointer;
   white-space: nowrap;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.btn-secondary:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--text);
 }
 
 .btn-secondary:disabled {
@@ -283,12 +266,6 @@ body[data-page="login"] .input {
 .btn-secondary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
-}
-
-.btn-danger-ghost:hover:not(:disabled) {
-  color: var(--down);
-  border-color: rgba(223, 27, 65, 0.35);
-  background: var(--down-soft);
 }
 
 .login-foot {
@@ -336,7 +313,7 @@ body[data-page="login"] .input {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .brand-inline {
@@ -366,9 +343,12 @@ body[data-page="login"] .input {
 }
 
 .user-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
+  display: block;
+  max-width: min(32vw, 320px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 32px;
   padding: 0 10px;
   border-radius: 999px;
   background: var(--surface-subtle);
@@ -388,7 +368,7 @@ body[data-page="login"] .input {
   background: var(--surface);
   border-radius: var(--radius-card);
   box-shadow: var(--shadow-card);
-  padding: 24px 24px 22px;
+  padding: 24px;
 }
 
 .shell-card-head {
@@ -432,7 +412,7 @@ body[data-page="login"] .input {
 }
 
 .shell-desc {
-  margin: 0 0 20px;
+  margin: 0;
   color: var(--text-2);
   font-size: 14px;
 }
@@ -472,7 +452,8 @@ body[data-page="login"] .input {
 
 /* Native Modal Dialog */
 .modal-dialog {
-  width: min(420px, calc(100vw - 24px));
+  width: 420px;
+  max-width: calc(100% - 32px);
   padding: 22px 24px 20px;
   border: 1px solid var(--border);
   border-radius: var(--radius-card);
@@ -513,11 +494,6 @@ body[data-page="login"] .input {
   justify-content: center;
 }
 
-.modal-close-btn:hover {
-  background: var(--surface-subtle);
-  color: var(--text);
-}
-
 .modal-sub {
   margin: 0 0 16px;
   font-size: 13px;
@@ -527,21 +503,131 @@ body[data-page="login"] .input {
 .modal-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 10px;
-  margin-top: 18px;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.modal-actions .btn-secondary {
+  font-size: 14px;
+}
+
+/* Restrict hover to pointers that can leave a button without another tap. */
+@media (hover: hover) and (pointer: fine) {
+  .eye-btn:hover,
+  .modal-close-btn:hover {
+    color: var(--text);
+    background: var(--surface-subtle);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .btn-danger-ghost:hover:not(:disabled) {
+    color: color-mix(in srgb, var(--down) 80%, var(--text));
+    border-color: currentColor;
+    background: var(--down-soft);
+  }
+}
+
+@media (min-width: 701px) and (hover: hover) and (pointer: fine) {
+  .btn-primary,
+  .btn-secondary {
+    height: 40px;
+  }
+}
+
+@media (max-width: 700px), (pointer: coarse), (hover: none) {
+  /* Use the button's own active color, including the logout warning. */
+  .btn-primary,
+  .btn-secondary,
+  .eye-btn,
+  .modal-close-btn {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .eye-btn,
+  .modal-close-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    outline-offset: -4px;
+  }
+
+  .eye-btn {
+    right: 0;
+  }
+
+  .input-pw {
+    padding-right: 44px;
+  }
+
+  .modal-close-btn {
+    margin: -4px -8px;
+  }
+
+  .btn-primary:active:not(:disabled),
+  .btn-secondary:active:not(:disabled) {
+    transition: none;
+  }
+
+  .btn-primary:active:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .eye-btn:active,
+  .modal-close-btn:active,
+  .btn-secondary:active:not(:disabled) {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .btn-danger-ghost:active:not(:disabled) {
+    color: color-mix(in srgb, var(--down) 80%, var(--text));
+    border-color: currentColor;
+    background: var(--down-soft);
+  }
 }
 
 @media (max-width: 600px) {
   .login-shell {
-    padding: 20px 14px 28px;
+    padding: 20px 16px 28px;
   }
 
   .login-card {
-    padding: 26px 20px 22px;
+    padding: 28px 20px 24px;
   }
 
   .topbar {
-    padding: 10px 16px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    padding: 12px 16px;
+  }
+
+  .topbar-right {
+    display: contents;
+  }
+
+  .user-pill {
+    grid-column: 2 / -1;
+    justify-self: end;
+    max-width: 100%;
+  }
+
+  .shell-card {
+    padding: 20px;
+  }
+
+  .modal-dialog {
+    padding: 20px;
   }
 
   .workspace-main {

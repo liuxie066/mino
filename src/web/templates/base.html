@@ -9,6 +9,7 @@
 {% endif %}{% if include_workspace_context and visible_accounts %}<meta name="pm-visible-accounts" content="{{ visible_accounts | join(',') }}">
 {% endif %}<title>{% block title %}Mino{% endblock %}</title>
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="icon" type="image/svg+xml" href="/static/favicon-dark.svg" media="(prefers-color-scheme: dark)">
 <link rel="stylesheet" href="/static/theme.css">
 <link rel="stylesheet" href="/static/site.css">
 <script src="/static/site.js"></script>

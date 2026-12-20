@@ -40,6 +40,25 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     }
   }
 
+  function accessNotice(code) {
+    if (code === 'FORBIDDEN_PEER') return '当前网络无法访问 Mino。';
+    if (code === 'FORBIDDEN_HOST') return '请检查 Mino 的访问地址。';
+    if (code === 'FORBIDDEN_ORIGIN' || code === 'CSRF_FAILED') return '请刷新页面后重试。';
+    return '';
+  }
+
+  function returnToLogin(notice) {
+    var target = notice === 'changed' ? '/login?password=changed' : '/login';
+    try {
+      window.sessionStorage.setItem('mino_login_notice', notice);
+    } catch (_err) {
+      // A query parameter alone must never confirm a password change.
+      if (notice === 'logout-unknown') target = '/login?logout=unknown';
+      if (notice === 'expired') target = '/login?login=expired';
+    }
+    window.location.assign(target);
+  }
+
   if (page === 'login') {
     initLoginPage();
   } else if (page === 'workspace') {
@@ -132,19 +151,19 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       }
       if (submitBtn) {
         submitBtn.disabled = false;
-        submitBtn.textContent = '登 录';
+        submitBtn.textContent = '登录';
       }
     }
 
-    function startCooldown(seconds, message) {
+    function startCooldown(seconds) {
       clearCooldown();
       var remaining = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : 300;
-      setNotice('warn', message || '登录失败次数过多，已触发冷却限制，请稍后重试。');
+      setNotice('warn', '登录尝试过于频繁，请稍后再试。');
       if (!submitBtn) {
         return;
       }
       submitBtn.disabled = true;
-      submitBtn.textContent = '请等待 ' + remaining + ' 秒后重试';
+      submitBtn.textContent = remaining + ' 秒后重试';
       cooldownTimer = window.setInterval(function tick() {
         remaining -= 1;
         if (remaining <= 0) {
@@ -152,7 +171,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           setNotice(null, '');
           return;
         }
-        submitBtn.textContent = '请等待 ' + remaining + ' 秒后重试';
+        submitBtn.textContent = remaining + ' 秒后重试';
       }, 1000);
     }
 
@@ -166,8 +185,19 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     }
 
     var params = new URLSearchParams(window.location.search);
-    if (params.get('password') === 'changed') {
-      setNotice('info', '密码已修改，全部设备会话已失效，请使用新密码重新登录。');
+    var notice = '';
+    try {
+      notice = window.sessionStorage.getItem('mino_login_notice');
+      window.sessionStorage.removeItem('mino_login_notice');
+    } catch (_err) {
+      // Storage may be disabled.
+    }
+    if (notice === 'changed' && params.get('password') === 'changed') {
+      setNotice('info', '密码已修改，请使用新密码登录。');
+    } else if (notice === 'expired' || params.get('login') === 'expired') {
+      setNotice('warn', '登录已过期，请重新登录。');
+    } else if (notice === 'logout-unknown' || params.get('logout') === 'unknown') {
+      setNotice('warn', '暂时无法确认是否已退出，请返回工作台重试。');
     }
 
     if (form && userInput && pwInput && submitBtn) {
@@ -205,24 +235,21 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           if (response.status === 429) {
             var retryHeader = response.headers.get('Retry-After');
             var retrySeconds = retryHeader ? parseInt(retryHeader, 10) : 300;
-            startCooldown(
-              retrySeconds,
-              (data && data.message) ? data.message : '登录失败次数过多，请等待冷却后重试。'
-            );
+            startCooldown(retrySeconds);
             return;
           }
 
           submitBtn.disabled = false;
-          submitBtn.textContent = '登 录';
-          if (response.status === 401) {
-            setNotice('error', (data && data.message) ? data.message : '用户名或密码不正确。');
+          submitBtn.textContent = '登录';
+          if (response.status === 401 && data && data.error_code === 'INVALID_CREDENTIALS') {
+            setNotice('error', '用户名或密码不正确。');
           } else {
-            setNotice('error', (data && data.message) ? data.message : '登录请求失败，请稍后重试。');
+            setNotice('error', accessNotice(data && data.error_code) || '暂时无法登录，请稍后重试。');
           }
         } catch (_err) {
           submitBtn.disabled = false;
-          submitBtn.textContent = '登 录';
-          setNotice('error', '无法连接本地服务，请检查服务状态后重试。');
+          submitBtn.textContent = '登录';
+          setNotice('error', '暂时无法连接，请稍后重试。');
         }
       });
     }
@@ -248,7 +275,8 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       if (!themeBtn) {
         return;
       }
-      themeBtn.textContent = getActiveTheme() === 'dark' ? '浅色外观' : '深色外观';
+      themeBtn.textContent = getActiveTheme() === 'dark' ? '浅色模式' : '深色模式';
+      themeBtn.setAttribute('aria-label', '切换到' + themeBtn.textContent);
     }
 
     if (themeBtn) {
@@ -310,6 +338,8 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       pwCancelBtn.addEventListener('click', closePwDialog);
     }
 
+    var passwordUnknown = '暂时无法确认密码是否已修改。请尝试使用新密码登录。';
+
     if (pwForm && curPwInput && newPwInput && confirmPwInput && pwSubmitBtn) {
       pwForm.addEventListener('submit', async function onChangePassword(ev) {
         ev.preventDefault();
@@ -321,7 +351,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
         var confirmation = confirmPwInput.value || '';
 
         if (!currentPassword || !newPassword || !confirmation) {
-          setPwNotice('请完整填写当前密码与新密码。');
+          setPwNotice(!currentPassword ? '请输入当前密码。' : !newPassword ? '请输入新密码。' : '请再次输入新密码。');
           return;
         }
         if (newPassword !== confirmation) {
@@ -331,7 +361,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
 
         setPwNotice('');
         pwSubmitBtn.disabled = true;
-        pwSubmitBtn.textContent = '提交中…';
+        pwSubmitBtn.textContent = '保存中…';
 
         try {
           var response = await window.fetch('/api/password', {
@@ -349,27 +379,31 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           });
           var data = await parseJsonSafe(response);
 
-          if (response.ok) {
-            window.location.assign('/login?password=changed');
+          var code = data && data.error_code;
+          if (response.ok && data && data.success === true) {
+            returnToLogin('changed');
             return;
           }
-
-          if (response.status === 401 && data && data.error_code === 'AUTH_REQUIRED') {
-            window.location.assign('/login');
+          if (response.status === 401 && code === 'AUTH_REQUIRED') {
+            returnToLogin('expired');
             return;
           }
 
           pwSubmitBtn.disabled = false;
-          pwSubmitBtn.textContent = '确认修改';
-          if (response.status === 401 && data && data.error_code === 'INVALID_CREDENTIALS') {
-            setPwNotice(data.message || '当前密码不正确。');
+          pwSubmitBtn.textContent = '保存';
+          if (response.status === 401 && code === 'INVALID_CREDENTIALS') {
+            setPwNotice('当前密码不正确。');
+          } else if (code === 'PASSWORD_MISMATCH') {
+            setPwNotice('两次输入的新密码不一致。');
+          } else if (code === 'PAYLOAD_TOO_LARGE' || code === 'INVALID_REQUEST') {
+            setPwNotice('请检查密码，每个密码最多可输入 1024 个字符。');
           } else {
-            setPwNotice((data && data.message) ? data.message : '修改密码失败，请稍后重试。');
+            setPwNotice(accessNotice(code) || passwordUnknown);
           }
         } catch (_err) {
           pwSubmitBtn.disabled = false;
-          pwSubmitBtn.textContent = '确认修改';
-          setPwNotice('无法连接本地服务，请稍后重试。');
+          pwSubmitBtn.textContent = '保存';
+          setPwNotice(passwordUnknown);
         }
       });
     }
@@ -378,7 +412,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       logoutBtn.addEventListener('click', async function onLogout() {
         logoutBtn.disabled = true;
         try {
-          await window.fetch('/api/logout', {
+          var response = await window.fetch('/api/logout', {
             method: 'POST',
             credentials: 'same-origin',
             headers: {
@@ -387,10 +421,19 @@ document.addEventListener('DOMContentLoaded', function onReady() {
             },
             body: '{}',
           });
+          var data = await parseJsonSafe(response);
+          if (response.ok && data && data.success === true) {
+            window.location.assign('/login');
+            return;
+          }
+          if (response.status === 401 && data && data.error_code === 'AUTH_REQUIRED') {
+            returnToLogin('expired');
+            return;
+          }
         } catch (_err) {
-          /* Always redirect back to login on logout attempt */
+          // The request may have reached the server.
         }
-        window.location.assign('/login');
+        returnToLogin('logout-unknown');
       });
     }
   }
