@@ -24,6 +24,7 @@ PYTHON_BIN="${PYTHON_BIN:-python3}"
 RUN_USER="${SUDO_USER:-${USER:-portfolio}}"
 APPLY=false
 ENABLE_TIMER=false
+ENABLE_WEB_SERVICE=false
 ENABLE_API_SERVICE=false
 ENABLE_QUALITY_TIMER=false
 ENABLE_HOLDINGS_EVENT_LISTENER=false
@@ -50,6 +51,7 @@ Usage:
 Options:
   --apply                 Verify config/credentials, then write env/systemd/launcher files.
   --enable-timer          Enable morning NAV, evening Futu, Cash Flow, and receipt timers.
+  --enable-web-service     Enable the read-only Web dashboard after auth init.
   --enable-api-service     Enable and start the loopback-only portfolio HTTP API.
   --enable-quality-timer   Enable the independent 15-minute quality refresh timer.
   --enable-holdings-event-listener
@@ -98,6 +100,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --apply) APPLY=true; shift ;;
     --enable-timer) ENABLE_TIMER=true; shift ;;
+    --enable-web-service) ENABLE_WEB_SERVICE=true; shift ;;
     --enable-api-service) ENABLE_API_SERVICE=true; shift ;;
     --enable-quality-timer) ENABLE_QUALITY_TIMER=true; shift ;;
     --enable-holdings-event-listener) ENABLE_HOLDINGS_EVENT_LISTENER=true; shift ;;
@@ -312,6 +315,9 @@ run_asset_installer() {
   if [[ "$ENABLE_TIMER" == true ]]; then
     args+=(--enable-timer)
   fi
+  if [[ "$ENABLE_WEB_SERVICE" == true ]]; then
+    args+=(--enable-web-service)
+  fi
   if [[ "$ENABLE_API_SERVICE" == true ]]; then
     args+=(--enable-api-service)
   fi
@@ -381,6 +387,11 @@ To enable the timer later:
 
 To enable the loopback portfolio API later:
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-api-service --dir $APP_DIR
+
+To enable the read-only Web dashboard after configuring web (prepare state, init auth, enable):
+  sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --dir $APP_DIR
+  sudo -u "$RUN_USER" $LAUNCHER web auth init
+  sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-web-service --dir $APP_DIR
 
 To enable quality artifact refresh later:
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-quality-timer --dir $APP_DIR
