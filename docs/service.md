@@ -471,3 +471,52 @@ service jobs and valuation replay. An explicit out-of-scope selection returns
 job raises `ValueError`) before synchronization, writes or notifications. The
 `include_disabled_accounts` flag only affects registered disabled accounts within
 this business scope. Ordinary account/history read APIs remain unfiltered.
+
+## Mino read-only workspace
+
+Mino runs separately through `scripts/serve_web.py` and uses its existing session,
+network admission and CSP boundaries. It exposes no business write or refresh
+operation. Investment accounts must be explicitly configured in
+`web.visible_accounts`; the default remains empty. Non-visible accounts return
+`404 ACCOUNT_NOT_FOUND` without disclosing whether they exist.
+
+The authenticated read endpoints are `/api/accounts` and
+`/api/accounts/{account}/{overview,nav-history,snapshots,holdings,cash-flows,quality}`.
+`nav-history` accepts `range=1m|3m|ytd|1y|all` and
+`include_full_table=true|false`; its table always covers all recorded history.
+`holdings` accepts an optional ISO `as_of` date. `cash-flows` accepts an optional
+four-digit `year` and `flow_type=DEPOSIT|WITHDRAW|PENDING`; available years are
+computed before filtering, and totals describe the filtered results.
+
+All business SQLite connections use URI `mode=ro`, `query_only`, a five-second
+busy timeout and close after each request. Main database failures produce a
+redacted `503 PORTFOLIO_DB_UNAVAILABLE`. Amounts and rates are decimal strings,
+computed with 80-digit precision; unavailable values remain JSON null with
+structured reasons. Composite NAV is unsupported. Historical metadata missing
+from current holdings is explicitly marked as inferred; it is not reconstructed.
+
+The account list, overview and holdings include the recorded online/manual
+sync timestamps in UTC and Beijing time. `sync_status.futu_refresh` optionally
+reads `PM_OPERATION_STATE_DB_PATH` (default
+`${PM_DATA_DIR}/pm_operation_state.sqlite3`). Pending/running entries produce
+`syncing` (including the first running attempt), unresolved failures/retries
+produce `error`, and completed failures are ignored. A pending attempt after a
+previous claim is a retry; a running attempt is a retry only after the first
+attempt, unless a recorded error or failed result explicitly proves failure. Error summaries use fixed customer-facing text, never source error
+strings. Missing/unreadable queue databases yield `unavailable` without blocking
+portfolio reads. Missing/invalid attempt counters cannot break business reads.
+Known legacy valuation/source timestamps and refresh-queue timestamps without
+an offset are interpreted as Beijing time; `*_utc` columns require an offset.
+Invalid valuation references fall through to the next valid timestamp. This
+status cannot trigger synchronization.
+
+Quality reads share the pure `src/domain/quality_artifact.py` reader with the PM
+producer. Legacy exact-cost proofs degrade in memory only; per-account quality
+counts, incidents and runtime state are filtered and recomputed. Missing or
+invalid quality artifacts do not block the workspace.
+
+The workspace provides overview, historical holdings and cash flows. History
+opens in a right drawer; mobile holdings retain a horizontally scrollable table.
+Working-day gaps remain explicitly unverified because the database contains no
+holiday-calendar proof. During a SQLite cutover window the Web process must be
+stopped along with all other live database readers.

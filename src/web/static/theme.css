@@ -1,6 +1,7 @@
 /* Mino Stripe Dashboard Light/Dark Design Tokens & Base Reset */
 :root {
-  --bg: #F7F9FC;
+  color-scheme: light;
+  --bg: #F8F8F8;
   --surface: #FFFFFF;
   --brand-icon: url("favicon.svg");
   --surface-subtle: #F3F6FA;
@@ -49,6 +50,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0A101C;
     --surface: #121B2B;
     --brand-icon: url("favicon-dark.svg");
@@ -90,6 +92,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0A101C;
   --surface: #121B2B;
   --brand-icon: url("favicon-dark.svg");
@@ -157,3 +160,5 @@ button,
 input {
   font-family: inherit;
 }
+
+:root[data-theme="light"] { color-scheme: light; }

@@ -28,6 +28,8 @@ from .auth import (
     valid_password,
 )
 from .config import WebSettings
+from .repository import ReadError, WebRepository
+from datetime import date
 
 logger = logging.getLogger(__name__)
 
@@ -452,6 +454,55 @@ def create_app(
             secure=(request.url.scheme == "https"),
         )
         return response
+
+    repository = WebRepository(settings)
+
+    def read_business(request: Request, action: str, account: str | None = None, **params: Any) -> Response:
+        try:
+            return JSONResponse(repository.read(action, account, **params))
+        except ReadError as exc:
+            return error_response(exc.status, exc.code,
+                                  "数据暂不可用" if exc.status == 503 else "未找到请求的数据", request=request)
+
+    @application.get("/api/accounts")
+    def accounts_read(request: Request) -> Response:
+        return read_business(request, "accounts")
+
+    @application.get("/api/accounts/{account}/{resource}")
+    def account_read(request: Request, account: str, resource: str) -> Response:
+        # Visibility is checked before parameter validation to avoid enumeration.
+        if account not in settings.visible_accounts:
+            return error_response(404, "ACCOUNT_NOT_FOUND", "未找到请求的数据", request=request)
+        actions = {"overview", "nav-history", "snapshots", "holdings", "cash-flows", "quality"}
+        if resource not in actions:
+            return error_response(404, "NOT_FOUND", "未找到请求的数据", request=request)
+        query = request.query_params
+        params: dict[str, Any] = {}
+        try:
+            if resource == "nav-history":
+                selected = query.get("range", "ytd")
+                full = query.get("include_full_table", "true").lower()
+                if selected not in {"1m", "3m", "ytd", "1y", "all"} or full not in {"true", "false"}:
+                    raise ValueError
+                params = {"range": selected, "include_full_table": full == "true"}
+            if resource == "holdings" and "as_of" in query:
+                day = query["as_of"]
+                if date.fromisoformat(day).isoformat() != day:
+                    raise ValueError
+                params = {"as_of": day}
+            if resource == "cash-flows":
+                if "year" in query:
+                    year = query["year"]
+                    if len(year) != 4 or not year.isascii() or not year.isdigit() or int(year) < 1:
+                        raise ValueError
+                    params["year"] = int(year)
+                if "flow_type" in query:
+                    if query["flow_type"] not in {"DEPOSIT", "WITHDRAW", "PENDING"}:
+                        raise ValueError
+                    params["flow_type"] = query["flow_type"]
+        except ValueError:
+            return error_response(400, "INVALID_REQUEST", "筛选条件无效", request=request)
+        return read_business(request, resource.replace("-", "_"), account, **params)
 
     @application.get("/")
     def workspace_shell(request: Request) -> HTMLResponse:
