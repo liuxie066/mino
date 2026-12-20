@@ -37,6 +37,7 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         "src/service/http.py", "src/service/lynx_http.py", "src/service/auth.py",
         "src/web/__init__.py", "src/web/app.py", "src/web/auth.py",
         "src/web/config.py", "src/web/network.py",
+        "src/web/repository.py", "src/web/schemas.py", "src/domain/quality_artifact.py",
         "src/web/templates/base.html", "src/web/templates/login.html",
         "src/web/templates/index.html",
         "src/web/static/theme.css", "src/web/static/site.css",
