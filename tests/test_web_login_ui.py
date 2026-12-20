@@ -141,6 +141,10 @@ def test_login_page_shell_and_mp4_range_206_response(tmp_path: Path):
     assert resp.headers["content-security-policy"] == CSP_HEADER
     html = resp.text
     assert "Mino" in html
+    assert ">个人投资工作台<" in html
+    assert ">登录</button>" in html
+    for internal in ("只读", "小时会话", "scrypt-v1"):
+        assert internal not in html
     assert 'poster="/static/media/shore-poster.jpg"' in html
     assert 'src="/static/media/shore.mp4"' in html
     assert "autoplay muted loop playsinline" in html
@@ -191,7 +195,12 @@ def test_login_page_shell_and_mp4_range_206_response(tmp_path: Path):
     shell = client.get("/")
     assert shell.status_code == 200
     assert "Mino" in shell.text
-    assert "组合业务页待接入" in shell.text
+    assert "欢迎使用 Mino" in shell.text
+    assert "投资组合功能暂未开放。你可以在这里修改密码或切换外观。" in shell.text
+    assert "修改密码后，所有设备都需要重新登录。" in shell.text
+    assert "退出登录" in shell.text
+    for internal in ("只读工作台外壳", "会话已验证", "Phase ", "组合业务页待接入", "CIDR", "scrypt-v1"):
+        assert internal not in shell.text
     assert 'id="password-dialog"' in shell.text
     assert 'id="logout-btn"' in shell.text
     assert 'data-username="user"' in shell.text
@@ -378,12 +387,61 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                 assert video_info["hasProtoBar"] is False
                 csp_violations.extend(await eval_js("window.__cspViolations || []"))
 
+                async def check_button_sizes(selector: str, expected: list[int]):
+                    sizes = await eval_js(f"""
+                        [...document.querySelectorAll('{selector}')].map(button => {{
+                            const style = getComputedStyle(button);
+                            return [button.offsetHeight, parseInt(style.borderRadius), parseInt(style.paddingLeft)];
+                        }})
+                    """)
+                    assert sizes and all(size == expected for size in sizes), sizes
+
+                await send_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": 820, "height": 900, "deviceScaleFactor": 1, "mobile": False,
+                })
+                await check_button_sizes('#submit-btn', [40, 8, 12])
+
+                # Center the brand as a pair while keeping the form on one left edge.
+                await send_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": 320, "height": 568, "deviceScaleFactor": 1, "mobile": False,
+                })
+                await check_button_sizes('#submit-btn', [44, 8, 12])
+                assert await eval_js("document.getElementById('toggle-pw').offsetHeight") == 44
+                assert await eval_js("""
+                    (() => {
+                        const box = s => document.querySelector(s).getBoundingClientRect();
+                        const logo = box('.brand-mark'), name = box('.brand-name');
+                        const left = box('label').left;
+                        return Math.abs(logo.left + name.right - innerWidth) < 1
+                            && getComputedStyle(document.querySelector('.login-sub')).textAlign === 'center'
+                            && ['#username', '#password', '#submit-btn'].every(s => box(s).left === left);
+                    })()
+                """)
+
                 # 2. Password show/hide toggle
                 toggled = await eval_js(
                     "(() => { const btn = document.getElementById('toggle-pw'); const inp = document.getElementById('password'); "
                     "btn.click(); const afterShow = inp.type; btn.click(); return [afterShow, inp.type]; })()"
                 )
                 assert toggled == ["text", "password"]
+
+                # A URL alone cannot confirm that a password was changed.
+                await send_cmd("Page.navigate", {"url": f"{base_url}/login?password=changed"})
+                await wait_until("location.search.includes('password=changed') && document.readyState === 'complete'")
+                assert await eval_js("document.getElementById('notice-area').hidden")
+
+                # The service message must not leak into the UI, including the countdown.
+                await eval_js(
+                    "window.originalFetch = window.fetch; "
+                    "window.fetch = async () => new Response(JSON.stringify({message:'internal detail'}),"
+                    "{status:429,headers:{'Retry-After':'2'}}); "
+                    "document.getElementById('password').value = 'test'; "
+                    "document.getElementById('login-form').requestSubmit()"
+                )
+                await wait_until("document.getElementById('notice-text').textContent.includes('过于频繁')")
+                assert await eval_js("document.getElementById('submit-btn').textContent.endsWith('秒后重试')")
+                await eval_js("window.fetch = window.originalFetch; true")
+                await wait_until("document.getElementById('submit-btn').textContent === '登录'")
 
                 # 3. Wrong password -> 401 inline error notice
                 await eval_js(
@@ -405,6 +463,25 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                 await wait_until("window.location.pathname === '/' && document.body && document.body.dataset.page === 'workspace'")
                 shell_user = await eval_js("document.getElementById('current-username').textContent")
                 assert shell_user == "user"
+                assert await eval_js("""
+                    (() => {
+                        const user = document.getElementById('current-username');
+                        const original = user.textContent;
+                        user.textContent = 'W'.repeat(100);
+                        const buttons = document.querySelectorAll('.topbar button');
+                        const aligned = [...buttons].every(b =>
+                            b.getBoundingClientRect().top === buttons[0].getBoundingClientRect().top);
+                        const fits = document.documentElement.scrollWidth <= innerWidth;
+                        user.textContent = original;
+                        return aligned && fits;
+                    })()
+                """)
+                await check_button_sizes('.topbar button', [44, 8, 12])
+                await send_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": 820, "height": 900, "deviceScaleFactor": 1, "mobile": False,
+                })
+                await check_button_sizes('.topbar button', [40, 8, 12])
+                assert await eval_js("getComputedStyle(document.querySelector('.topbar-right')).gap") == "8px"
                 csp_violations.extend(await eval_js("window.__cspViolations || []"))
 
                 # 5. Capture current session cookie before password change so we verify old session revocation
@@ -428,7 +505,35 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                     "return (n && !n.hidden) ? document.getElementById('pw-notice-text').textContent : ''; })()"
                 )
                 assert "当前密码不正确" in pw_err
+                await check_button_sizes('.modal-actions button', [40, 8, 12])
+                assert await eval_js("getComputedStyle(document.querySelector('.modal-actions')).gap") == "8px"
+                # A wide touchscreen still needs full-size targets.
+                await send_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True})
+                await check_button_sizes('.modal-actions button', [44, 8, 12])
+                await check_button_sizes('.topbar button', [44, 8, 12])
+                await send_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": 320, "height": 568, "deviceScaleFactor": 1, "mobile": True,
+                })
+                assert await eval_js("""
+                    [...document.querySelectorAll('#password-dialog button')].every(button => {
+                        const r = button.getBoundingClientRect();
+                        return r.height === 44 && [r.top + 2, r.top + 22, r.bottom - 2].every(y =>
+                            button.contains(document.elementFromPoint(r.left + r.width / 2, y)));
+                    })
+                """)
+                await send_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+                await send_cmd("Emulation.clearDeviceMetricsOverride")
                 assert await eval_js("window.location.pathname === '/' && document.getElementById('password-dialog').open") is True
+
+                # A lost response leaves the outcome unknown, even for a valid submission.
+                await eval_js(
+                    "window.originalFetch = window.fetch; "
+                    "window.fetch = async () => { throw new Error('offline'); }; "
+                    "document.getElementById('current-password').value = 'initial-pw-123'; "
+                    "document.getElementById('password-form').requestSubmit()"
+                )
+                await wait_until("document.getElementById('pw-notice-text').textContent.includes('无法确认密码是否已修改')")
+                await eval_js("window.fetch = window.originalFetch; true")
 
                 # 7. Submit valid password change -> redirects to /login?password=changed
                 await eval_js(
@@ -465,6 +570,16 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                 )
                 await wait_until("window.location.pathname === '/' && document.body && document.body.dataset.page === 'workspace'")
                 csp_violations.extend(await eval_js("window.__cspViolations || []"))
+
+                # A failed logout still redirects, but must not claim success.
+                await eval_js(
+                    "window.fetch = async () => { throw new Error('offline'); }; "
+                    "document.getElementById('logout-btn').click()"
+                )
+                await wait_until("location.pathname === '/login' && document.readyState === 'complete'")
+                assert await eval_js("document.getElementById('notice-text').textContent.includes('无法确认是否已退出')")
+                await send_cmd("Page.navigate", {"url": f"{base_url}/"})
+                await wait_until("location.pathname === '/' && !!document.getElementById('logout-btn')")
 
                 # 10. Logout -> returns to /login
                 await eval_js("document.getElementById('logout-btn').click()")
