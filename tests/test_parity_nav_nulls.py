@@ -1,6 +1,8 @@
 """Shadow-only, independently proved daily and annual null metrics."""
 
 import copy
+import hashlib
+import sqlite3
 import json
 import shutil
 from datetime import UTC, date, datetime, timedelta
@@ -51,9 +53,10 @@ def seed_gap(
     annual=False,
     flows=False,
     only_two=True,
+    include_options=True,
     previous="2026-02-16",
 ):
-    data, _, storage, calendar = seed_options(tmp_path, monkeypatch)
+    data, _, storage, calendar = seed_options(tmp_path, monkeypatch, include_options=include_options)
     tables = storage.client.tables
     for account in ("lx", "sy"):
         template = next(
@@ -243,10 +246,10 @@ def test_proved_nulls_two_rounds_and_empty_restore(
         assert current == first
         assert sum(counter.requests.values()) == 26 * round_number
         assert storage.client.tables == original_tables
-        assert result["coverage"]["complete_cutover_parity"] is False
+        assert result["coverage"]["complete_cutover_parity"] is True
 
 
-def test_annual_only_and_actual_shadow_binding_is_not_cutover(tmp_path, monkeypatch):
+def test_annual_only_requires_live_history_for_cutover(tmp_path, monkeypatch):
     data, path, storage, calendar, _ = seed_gap(
         tmp_path, monkeypatch, annual=True, only_two=True, previous="2026-02-17"
     )
@@ -258,8 +261,8 @@ def test_annual_only_and_actual_shadow_binding_is_not_cutover(tmp_path, monkeypa
     assert [
         (x["account"], x["field"]) for x in result["l2"]["nav_null_exceptions"]
     ] == [("sy", "ytd_pnl")]
-    assert result["mode"] == "business_parity"
-    assert result["coverage"]["complete_cutover_parity"] is False
+    assert result["mode"] == "full_parity"
+    assert result["coverage"]["complete_cutover_parity"] is True
     with pytest.raises(
         migration.MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"
     ):
@@ -452,6 +455,7 @@ def test_calendar_classifies_missing_business_days_and_closures(
     assert result["ok"], result["l2"]["nav_diffs"]
     annotations = result["l2"]["nav_null_exceptions"]
     assert {r["reason"] for r in annotations} == {reason}
+    assert result["coverage"]["complete_cutover_parity"] is (reason == "history_gap")
     if previous == "2026-02-13":
         assert annotations[0]["closed_dates"] == ["2026-02-14", "2026-02-15"]
         assert annotations[0]["missing_business_dates"] == ["2026-02-16", "2026-02-17"]
@@ -584,8 +588,6 @@ def test_no_post_trial_history_read_and_future_snapshot_not_mistaken(
 
 
 def binding(path):
-    import sqlite3
-
     with sqlite3.connect(path) as conn:
         return json.loads(
             dict(conn.execute("SELECT key,value FROM effect_meta"))[
@@ -598,41 +600,34 @@ def binding(path):
     "annual,previous",
     [(False, "2026-02-16"), (True, "2026-02-17"), (True, "2026-02-16")],
 )
-def test_each_exception_protects_actual_full_two_account_binding(
-    tmp_path, monkeypatch, annual, previous
-):
+def test_each_exception_reaches_real_cutover(tmp_path, monkeypatch, annual, previous):
     data, path, storage, calendar, _ = seed_gap(
-        tmp_path, monkeypatch, annual=annual, only_two=True, previous=previous
+        tmp_path, monkeypatch, annual=annual, only_two=False,
+        include_options=False, previous=previous,
     )
+    path = path.rename(data / "portfolio.sqlite3")
     output = tmp_path / "shadow-bound.sqlite3"
-    result = parity(
-        data, path, storage, calendar, out_sqlite_shadow_effects_path=output
-    )
-    assert migration._sqlite_account_ids(path) == ["lx", "sy"]
-    assert result["ok"] and result["mode"] == "business_parity"
-    assert not result["coverage"]["complete_cutover_parity"]
+    result = parity(data, path, storage, calendar, out_sqlite_shadow_effects_path=output)
+    assert result["ok"] and result["mode"] == "full_parity"
+    assert result["coverage"]["complete_cutover_parity"]
     proof = binding(output)
-    assert (
-        proof["complete_account_scope"] is False
-        and proof["l2_verification_pending"] is False
-    )
+    assert proof["complete_account_scope"] is True
     assert proof["nav_null_exceptions"] == result["l2"]["nav_null_exceptions"]
-    with pytest.raises(
-        migration.MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"
-    ):
-        migration._verify_shadow_binding(
-            output,
-            shadow_chains=migration._read_effects_snapshot(output),
-            live_effects_database_id="unused",
-        )
+    if annual and previous == "2026-02-16":
+        assert {(r["account"], r["field"]) for r in proof["nav_null_exceptions"]} == {
+            ("lx", "pnl"), ("sy", "pnl"), ("sy", "ytd_pnl"),
+        }
+    _assert_baseline(data, path, output, calendar, tmp_path, monkeypatch)
 
 
+@pytest.mark.parametrize("only_two", [True, False])
 def test_continuous_complete_metrics_keep_original_cutover_coverage(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, only_two
 ):
     data, path, storage, calendar, _ = seed_gap(
-        tmp_path, monkeypatch, only_two=True, previous="2026-02-17"
+        tmp_path, monkeypatch, only_two=only_two, include_options=False, previous="2026-02-17"
     )
+    path = path.rename(data / "portfolio.sqlite3")
     output = tmp_path / "strict.sqlite3"
     result = parity(
         data, path, storage, calendar, out_sqlite_shadow_effects_path=output
@@ -645,6 +640,230 @@ def test_continuous_complete_metrics_keep_original_cutover_coverage(
         proof["complete_account_scope"] is True
         and proof["l2_verification_pending"] is False
     )
+
+    _assert_baseline(data, path, output, calendar, tmp_path, monkeypatch)
+
+
+def _assert_baseline(data, path, output, calendar, tmp_path, monkeypatch, target=TARGET):
+    monkeypatch.setenv("PM_STORAGE_BACKEND", "sqlite")
+    monkeypatch.setenv("PM_DATA_DIR", str(data))
+    monkeypatch.setenv("PM_SQLITE_DB_PATH", str(path))
+    monkeypatch.setenv("PM_CASH_FLOW_EFFECTS_DB_PATH", str(data / "cash_flow_effects.sqlite3"))
+    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    scanned = []
+    scan = CashFlowEffectService.scan
+
+    def record_scan(self, *, account=None, **kwargs):
+        scanned.append(account)
+        return scan(self, account=account, **kwargs)
+
+    monkeypatch.setattr(CashFlowEffectService, "scan", record_scan)
+    baseline = migration.prepare_cutover_baseline(
+        recovery_dir=tmp_path / "recovery", baseline_out=tmp_path / "baseline.json",
+        data_dir=data, shadow_effects_db_path=output, rehearsal_accounts=["lx", "sy"],
+        rehearsal_nav_date=target, calendar=calendar, price_fetcher=_FrozenPriceFetcher(),
+    )
+    assert set(scanned) == {"lx", "sy"}
+    assert baseline["ok"] and baseline["lag_check"]["shadow_binding_verified"]
+    assert baseline["rehearsal"]["calculated_accounts"] == ["lx", "sy"]
+
+
+def _null_book(tmp_path, monkeypatch):
+    data, path, storage, calendar, _ = seed_gap(
+        tmp_path, monkeypatch, annual=True, only_two=False, include_options=False
+    )
+    path = path.rename(data / "portfolio.sqlite3")
+    output = tmp_path / "proof.sqlite3"
+    result = parity(data, path, storage, calendar, out_sqlite_shadow_effects_path=output)
+    assert result["coverage"]["complete_cutover_parity"]
+    return data, path, output, calendar
+
+
+def test_cutover_revalidates_null_evidence_against_current_book(tmp_path, monkeypatch):
+    data, path, output, calendar = _null_book(tmp_path, monkeypatch)
+    original = binding(output)
+
+    def check():
+        return migration.check_effects_scan_lag(
+            live_effects_db_path=data / "cash_flow_effects.sqlite3",
+            shadow_effects_db_path=output, live_portfolio_db_path=path,
+            live_operation_db_path=data / "pm_operation_state.sqlite3",
+            live_data_dir=data, calendar=calendar,
+        )
+
+    def replace(proof):
+        raw = json.dumps(proof)
+        with sqlite3.connect(output) as conn:
+            conn.executemany("UPDATE effect_meta SET value=? WHERE key=?", [
+                (raw, "shadow_binding_json"),
+                (hashlib.sha256(raw.encode()).hexdigest(), "shadow_binding_sha256"),
+            ])
+
+    assert check()["ok"]
+    for change in [
+        {"nav_null_exceptions": []}, {"nav_trial_sha256": None},
+        {"calculable_nav_date": "2026-02-19"},
+        {"nav_null_exceptions": original["nav_null_exceptions"] * 2},
+        {"nav_null_exceptions": original["nav_null_exceptions"][:-1]},
+    ]:
+        replace(dict(original, **change))
+        with pytest.raises(migration.MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"):
+            check()
+
+    # Recompute both checksums. The verifier must still compare live facts.
+    for field, value in [
+        ("history_digest", "0" * 64), ("history_count", 1),
+        ("missing_business_dates", ["2026-02-15"]), ("baseline_date", "2026-02-15"),
+    ]:
+        forged = copy.deepcopy(original)
+        annotations = forged["nav_null_exceptions"]
+        next(r for r in annotations if r["field"] == "pnl")[field] = value
+        forged["nav_trial_sha256"] = migration._nav_trial_digest(
+            forged, sorted([r["account"], r["field"]] for r in annotations)
+        )
+        replace(forged)
+        with pytest.raises(migration.MigrationError, match="STALE_SHADOW_EFFECTS_DB"):
+            check()
+    replace(original)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE nav_history SET nav='1.1' WHERE account='sy' AND date='2026-02-16'")
+    with pytest.raises(migration.MigrationError, match="STALE_SHADOW_EFFECTS_DB"):
+        check()
+
+
+@pytest.mark.parametrize("damage", ["year", "day", "unreadable"])
+def test_available_or_unreadable_history_never_counts_as_absence(tmp_path, monkeypatch, damage):
+    data, path, output, calendar = _null_book(tmp_path, monkeypatch)
+    with sqlite3.connect(path) as conn:
+        if damage == "unreadable":
+            conn.execute("UPDATE nav_history SET details_json='[]' WHERE account='sy'")
+        else:
+            day = "2025-06-01" if damage == "year" else "2026-02-17"
+            conn.execute(
+                """INSERT INTO nav_history(record_id, account, date, total_value, shares, nav,
+                   details_json, created_at_utc, updated_at_utc)
+                   SELECT 'restored', account, ?, total_value, shares, nav, ?, created_at_utc, updated_at_utc
+                   FROM nav_history WHERE account='sy' AND date='2026-02-16'""",
+                (day, final_details(day)),
+            )
+    with pytest.raises(migration.MigrationError, match="STALE_SHADOW_EFFECTS_DB"):
+        _assert_baseline(data, path, output, calendar, tmp_path, monkeypatch)
+    assert not (tmp_path / "recovery").exists()
+
+
+@pytest.mark.parametrize("damage", ["wrong_date", "fabricated_zero", "missing_metric", "missing_proof"])
+def test_t0_replays_exact_null_permissions(tmp_path, monkeypatch, damage):
+    data, path, output, calendar = _null_book(tmp_path, monkeypatch)
+    target = "2026-02-19" if damage == "wrong_date" else TARGET
+
+    def change(job, result):
+        row = next(r for r in result["items"] if r["account"] == "sy")
+        if damage == "fabricated_zero":
+            row["nav_result"]["ytd_pnl"] = 0
+        elif damage == "missing_metric":
+            row["nav_result"]["mtd_pnl"] = "NaN"
+        elif damage == "missing_proof":
+            del row["nav_result"]["pnl"]
+
+    mutate_trial(monkeypatch, change)
+    with pytest.raises(migration.MigrationError, match="T0_REHEARSAL_FAILED"):
+        _assert_baseline(data, path, output, calendar, tmp_path, monkeypatch, target)
+    assert not (tmp_path / "baseline.json").exists()
+
+
+def test_lx_missing_annual_history_remains_business_only(tmp_path, monkeypatch):
+    data, _, storage, calendar, _ = seed_gap(tmp_path, monkeypatch, previous="2026-02-17")
+    tables = storage.client.tables
+    tables["nav_history"] = [
+        row for row in tables["nav_history"]
+        if not (row["fields"]["account"] == "lx" and row["fields"]["date"].startswith("2025"))
+    ]
+    path, storage = reimport(tmp_path, data, storage)
+    result = parity(data, path, storage, calendar)
+    assert result["ok"] and result["mode"] == "business_parity"
+    assert [(r["account"], r["field"]) for r in result["l2"]["nav_null_exceptions"]] == [("lx", "ytd_pnl")]
+    assert not result["coverage"]["complete_cutover_parity"]
+
+
+def test_cutover_rejects_old_partial_and_tampered_proofs(tmp_path, monkeypatch):
+    data, path, storage, calendar, _ = seed_gap(
+        tmp_path, monkeypatch, only_two=False, previous="2026-02-17"
+    )
+    output = tmp_path / "proof.sqlite3"
+    result = parity(data, path, storage, calendar, out_sqlite_shadow_effects_path=output)
+    assert result["coverage"]["complete_cutover_parity"]
+    original = binding(output)
+
+    def check():
+        return migration.check_effects_scan_lag(
+            live_effects_db_path=data / "cash_flow_effects.sqlite3",
+            shadow_effects_db_path=output,
+        )
+
+    assert check()["ok"]
+    with sqlite3.connect(output) as conn:
+        def set_meta(key, value):
+            conn.execute("UPDATE effect_meta SET value=? WHERE key=?", (value, key))
+            conn.commit()
+
+        old = "pm.shadow_effects_binding.v1"
+        set_meta("shadow_scan_binding_version", old)
+        with pytest.raises(migration.MigrationError, match="STALE_SHADOW_EFFECTS_DB"):
+            check()
+        set_meta("shadow_scan_binding_version", migration.SHADOW_BINDING_VERSION)
+        set_meta("shadow_binding_json", "{}")
+        with pytest.raises(migration.MigrationError, match="STALE_SHADOW_EFFECTS_DB"):
+            check()
+        for key, value in [
+            ("binding_version", old), ("complete_account_scope", None),
+            ("complete_account_scope", False), ("l2_verification_pending", True),
+            ("business_accounts", ["lx"]), ("business_accounts", ["sy"]),
+            ("business_accounts", ["lx", "sy", "hb"]),
+            ("business_accounts", ["lx", "other"]),
+            ("nav_null_exceptions", [{"account": "lx", "field": "pnl"}]),
+            ("nav_null_exceptions", None),
+        ]:
+            proof = dict(original)
+            if value is None:
+                del proof[key]
+            else:
+                proof[key] = value
+            raw = json.dumps(proof)
+            set_meta("shadow_binding_json", raw)
+            set_meta("shadow_binding_sha256", hashlib.sha256(raw.encode()).hexdigest())
+            with pytest.raises(migration.MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"):
+                check()
+
+
+@pytest.mark.parametrize("change", [
+    "INSERT INTO accounts(account_id,display_name,status,created_at_utc,updated_at_utc) "
+    "VALUES ('unexpected','Unexpected','archived','2026-01-01','2026-01-01')",
+    "UPDATE accounts SET nav_enabled=0 WHERE account_id='sy'",
+    "UPDATE accounts SET status='archived' WHERE account_id='lx'",
+    "DELETE FROM accounts WHERE account_id='lx'",
+    "DELETE FROM accounts WHERE account_id='sy'",
+])
+def test_cutover_rechecks_live_accounts(tmp_path, monkeypatch, change):
+    data, path, storage, calendar, _ = seed_gap(
+        tmp_path, monkeypatch, only_two=False, previous="2026-02-17"
+    )
+    output = tmp_path / "proof.sqlite3"
+    assert parity(data, path, storage, calendar, out_sqlite_shadow_effects_path=output)[
+        "coverage"
+    ]["complete_cutover_parity"]
+    with sqlite3.connect(path) as conn:
+        conn.execute(change)
+    if change.startswith("INSERT"):
+        fresh = tmp_path / "extra-account.sqlite3"
+        result = parity(data, path, storage, calendar, out_sqlite_shadow_effects_path=fresh)
+        assert not result["coverage"]["complete_cutover_parity"]
+        assert binding(fresh)["complete_account_scope"] is False
+    with pytest.raises(migration.MigrationError, match="SCOPED_SHADOW_NOT_CUTOVER_READY"):
+        migration.check_effects_scan_lag(
+            live_effects_db_path=data / "cash_flow_effects.sqlite3",
+            shadow_effects_db_path=output, live_portfolio_db_path=path,
+            live_data_dir=data, calendar=calendar,
+        )
 
 
 def test_mixed_accounts_do_not_share_a_daily_null_permission(tmp_path, monkeypatch):

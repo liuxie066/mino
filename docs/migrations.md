@@ -271,29 +271,38 @@ must agree. Equal truncated lists alone do not establish missing annual history.
 `nav_null_refusals` preserves failures of these proofs. No live NAV workflow or
 history is changed. Daily and annual permissions are evaluated independently.
 
-Any use of either exception remains business-only, even if the stored portfolio
-contains only the two selected accounts. Combined shadow output is bound as
-ineligible while L2 is pending; after verification its binding contains the null
-annotations and remains ineligible for complete cutover. Only an ordinary strict
-successful run without exceptions can retain its previous full-storage qualifier.
-Standalone shadow and the existing independent full-storage/T0 protections are
-unchanged. CLI parity commands forward these annotations and coverage flags. A local
-LX/SY-only integrity claim must use a newly constructed two-account sample (or
-explicitly compare only those accounts); the unscoped L1 tool does not become an
-account-filtered check. Existing full-storage backup/restore and mandatory gates
-remain unchanged.
+#### Cutover eligibility and replay
 
 Full import, L1, integrity checks, consistent backup and empty-directory restore
-retain **all** history, including HB. `coverage.complete_business_parity` identifies
-all configured business accounts; a single-account run is a `partial_diagnostic`.
-`coverage.complete_cutover_parity` additionally requires full storage account
-coverage. A business shadow whose scope excludes historical stored accounts is
-bound as partial and rejected by the full-storage cutover verifier
-(`SCOPED_SHADOW_NOT_CUTOVER_READY`). A successful two-account run is therefore not
-permission or sufficient evidence to switch the complete database. Where the
-source retains HB, the cutover examples below require separate full-storage
-acceptance; do not re-enable HB settlement or widen the business scope to bypass
-that boundary.
+retain **all** history, including HB. `coverage.complete_business_parity` describes
+coverage of the configured business accounts. For `coverage.complete_cutover_parity`,
+the configuration and selection must both contain exactly LX and SY. Both must
+be active and NAV-enabled in SQLite. Only HB may also be present. Its historical
+business metrics are outside the decision. L1, shadow and L2 must pass with no
+null refusals. Both Scenario B outputs must agree exactly with the proved
+account, date and field for each null. Cutover accepts only these cases.
+
+- LX or SY `pnl` requires a `history_gap` with at least one missing intermediate
+  trading day. A weekend or normal market closure alone remains business-only.
+- SY `ytd_pnl` requires `missing_previous_calendar_year` with a complete, readable
+  history containing no row in that year. LX has no annual exception.
+
+Use a fresh combined `parity-check --shadow-effects-out` result for cutover.
+Old bindings, standalone scans and incomplete or pending proofs cannot authorize
+cutover. The v3 binding records the calculable date, annotations and a trial
+digest covering the observed null fields, evidence, portfolio ID, import manifest
+and cash flow digest. The verifier checks both database IDs, the manifest, all
+accounts' cash flows and cash holdings, and the full effects chain. For an
+exception it also reconstructs the baseline, history count and digest, and
+calendar or annual evidence from the current SQLite book. An unreadable history
+or a missing book cannot prove absence.
+
+The isolated rescan uses the same LX/SY inputs as the shadow scan. T0 requires
+`--rehearsal-accounts lx,sy` and the same calculable date as Scenario B. On the
+recovery copy both accounts must calculate successfully and reproduce the exact
+exceptions, including the cash-flow basis. All other metrics and snapshot
+digests remain mandatory. Backup and pure-filesystem T0 checks protect file
+integrity. Parity alone does not authorize a switch.
 
 Each `verify_l2_parity` run freezes option-close requests alongside quotes, FX,
 calendar and clock for both HTTP valuation and daily NAV scenarios, across both
@@ -363,7 +372,7 @@ I/O and should be confirmed in a local drill before production cutover):
 2. Run final post-freeze `import-feishu` and `parity-check` into **brand-new**
    paths outside `${PM_DATA_DIR}` (0 diff; never reuse the Phase 1/2 files, and
    supply distinct `--existing-nav-date` and `--nav-date` meeting the Phase 2
-   all-account criteria):
+   LX/SY criteria). Require `ok` and `coverage.complete_cutover_parity` to be true:
 
 ```bash
 linux_agent_pm storage import-feishu \
@@ -417,7 +426,7 @@ service:
    `live_target_snapshot` (3 live DBs + `-wal`/`-shm` +
    `compensation_tasks.jsonl`), and execute the mandatory isolated T0
    `daily-job` dry-run rehearsal on a temporary copy of the recovery set. Pass
-   `--rehearsal-nav-date <CALCULABLE_YYYY-MM-DD>` for an open trading day that
+   `--rehearsal-nav-date <CALCULABLE_YYYY-MM-DD>` for the same open trading day as Scenario B, which
    is **not yet finalized** for any account in `--rehearsal-accounts` (omitting
    it may pick a default date that is already finalized and fail closed with
    `T0_REHEARSAL_FAILED` / `skipped_existing_nav`). When
