@@ -13,6 +13,7 @@ import getpass
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -59,6 +60,7 @@ from src.maintenance.service_units import (  # noqa: E402
     SQLITE_BACKUP_SERVICE_NAME,
     SQLITE_BACKUP_TIMER_NAME,
     TIMER_NAME,
+    WEB_SERVICE_NAME,
 )
 
 # Keep in sync with src/storage/sqlite/backup.py::ONLINE_QUIESCE_MAX_TIMEOUT_SECONDS
@@ -470,7 +472,7 @@ def detect_plaintext_lynx_shadows(paths: InstallPaths) -> list[dict[str, str]]:
     return sorted(findings, key=lambda item: (item["location"], item["key"]))
 
 
-def _read_target_env_deployment_overrides(path: str | Path | None) -> dict[str, str]:
+def _read_target_env_deployment_overrides(path: str | Path | None, *, keys=None) -> dict[str, str]:
     """Read only non-secret deployment override flags from the target env file."""
     if path is None:
         return {}
@@ -491,7 +493,7 @@ def _read_target_env_deployment_overrides(path: str | Path | None) -> dict[str, 
             if key in seen:
                 raise ValueError(f"duplicate target env key: {key}")
             seen.add(key)
-            if key in TARGET_ENV_DEPLOYMENT_OVERRIDE_KEYS:
+            if key in (TARGET_ENV_DEPLOYMENT_OVERRIDE_KEYS if keys is None else keys):
                 overrides[key] = _unquote_env_value(raw_value)
     return overrides
 
@@ -1165,6 +1167,126 @@ WantedBy=multi-user.target
 """
 
 
+def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
+    from src.web.config import load_web_settings
+
+    payload = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) if paths.config_file.exists() else {}
+    env = {} if paths.env_file.exists() else {"PM_DATA_DIR": str(paths.data_dir)}
+    keys = {"PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
+            "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR"}
+    overrides = _read_target_env_deployment_overrides(paths.env_file, keys=keys)
+    env.update(overrides)
+    configured = enable or (isinstance(payload, dict) and "web" in payload) or any(
+        key.startswith("PM_WEB_") for key in overrides
+    )
+    settings = load_web_settings(
+        paths.config_file if paths.config_file.exists() else Path(os.devnull),
+        environ=env, repo_root=paths.app_dir,
+    )
+    return settings, configured
+
+
+def _verify_web_auth(settings, *, run_user: str) -> None:
+    from src.web.auth import _resolve_safe_auth_paths
+
+    hint = f'sudo -u "{run_user}" pm web auth init'
+    try:
+        uid = pwd.getpwnam(run_user).pw_uid
+        _, auth, db = _resolve_safe_auth_paths(settings.auth_db_path, check_file=True)
+        directory, database = auth.lstat(), db.lstat()
+        if (stat.S_IMODE(directory.st_mode) != 0o700
+                or stat.S_IMODE(database.st_mode) != 0o600
+                or directory.st_uid != uid or database.st_uid != uid):
+            raise ValueError("auth ownership/mode mismatch")
+    except (OSError, KeyError, ValueError) as exc:
+        raise RuntimeError(f"Web authentication preflight failed ({exc}); run {hint}") from exc
+
+
+def _validate_web_state(settings, *, run_user: str) -> Path:
+    from src.web.auth import _resolve_safe_auth_paths
+
+    directory, _, _ = _resolve_safe_auth_paths(settings.auth_db_path, check_file=False)
+    uid = pwd.getpwnam(run_user).pw_uid
+    if os.geteuid() != 0:
+        parent = next(parent for parent in directory.parents if parent.exists())
+        invalid_owner = directory.exists() and directory.lstat().st_uid != uid
+        cannot_create = not directory.exists() and (uid != os.geteuid() or not os.access(parent, os.W_OK | os.X_OK))
+        if invalid_owner or cannot_create:
+            raise RuntimeError(f"web.state_dir must be owned/creatable by {run_user}; rerun installer as root")
+    return directory
+
+
+def _prepare_web_state(settings, *, run_user: str) -> None:
+    directory = _validate_web_state(settings, run_user=run_user)
+    directory.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        subprocess.run(["chown", "-h", run_user, str(directory)], check=True)
+    directory.chmod(0o700)
+
+
+def _systemd_path_argument(path: Path, *, optional: bool = False) -> str:
+    value = ("-" if optional else "") + str(path)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError("systemd path must not contain control characters")
+    value = value.replace("%", "%%")
+    if any(ch.isspace() or ch in '\\"' for ch in value):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return value
+
+
+def render_web_service_unit(paths: InstallPaths, *, run_user: str, settings=None) -> str:
+    settings = settings or _load_install_web_settings(paths)[0]
+    writes = list(dict.fromkeys(Path(os.path.abspath(p)) for p in (
+        settings.state_dir, settings.data_dir, settings.sqlite_db_path.parent,
+        settings.effects_db_path.parent, settings.operation_state_db_path.parent,
+    )))
+    required = {Path(os.path.abspath(p)) for p in (
+        settings.state_dir, settings.data_dir, settings.sqlite_db_path.parent,
+    )}
+    write_arguments = [_systemd_path_argument(p, optional=p not in required and not p.exists()) for p in writes]
+    reads = (paths.app_dir, paths.python_bin, paths.config_file, paths.env_file)
+
+    def in_home(path):
+        candidates = (Path(os.path.abspath(path)), Path(path).resolve(strict=False))
+        roots = [Path(root) for root in ("/home", "/root", "/run/user")]
+        roots.extend(root.resolve(strict=False) for root in tuple(roots))
+        return any(candidate.is_relative_to(root) for candidate in candidates for root in roots)
+
+    protect_home = "no" if any(map(in_home, writes)) else "read-only" if any(map(in_home, reads)) else "yes"
+    config_line = _format_systemd_env_line("PORTFOLIO_CONFIG_FILE", str(_absolute_config_file(paths.config_file)))
+    return f"""[Unit]
+Description=portfolio-management read-only Web dashboard
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User={run_user}
+WorkingDirectory={paths.app_dir}
+Environment=TZ=Asia/Shanghai
+{config_line}
+EnvironmentFile={paths.env_file}
+ExecStart={paths.python_bin} {paths.app_dir / 'scripts/serve_web.py'}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome={protect_home}
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths={' '.join(write_arguments)}
+MemoryHigh=96M
+MemoryMax=160M
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def render_quality_service_unit(
     paths: InstallPaths,
     *,
@@ -1421,6 +1543,7 @@ def _unit_paths(paths: InstallPaths) -> dict[str, Path]:
         "cash_flow_service": paths.systemd_dir / CASH_FLOW_SERVICE_NAME,
         "cash_flow_timer": paths.systemd_dir / CASH_FLOW_TIMER_NAME,
         "api_service": paths.systemd_dir / API_SERVICE_NAME,
+        "web_service": paths.systemd_dir / WEB_SERVICE_NAME,
         "quality_service": paths.systemd_dir / QUALITY_SERVICE_NAME,
         "quality_timer": paths.systemd_dir / QUALITY_TIMER_NAME,
         "receipt_service": paths.systemd_dir / RECEIPT_SERVICE_NAME,
@@ -2047,6 +2170,7 @@ def _validate_install_args(args) -> None:
 
 def _resolve_plan_flags(args, paths: InstallPaths) -> dict[str, object]:
     _validate_install_args(args)
+    _load_install_web_settings(paths, enable=args.enable_web_service)
     units = _unit_paths(paths)
     (
         unit_backup_quiesce_mode,
@@ -2169,6 +2293,7 @@ def _build_plan_from_resolved(
             "sqlite_backup_service": str(units["sqlite_backup_service"]),
             "sqlite_backup_timer": str(units["sqlite_backup_timer"]),
             "holdings_event_service": str(units["holdings_event_service"]),
+            "web_service": str(units["web_service"]),
             "feishu_preflight_service": str(units["feishu_preflight_service"]),
             "python_bin": str(paths.python_bin),
             "launcher": str(paths.launcher_path),
@@ -2197,6 +2322,7 @@ def _build_plan_from_resolved(
         "systemd": {
             "enable_timers": bool(args.enable_timer),
             "enable_api_service": bool(args.enable_api_service),
+            "enable_web_service": bool(args.enable_web_service),
             "enable_quality_timer": bool(args.enable_quality_timer),
             "enable_sqlite_backup_timer": bool(
                 getattr(args, "enable_sqlite_backup_timer", False)
@@ -2579,8 +2705,15 @@ def apply_install(args) -> dict:
         }
     )
 
+    web_settings, prepare_web_state = _load_install_web_settings(paths, enable=args.enable_web_service)
+    if args.enable_web_service:
+        _verify_web_auth(web_settings, run_user=args.run_user)
+    if prepare_web_state:
+        _validate_web_state(web_settings, run_user=args.run_user)
+
     # Render all assets in memory before any directory creation, ownership changes, or writes.
     pending_writes: list[tuple[Path, str, int, bool]] = [
+        (units["web_service"], render_web_service_unit(paths, run_user=args.run_user, settings=web_settings), 0o644, True),
         (paths.env_file, rendered_env, 0o600, False),
         (paths.launcher_path, render_launcher(paths), 0o755, True),
         (
@@ -2753,6 +2886,8 @@ def apply_install(args) -> dict:
     )
 
     _mkdirs([paths.config_dir, paths.data_dir, paths.reports_dir, paths.systemd_dir, paths.launcher_path.parent])
+    if prepare_web_state:
+        _prepare_web_state(web_settings, run_user=args.run_user)
     ownership_commands = _prepare_runtime_ownership(paths, run_user=args.run_user)
 
     writes: dict[str, str] = {str(paths.config_file): "verified_existing"}
@@ -2788,6 +2923,8 @@ def apply_install(args) -> dict:
             CASH_FLOW_TIMER_NAME,
             RECEIPT_TIMER_NAME,
         ])
+    if args.enable_web_service:
+        systemd_commands.append(["systemctl", "enable", "--now", WEB_SERVICE_NAME])
     if args.enable_api_service:
         systemd_commands.append(["systemctl", "enable", "--now", API_SERVICE_NAME])
     if args.enable_quality_timer:
@@ -2931,6 +3068,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="disabled safety flag; production config is never overwritten",
     )
+    parser.add_argument("--enable-web-service", action="store_true", help="enable the read-only Web dashboard after auth preflight")
     parser.add_argument("--enable-timer", action="store_true", help="run systemctl enable --now for all three timers")
     parser.add_argument(
         "--enable-api-service",

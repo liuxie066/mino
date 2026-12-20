@@ -368,7 +368,8 @@ I/O and should be confirmed in a local drill before production cutover):
    `portfolio-cash-flow-scan.timer`, `portfolio-quality-refresh.timer`,
    `portfolio-receipt-dispatch.timer`) and `portfolio-holdings-event-listener.service`,
    wait for oneshots to exit, gracefully stop `portfolio-management-api.service`,
-   and set the Feishu Bitable base to read-only.
+   stop `portfolio-web.service` if installed or enabled,
+   and set the Feishu Bitable base to read-only. Keep Web stopped until T1 verification completes.
 2. Run final post-freeze `import-feishu` and `parity-check` into **brand-new**
    paths outside `${PM_DATA_DIR}` (0 diff; never reuse the Phase 1/2 files, and
    supply distinct `--existing-nav-date` and `--nav-date` meeting the Phase 2
@@ -446,7 +447,9 @@ linux_agent_pm storage cutover-baseline \
   --json
 ```
 
-5. Do not open any SQLite connection (not even `?mode=ro`) to the live target
+5. Keep `portfolio-web.service` stopped from `cutover-baseline` through
+   `verify-t0`; restart it only after entering T1 and completing verification.
+   Do not open any SQLite connection (not even `?mode=ro`) to the live target
    DBs between baseline capture and unfreeze. Run pure-filesystem pre-unfreeze
    verification as `${PM_RUN_USER}` with the same `PORTFOLIO_CONFIG_FILE`,
    `PM_DATA_DIR`, and `PM_MIGRATION_DIR` bound (no Agent credential required):

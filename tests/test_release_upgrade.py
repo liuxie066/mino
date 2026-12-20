@@ -14,7 +14,7 @@ from src.maintenance import service_units as units
 
 
 def prepared(root):
-    files = {name: name for name in ["VERSION", "pm", "scripts/serve.py", "scripts/pm.py", "requirements.txt", "src/service/http.py"]}
+    files = {name: name for name in ["VERSION", "pm", "scripts/serve.py", "scripts/serve_web.py", "scripts/pm.py", "requirements.txt", "src/service/http.py"]}
     files["VERSION"] = root.name
     for name, value in files.items():
         path = root / name
@@ -30,8 +30,7 @@ def prepared(root):
     return root
 
 
-@pytest.fixture
-def deployment(tmp_path, monkeypatch):
+def create_deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade.sys, "platform", "linux")
     releases = tmp_path / "releases"
     old, previous, target, future = [prepared(releases / version) for version in ["1.0.0", "1.0.1", "1.0.2", "2.0.0"]]
@@ -63,7 +62,7 @@ def deployment(tmp_path, monkeypatch):
                            locks=locks, optional_locks=optional_locks,
                            calls=calls, forbidden=forbidden, failure=None, fail_once=False,
                            stale_preflight=False, missing_preflight=False, invocation="before",
-                           jobs_busy=False, optional_installed=False, optional_job_busy=False,
+                           jobs_busy=False, web_installed=False, web_active="inactive", web_substate=None, web_failure=None, optional_installed=False, optional_job_busy=False,
                            unit_exec={},
                            timers={u: "active" for u in units.TIMERS},
                            optional_timers={u: "inactive" for u in units.OPTIONAL_TIMERS},
@@ -71,7 +70,7 @@ def deployment(tmp_path, monkeypatch):
     case.timers[units.TIMERS[-1]] = "inactive"
 
     def process_paths(target_path):
-        for pid in ["100", "101"]:
+        for pid in ["100", "101", "102"]:
             p = proc / pid
             p.mkdir(exist_ok=True)
             for name in ["cwd", "exe"]:
@@ -80,10 +79,16 @@ def deployment(tmp_path, monkeypatch):
                 link.symlink_to(target_path if name == "cwd" else target_path / ".venv/bin/python")
             (p / "fd").mkdir(exist_ok=True)
             (p / "maps").write_text("")
-            script = "scripts/serve.py" if pid == "100" else "scripts/pm.py"
+            script = "scripts/serve_web.py" if pid == "102" else "scripts/serve.py" if pid == "100" else "scripts/pm.py"
             (p / "cmdline").write_bytes((str(current / ".venv/bin/python") + "\0" + str(current / script) + "\0").encode())
             if case.failure == "cmdline" and target_path == target:
                 (p / "cmdline").write_bytes(b"/usr/bin/python\0/tmp/other.py\0")
+            if pid == "102" and target_path == target:
+                if case.web_failure == "entry":
+                    (p / "cmdline").write_bytes(b"/bad/python\0/bad/web.py\0")
+                if case.web_failure == "cwd":
+                    (p / "cwd").unlink()
+                    (p / "cwd").symlink_to(previous)
             (p / "environ").write_bytes(("PORTFOLIO_CONFIG_FILE=" + str(config / "config.yaml") + "\0PM_DATA_DIR=" + str(runtime / ".data") + "\0PM_REPORTS_DIR=" + str(runtime / "reports") + "\0").encode())
 
     process_paths(previous)
@@ -101,6 +106,12 @@ def deployment(tmp_path, monkeypatch):
                 unit = names[0]
                 if "--property=InvocationID" in names:
                     return result(command, case.invocation)
+                if unit == units.WEB_SERVICE_NAME:
+                    state = {"LoadState": "loaded" if case.web_installed else "not-found",
+                             "ActiveState": case.web_active, "SubState": case.web_substate or ("running" if case.web_active == "active" else "dead"),
+                             "MainPID": "102" if case.web_active == "active" else "0",
+                             "WorkingDirectory": str(current), "ExecStart": "web", "UnitFileState": "disabled"}
+                    return result(command, "\n".join(k + "=" + v for k, v in state.items()))
                 if unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS):
                     if not case.optional_installed:
                         return result(command, "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nUnitFileState=\nWorkingDirectory=\nExecStart=\n")
@@ -118,11 +129,13 @@ def deployment(tmp_path, monkeypatch):
                          "WorkingDirectory": str(current), "ExecStart": case.unit_exec.get(unit, str(current / ".venv/bin/python") + " " + str(current / script))}
                 return result(command, "\n".join(k + "=" + v for k, v in state.items()))
             if action in {"start", "stop"}:
-                assert set(names) <= {*units.TIMERS, *units.OPTIONAL_TIMERS, *units.SERVICES, units.FEISHU_PREFLIGHT_SERVICE_NAME}
+                assert set(names) <= {*units.TIMERS, *units.OPTIONAL_TIMERS, *units.SERVICES, *units.OPTIONAL_SERVICES, units.FEISHU_PREFLIGHT_SERVICE_NAME}
                 if (case.failure == "restart" and unit_or_worker(names) and action == "start"
                         and current.resolve() == target and not case.fail_once):
                     case.fail_once = True
                     return result(command, code=1)
+                if units.WEB_SERVICE_NAME in names:
+                    case.web_active = "active" if action == "start" else "inactive"
                 for unit in names:
                     if unit in units.TIMERS:
                         if case.failure == "timer" and action == "start" and current.resolve() == target:
@@ -164,6 +177,11 @@ def deployment(tmp_path, monkeypatch):
     case.preview = lambda: upgrade.activate_release(**case.arguments)
     case.apply = lambda digest: upgrade.activate_release(**case.arguments, apply=True, confirm=True, expected_plan_sha256=digest)
     return case
+
+
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    return create_deployment(tmp_path, monkeypatch)
 
 
 def unit_or_worker(names):
