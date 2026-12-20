@@ -59,6 +59,8 @@ def _make_app(tmp_path: Path, *, port: int = 8767):
         default_account="acct_primary",
         rate_limit=RateLimitConfig(),
     )
+    from web_data_support import seed_portfolio
+    seed_portfolio(settings)
     auth = AuthStore.initialize(settings.auth_db_path, "initial-pw-123", username="user")
     return settings, auth, create_app(settings, auth)
 
@@ -195,8 +197,8 @@ def test_login_page_shell_and_mp4_range_206_response(tmp_path: Path):
     shell = client.get("/")
     assert shell.status_code == 200
     assert "Mino" in shell.text
-    assert "欢迎使用 Mino" in shell.text
-    assert "投资组合功能暂未开放。你可以在这里修改密码或切换外观。" in shell.text
+    assert "持仓快照" in shell.text
+    assert "历史净值明细" in shell.text
     assert "修改密码后，所有设备都需要重新登录。" in shell.text
     assert "退出登录" in shell.text
     for internal in ("只读工作台外壳", "会话已验证", "Phase ", "组合业务页待接入", "CIDR", "scrypt-v1"):
@@ -230,6 +232,10 @@ def _find_free_port() -> int:
 
 @pytest.mark.skipif(not CHROME_BINARY.is_file(), reason="local Google Chrome binary not available")
 def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp_path: Path):
+    run_chrome_flow(tmp_path)
+
+
+def run_chrome_flow(tmp_path: Path, workspace_flow=None):
     import websockets
 
     web_port = _find_free_port()
@@ -468,7 +474,7 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                         const user = document.getElementById('current-username');
                         const original = user.textContent;
                         user.textContent = 'W'.repeat(100);
-                        const buttons = document.querySelectorAll('.topbar button');
+                        const buttons = document.querySelectorAll('#account-menu-btn');
                         const aligned = [...buttons].every(b =>
                             b.getBoundingClientRect().top === buttons[0].getBoundingClientRect().top);
                         const fits = document.documentElement.scrollWidth <= innerWidth;
@@ -476,13 +482,16 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                         return aligned && fits;
                     })()
                 """)
-                await check_button_sizes('.topbar button', [44, 8, 12])
+                await check_button_sizes('#account-menu-btn', [44, 8, 12])
                 await send_cmd("Emulation.setDeviceMetricsOverride", {
                     "width": 820, "height": 900, "deviceScaleFactor": 1, "mobile": False,
                 })
-                await check_button_sizes('.topbar button', [40, 8, 12])
-                assert await eval_js("getComputedStyle(document.querySelector('.topbar-right')).gap") == "8px"
+                await check_button_sizes('#account-menu-btn', [40, 8, 12])
+                assert await eval_js("getComputedStyle(document.querySelector('.modal-actions')).gap") == "8px"
                 csp_violations.extend(await eval_js("window.__cspViolations || []"))
+
+                if workspace_flow is not None:
+                    await workspace_flow(send_cmd, eval_js, wait_until)
 
                 # 5. Capture current session cookie before password change so we verify old session revocation
                 cookies_before = await send_cmd("Network.getCookies", {"urls": [base_url]})
@@ -510,7 +519,7 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
                 # A wide touchscreen still needs full-size targets.
                 await send_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True})
                 await check_button_sizes('.modal-actions button', [44, 8, 12])
-                await check_button_sizes('.topbar button', [44, 8, 12])
+                await check_button_sizes('#account-menu-btn', [44, 8, 12])
                 await send_cmd("Emulation.setDeviceMetricsOverride", {
                     "width": 320, "height": 568, "deviceScaleFactor": 1, "mobile": True,
                 })
