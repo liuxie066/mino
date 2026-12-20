@@ -2,6 +2,7 @@
 :root {
   --bg: #F7F9FC;
   --surface: #FFFFFF;
+  --brand-icon: url("favicon.svg");
   --surface-subtle: #F3F6FA;
   --surface-hover: #F7F9FC;
   --text: #1A2C44;
@@ -9,9 +10,11 @@
   --muted: #697386;
   --border: #E3E8EE;
   --border-subtle: #EDF1F7;
-  --accent: #635BFF;
-  --accent-hover: #5249F5;
-  --accent-soft: rgba(99, 91, 255, 0.09);
+  --accent: #1456EE;
+  --accent-button: var(--accent);
+  --accent-hover: #1048CF;
+  --accent-soft: rgba(20, 86, 238, 0.09);
+  --accent-shadow: rgba(20, 86, 238, 0.28);
   --up: #0E8A56;
   --up-soft: rgba(14, 138, 86, 0.10);
   --down: #DF1B41;
@@ -48,6 +51,7 @@
   :root:not([data-theme="light"]) {
     --bg: #0A101C;
     --surface: #121B2B;
+    --brand-icon: url("favicon-dark.svg");
     --surface-subtle: #182336;
     --surface-hover: #1C2940;
     --text: #F0F4F9;
@@ -55,9 +59,11 @@
     --muted: #8A99B0;
     --border: #24324A;
     --border-subtle: #1D293D;
-    --accent: #7A73FF;
-    --accent-hover: #8E88FF;
-    --accent-soft: rgba(122, 115, 255, 0.16);
+    --accent: #6798FF;
+    --accent-button: #2864EE;
+    --accent-hover: #346AF4;
+    --accent-soft: rgba(103, 152, 255, 0.16);
+    --accent-shadow: rgba(40, 100, 238, 0.28);
     --up: #30D18A;
     --up-soft: rgba(48, 209, 138, 0.14);
     --down: #FF6B81;
@@ -86,6 +92,7 @@
 :root[data-theme="dark"] {
   --bg: #0A101C;
   --surface: #121B2B;
+  --brand-icon: url("favicon-dark.svg");
   --surface-subtle: #182336;
   --surface-hover: #1C2940;
   --text: #F0F4F9;
@@ -93,9 +100,11 @@
   --muted: #8A99B0;
   --border: #24324A;
   --border-subtle: #1D293D;
-  --accent: #7A73FF;
-  --accent-hover: #8E88FF;
-  --accent-soft: rgba(122, 115, 255, 0.16);
+  --accent: #6798FF;
+  --accent-button: #2864EE;
+  --accent-hover: #346AF4;
+  --accent-soft: rgba(103, 152, 255, 0.16);
+  --accent-shadow: rgba(40, 100, 238, 0.28);
   --up: #30D18A;
   --up-soft: rgba(48, 209, 138, 0.14);
   --down: #FF6B81;
