@@ -167,6 +167,7 @@ def test_sqlite_schema_tables_pragmas_permissions_and_indexes(tmp_path):
         assert "idx_cash_flow_manual_scope" in indexes
         assert "idx_effect_apply_receipts_futu_posting" in indexes
         assert "idx_nav_history_account_date_desc" in indexes
+        assert "idx_batch_snapshot_ops_account_created" in indexes
 
         # Verify idx_cash_flow_manual_scope columns are exactly (account, flow_date, currency)
         cols = [
@@ -184,7 +185,7 @@ def test_sqlite_schema_tables_pragmas_permissions_and_indexes(tmp_path):
     # Independent readonly verification
     verified = verify_schema_readonly(storage.db_path)
     assert verified["ok"] is True
-    assert verified["schema_version"] == 2
+    assert verified["schema_version"] == 3
     assert verified["write_seq"] == 0
 
 
@@ -296,6 +297,52 @@ def test_ddl_rejects_null_or_blank_pks_missing_digest_and_bad_futu_posting(tmp_p
                 "VALUES ('eff_fp_2', 1, ?, '[]', 'lx', 'FT-2026-001', '2026-01-01T00:00:00Z')",
                 (valid_hash,),
             )
+
+    # 4. batch_snapshot_operations constraints: composite PK, 64-hex hashes, FK, non-blank checks
+    storage.accounts.create_account(account_id="sy", display_name="SY")
+    valid_digest = hashlib.sha256(b"req").hexdigest()
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            "INSERT INTO batch_snapshot_operations(account_id, client_operation_id, request_digest, "
+            "preview_hash, snapshot_id, broker, snapshot_as_of, zero_missing_in_broker, write_seq, "
+            "receipt_json, actor, created_at_utc) "
+            "VALUES ('lx', 'op-shared', ?, ?, 'msnp_lx_1', '华泰', '2026-12-21', 0, 1, '{}', "
+            "'lynx_api', '2026-12-21T00:00:00Z')",
+            (valid_digest, valid_hash),
+        )
+        conn.execute(
+            "INSERT INTO batch_snapshot_operations(account_id, client_operation_id, request_digest, "
+            "preview_hash, snapshot_id, broker, snapshot_as_of, zero_missing_in_broker, write_seq, "
+            "receipt_json, actor, created_at_utc) "
+            "VALUES ('sy', 'op-shared', ?, ?, 'msnp_sy_1', '华泰', '2026-12-21', 1, 2, '{}', "
+            "'lynx_api', '2026-12-21T00:00:00Z')",
+            (valid_digest, valid_hash),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO batch_snapshot_operations(account_id, client_operation_id, request_digest, "
+                "preview_hash, snapshot_id, broker, snapshot_as_of, zero_missing_in_broker, write_seq, "
+                "receipt_json, actor, created_at_utc) "
+                "VALUES ('lx', 'op-shared', ?, ?, 'msnp_lx_dup', '华泰', '2026-12-21', 0, 3, '{}', "
+                "'lynx_api', '2026-12-21T00:00:00Z')",
+                (valid_digest, valid_hash),
+            )
+        for bad_values in (
+            ("lx", "   ", valid_digest, valid_hash, "msnp_b1", "华泰", "2026-12-21", 0, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("lx", "op-b2", "short", valid_hash, "msnp_b2", "华泰", "2026-12-21", 0, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("lx", "op-b3", valid_digest, "short", "msnp_b3", "华泰", "2026-12-21", 0, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("lx", "op-b4", valid_digest, valid_hash, "msnp_b4", "华泰", "2026-12-21", 2, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("lx", "op-b5", valid_digest, valid_hash, "msnp_b5", "华泰", "2026-12-21", 0, 0, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("unknown_acc", "op-b6", valid_digest, valid_hash, "msnp_b6", "华泰", "2026-12-21", 0, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+            ("lx", "op-b7", valid_digest, valid_hash, "msnp_lx_1", "华泰", "2026-12-21", 0, 1, "{}", "a", "2026-12-21T00:00:00Z"),
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO batch_snapshot_operations(account_id, client_operation_id, request_digest, "
+                    "preview_hash, snapshot_id, broker, snapshot_as_of, zero_missing_in_broker, write_seq, "
+                    "receipt_json, actor, created_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    bad_values,
+                )
 
 
 def test_bounded_decimal_precision_lossless_and_out_of_domain_422(tmp_path):
@@ -865,7 +912,7 @@ def test_config_doctor_sqlite_mode_validates_existing_and_corrupt_db(tmp_path, m
     res_post = config.validate_deploy_config()
     assert res_post["success"] is True
     assert res_post["sqlite_db_exists"] is True
-    assert res_post["sqlite_schema_version"] == 2
+    assert res_post["sqlite_schema_version"] == 3
     assert res_post["sqlite_write_seq"] == 0
 
     # Corrupt DB fails closed

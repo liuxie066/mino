@@ -25,6 +25,7 @@ from datetime import date, datetime
 from decimal import Decimal
 import hashlib
 import json
+import re
 import sqlite3
 from typing import Any, Iterable, Mapping, Optional, Sequence
 import uuid
@@ -62,6 +63,7 @@ from src.time_utils import bj_now_naive
 
 
 _UNSET = object()
+_CLIENT_OPERATION_ID_RE = re.compile(r"\A(?!\.\.?\Z)[A-Za-z0-9_.:-]+\Z")
 _CASH_ASSET_BY_CURRENCY = {
     "CNY": "CNY-CASH",
     "USD": "USD-CASH",
@@ -156,6 +158,83 @@ def _extract_effect_brokers_for_account(
 def _sha256_canonical(payload: Any) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _normalize_client_operation_id(raw: Any, *, required: bool = False) -> Optional[str]:
+    if raw is None:
+        if required:
+            raise ManualHoldingError(
+                "client_operation_id is required",
+                code="INVALID_CLIENT_OPERATION_ID",
+                status_code=422,
+                details={"field": "client_operation_id"},
+            )
+        return None
+    if not isinstance(raw, str):
+        raise ManualHoldingError(
+            "client_operation_id must be a string",
+            code="INVALID_CLIENT_OPERATION_ID",
+            status_code=422,
+            details={"field": "client_operation_id"},
+        )
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned != raw
+        or len(cleaned) > 128
+        or not _CLIENT_OPERATION_ID_RE.fullmatch(cleaned)
+    ):
+        raise ManualHoldingError(
+            "client_operation_id must be 1..128 URL-safe characters matching ^(?!\\.\\.?$)[A-Za-z0-9_.:-]+$",
+            code="INVALID_CLIENT_OPERATION_ID",
+            status_code=422,
+            details={"field": "client_operation_id"},
+        )
+    return cleaned
+
+
+def _has_batch_snapshot_operations_table(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'batch_snapshot_operations'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _require_batch_snapshot_operations_table(conn: sqlite3.Connection) -> None:
+    if not _has_batch_snapshot_operations_table(conn):
+        raise ManualHoldingError(
+            "SQLite storage schema v3 (batch_snapshot_operations) is required; run storage migration first",
+            code="SCHEMA_MIGRATION_REQUIRED",
+            status_code=503,
+            details={"required_schema_version": 3, "table": "batch_snapshot_operations"},
+        )
+
+
+def _parse_stored_receipt_json(
+    raw: Any,
+    *,
+    account_id: str,
+    client_operation_id: str,
+) -> dict[str, Any]:
+    try:
+        parsed = json.loads(str(raw or ""))
+    except json.JSONDecodeError as exc:
+        raise ManualHoldingError(
+            f"corrupt persisted batch snapshot receipt for ({account_id}, {client_operation_id})",
+            code="BATCH_SNAPSHOT_RECEIPT_CORRUPT",
+            status_code=503,
+            details={"account_id": account_id, "client_operation_id": client_operation_id},
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ManualHoldingError(
+            f"invalid persisted batch snapshot receipt object for ({account_id}, {client_operation_id})",
+            code="BATCH_SNAPSHOT_RECEIPT_CORRUPT",
+            status_code=503,
+            details={"account_id": account_id, "client_operation_id": client_operation_id},
+        )
+    return parsed
 
 
 def _parse_iso_date_str(value: Any, *, field_name: str = "snapshot_as_of") -> str:
@@ -1321,6 +1400,28 @@ class ManualHoldingService:
         return normalized
 
     @staticmethod
+    def _compute_batch_request_digest(
+        *,
+        account_id: str,
+        canonical_broker: str,
+        snapshot_as_of: str,
+        zero_missing_in_broker: bool,
+        targets: Sequence[Mapping[str, Any]],
+        reason: Optional[str],
+    ) -> str:
+        cleaned_reason = str(reason).strip() if reason is not None else ""
+        payload = {
+            "contract": "pm.manual_batch_snapshot_request.v1",
+            "account_id": account_id,
+            "broker": canonical_broker,
+            "snapshot_as_of": snapshot_as_of,
+            "zero_missing_in_broker": bool(zero_missing_in_broker),
+            "targets": list(targets),
+            "reason": cleaned_reason or None,
+        }
+        return _sha256_canonical(payload)
+
+    @staticmethod
     def _compute_batch_preview_hash(
         *,
         account_id: str,
@@ -1411,6 +1512,80 @@ class ManualHoldingService:
             "to_zero": to_zero,
         }
 
+    def get_batch_snapshot_operation(
+        self,
+        *,
+        account_id: str,
+        client_operation_id: str,
+    ) -> dict[str, Any]:
+        """Read-only lookup of a committed batch-snapshot receipt scoped strictly to account_id."""
+        self._require_sqlite_storage()
+        cleaned_account_id = str(account_id or "").strip()
+        if not cleaned_account_id:
+            raise ManualHoldingError(
+                "account_id is required",
+                code="INVALID_HOLDING_PAYLOAD",
+                status_code=422,
+                details={"field": "account_id"},
+            )
+        cleaned_op_id = _normalize_client_operation_id(client_operation_id, required=True)
+        assert cleaned_op_id is not None
+
+        with self.storage.connection_manager.read_connection() as conn:
+            _require_batch_snapshot_operations_table(conn)
+            acc_row = conn.execute(
+                "SELECT account_id FROM accounts WHERE account_id = ?",
+                (cleaned_account_id,),
+            ).fetchone()
+            if acc_row is None:
+                raise ManualHoldingError(
+                    f"account not found: {cleaned_account_id}",
+                    code="ACCOUNT_NOT_FOUND",
+                    status_code=404,
+                    details={"account_id": cleaned_account_id},
+                )
+            row = conn.execute(
+                """
+                SELECT account_id, client_operation_id, request_digest, preview_hash,
+                       snapshot_id, broker, snapshot_as_of, zero_missing_in_broker,
+                       write_seq, receipt_json, actor, created_at_utc
+                FROM batch_snapshot_operations
+                WHERE account_id = ? AND client_operation_id = ?
+                """,
+                (cleaned_account_id, cleaned_op_id),
+            ).fetchone()
+
+        if row is None:
+            raise ManualHoldingError(
+                f"batch snapshot operation not found: {cleaned_op_id}",
+                code="BATCH_SNAPSHOT_OPERATION_NOT_FOUND",
+                status_code=404,
+                details={
+                    "account_id": cleaned_account_id,
+                    "client_operation_id": cleaned_op_id,
+                },
+            )
+        receipt = _parse_stored_receipt_json(
+            row["receipt_json"],
+            account_id=cleaned_account_id,
+            client_operation_id=cleaned_op_id,
+        )
+        return {
+            "success": True,
+            "account_id": str(row["account_id"]),
+            "client_operation_id": str(row["client_operation_id"]),
+            "request_digest": str(row["request_digest"]),
+            "preview_hash": str(row["preview_hash"]),
+            "snapshot_id": str(row["snapshot_id"]),
+            "broker": str(row["broker"]),
+            "snapshot_as_of": str(row["snapshot_as_of"]),
+            "zero_missing_in_broker": bool(int(row["zero_missing_in_broker"])),
+            "write_seq": int(row["write_seq"]),
+            "actor": str(row["actor"]),
+            "committed_at_utc": str(row["created_at_utc"]),
+            "receipt": receipt,
+        }
+
     def batch_snapshot(
         self,
         *,
@@ -1422,11 +1597,21 @@ class ManualHoldingService:
         dry_run: bool = True,
         confirm: bool = False,
         preview_hash: Optional[str] = None,
+        client_operation_id: Optional[str] = None,
         actor: str = "manual_api",
         reason: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Atomic full-set batch snapshot revision with lock-verified preview_hash CAS."""
+        """Atomic full-set batch snapshot revision with lock-verified preview_hash CAS & optional idempotency."""
         self._require_sqlite_storage()
+        cleaned_account_id = str(account_id or "").strip()
+        if not cleaned_account_id:
+            raise ManualHoldingError(
+                "account_id is required",
+                code="INVALID_HOLDING_PAYLOAD",
+                status_code=422,
+                details={"field": "account_id"},
+            )
+        cleaned_op_id = _normalize_client_operation_id(client_operation_id)
         if not dry_run:
             if not confirm:
                 raise ManualHoldingError(
@@ -1441,71 +1626,79 @@ class ManualHoldingService:
                     status_code=400,
                 )
 
-        self._require_active_account(account_id)
         resolved_as_of = _parse_iso_date_str(snapshot_as_of)
         normalized_targets = self._normalize_batch_items(items)
 
-        manages_cash = bool(self.evidence_store.manages_cash(account_id))
-        existing_brokers = self._account_brokers(account_id)
-        decision = evaluate_manual_holding_broker_policy(
-            raw_broker=broker,
-            manages_cash=manages_cash,
-            existing_brokers=existing_brokers,
-        )
-        canonical_broker = decision.canonical_broker
-
-        current_rows = self.storage.holdings.list_holding_decimal_rows(
-            account=account_id,
-            broker=canonical_broker,
-        )
-        # Ensure no existing row in this broker set is futu_sync protected
-        for existing in current_rows:
-            if existing.get("data_source") == "futu_sync":
-                raise BrokerPolicyError(
-                    f"broker {canonical_broker!r} contains futu_sync row {existing['record_id']}",
-                    code="FUTU_MANAGED_HOLDING_READONLY",
-                    status_code=409,
-                )
-
-        broker_set_digest = _compute_broker_set_digest(current_rows)
-        computed_preview_hash = self._compute_batch_preview_hash(
-            account_id=account_id,
-            canonical_broker=canonical_broker,
-            snapshot_as_of=resolved_as_of,
-            zero_missing_in_broker=zero_missing_in_broker,
-            targets=normalized_targets,
-            broker_set_digest=broker_set_digest,
-            manages_cash=manages_cash,
-        )
-        diff = self._plan_batch_diff(
-            current_rows=current_rows,
-            targets=normalized_targets,
-            zero_missing_in_broker=zero_missing_in_broker,
-        )
-
-        mutated_cash_identities = [
-            (account_id, canonical_broker, item["asset_id"])
-            for item in diff["to_create"]
-        ] + [
-            (account_id, canonical_broker, item["target"]["asset_id"])
-            for item in diff["to_update"]
-        ] + [
-            (account_id, canonical_broker, item["asset_id"])
-            for item in diff["to_zero"]
-        ]
-        self._assert_no_applying_cash_effect(mutated_cash_identities)
-
         if dry_run:
-            return {
+            self._require_active_account(cleaned_account_id)
+            manages_cash = bool(self.evidence_store.manages_cash(cleaned_account_id))
+            existing_brokers = self._account_brokers(cleaned_account_id)
+            decision = evaluate_manual_holding_broker_policy(
+                raw_broker=broker,
+                manages_cash=manages_cash,
+                existing_brokers=existing_brokers,
+            )
+            canonical_broker = decision.canonical_broker
+            request_digest = self._compute_batch_request_digest(
+                account_id=cleaned_account_id,
+                canonical_broker=canonical_broker,
+                snapshot_as_of=resolved_as_of,
+                zero_missing_in_broker=zero_missing_in_broker,
+                targets=normalized_targets,
+                reason=reason,
+            )
+
+            current_rows = self.storage.holdings.list_holding_decimal_rows(
+                account=cleaned_account_id,
+                broker=canonical_broker,
+            )
+            for existing in current_rows:
+                if existing.get("data_source") == "futu_sync":
+                    raise BrokerPolicyError(
+                        f"broker {canonical_broker!r} contains futu_sync row {existing['record_id']}",
+                        code="FUTU_MANAGED_HOLDING_READONLY",
+                        status_code=409,
+                    )
+
+            broker_set_digest = _compute_broker_set_digest(current_rows)
+            computed_preview_hash = self._compute_batch_preview_hash(
+                account_id=cleaned_account_id,
+                canonical_broker=canonical_broker,
+                snapshot_as_of=resolved_as_of,
+                zero_missing_in_broker=zero_missing_in_broker,
+                targets=normalized_targets,
+                broker_set_digest=broker_set_digest,
+                manages_cash=manages_cash,
+            )
+            diff = self._plan_batch_diff(
+                current_rows=current_rows,
+                targets=normalized_targets,
+                zero_missing_in_broker=zero_missing_in_broker,
+            )
+
+            mutated_cash_identities = [
+                (cleaned_account_id, canonical_broker, item["asset_id"])
+                for item in diff["to_create"]
+            ] + [
+                (cleaned_account_id, canonical_broker, item["target"]["asset_id"])
+                for item in diff["to_update"]
+            ] + [
+                (cleaned_account_id, canonical_broker, item["asset_id"])
+                for item in diff["to_zero"]
+            ]
+            self._assert_no_applying_cash_effect(mutated_cash_identities)
+
+            preview_response: dict[str, Any] = {
                 "success": True,
                 "dry_run": True,
                 "applied": False,
-                "account_id": account_id,
+                "account_id": cleaned_account_id,
                 "broker": canonical_broker,
                 "snapshot_as_of": resolved_as_of,
                 "zero_missing_in_broker": bool(zero_missing_in_broker),
                 "broker_set_digest": broker_set_digest,
                 "preview_hash": computed_preview_hash,
+                "request_digest": request_digest,
                 "diff": {
                     "create_count": len(diff["to_create"]),
                     "update_count": len(diff["to_update"]),
@@ -1534,44 +1727,131 @@ class ManualHoldingService:
                     "unchanged": diff["unchanged"],
                 },
             }
+            if cleaned_op_id is not None:
+                with self.storage.connection_manager.read_connection() as conn:
+                    _require_batch_snapshot_operations_table(conn)
+                    existing_op = conn.execute(
+                        """
+                        SELECT request_digest, preview_hash, snapshot_id
+                        FROM batch_snapshot_operations
+                        WHERE account_id = ? AND client_operation_id = ?
+                        """,
+                        (cleaned_account_id, cleaned_op_id),
+                    ).fetchone()
+                preview_response["client_operation_id"] = cleaned_op_id
+                if existing_op is not None:
+                    if str(existing_op["request_digest"]) != request_digest:
+                        raise ManualHoldingError(
+                            f"client_operation_id {cleaned_op_id!r} was already committed with different parameters",
+                            code="BATCH_SNAPSHOT_OPERATION_CONFLICT",
+                            status_code=409,
+                            details={
+                                "account_id": cleaned_account_id,
+                                "client_operation_id": cleaned_op_id,
+                            },
+                        )
+                    preview_response["already_committed"] = True
+                    preview_response["existing_snapshot_id"] = str(existing_op["snapshot_id"])
+                    preview_response["existing_preview_hash"] = str(existing_op["preview_hash"])
+                else:
+                    preview_response["already_committed"] = False
+            return preview_response
 
         expected_hash = str(preview_hash).strip()
         with ExitStack() as stack:
             stack.enter_context(host_quiesce_shared(data_dir=self._quiesce_data_dir()))
             stack.enter_context(
-                process_lock(account_lock_key(account_id), data_dir=self._quiesce_data_dir())
+                process_lock(account_lock_key(cleaned_account_id), data_dir=self._quiesce_data_dir())
             )
             with self.storage.connection_manager.write_transaction() as conn:
+                # 1. Verify account exists (archived check comes AFTER idempotent replay check)
                 acc_row = conn.execute(
                     "SELECT status FROM accounts WHERE account_id = ?",
-                    (account_id,),
+                    (cleaned_account_id,),
                 ).fetchone()
                 if acc_row is None:
                     raise ManualHoldingError(
-                        f"account not found: {account_id}",
+                        f"account not found: {cleaned_account_id}",
                         code="ACCOUNT_NOT_FOUND",
                         status_code=404,
+                        details={"account_id": cleaned_account_id},
                     )
+                # 2. Validate broker scope/Futu policy without cross-DB live_brokers scan, then compute request_digest
+                live_manages_cash = bool(self.evidence_store.manages_cash(cleaned_account_id))
+                decision = evaluate_manual_holding_broker_policy(
+                    raw_broker=broker,
+                    manages_cash=live_manages_cash,
+                    existing_brokers=(),
+                )
+                canonical_broker = decision.canonical_broker
+                request_digest = self._compute_batch_request_digest(
+                    account_id=cleaned_account_id,
+                    canonical_broker=canonical_broker,
+                    snapshot_as_of=resolved_as_of,
+                    zero_missing_in_broker=zero_missing_in_broker,
+                    targets=normalized_targets,
+                    reason=reason,
+                )
+
+                # 3. Idempotency check (single-DB lookup) MUST precede archived / live_brokers / futu_sync / stale / applying checks
+                if cleaned_op_id is not None:
+                    _require_batch_snapshot_operations_table(conn)
+                    existing_op = conn.execute(
+                        """
+                        SELECT request_digest, preview_hash, receipt_json
+                        FROM batch_snapshot_operations
+                        WHERE account_id = ? AND client_operation_id = ?
+                        """,
+                        (cleaned_account_id, cleaned_op_id),
+                    ).fetchone()
+                    if existing_op is not None:
+                        if (
+                            str(existing_op["request_digest"]) == request_digest
+                            and str(existing_op["preview_hash"]) == expected_hash
+                        ):
+                            stored_receipt = _parse_stored_receipt_json(
+                                existing_op["receipt_json"],
+                                account_id=cleaned_account_id,
+                                client_operation_id=cleaned_op_id,
+                            )
+                            return {
+                                **stored_receipt,
+                                "idempotent_replay": True,
+                                "replayed": True,
+                            }
+                        raise ManualHoldingError(
+                            f"client_operation_id {cleaned_op_id!r} was already committed with different parameters or preview_hash",
+                            code="BATCH_SNAPSHOT_OPERATION_CONFLICT",
+                            status_code=409,
+                            details={
+                                "account_id": cleaned_account_id,
+                                "client_operation_id": cleaned_op_id,
+                            },
+                        )
+
+                # 4. Reject archived accounts and enforce full account-wide broker collision check for new commits
                 if str(acc_row["status"]) == "archived":
                     raise ManualHoldingError(
-                        f"archived account cannot accept manual holding writes: {account_id}",
+                        f"archived account cannot accept manual holding writes: {cleaned_account_id}",
                         code="ACCOUNT_ARCHIVED",
                         status_code=409,
+                        details={"account_id": cleaned_account_id},
                     )
-                live_manages_cash = bool(self.evidence_store.manages_cash(account_id))
-                live_brokers = self._account_brokers_in_conn(conn, account_id)
+                live_brokers = self._account_brokers_in_conn(conn, cleaned_account_id)
                 evaluate_manual_holding_broker_policy(
                     raw_broker=broker,
                     manages_cash=live_manages_cash,
                     existing_brokers=live_brokers,
                 )
+
+                # 5. Load live broker rows and guard against futu_sync rows
                 live_raw_rows = conn.execute(
                     """
                     SELECT * FROM holdings
                     WHERE account = ? AND broker = ?
                     ORDER BY asset_id ASC, record_id ASC
                     """,
-                    (account_id, canonical_broker),
+                    (cleaned_account_id, canonical_broker),
                 ).fetchall()
                 live_rows = [_row_to_decimal_dict(r) for r in live_raw_rows]
                 for existing in live_rows:
@@ -1581,9 +1861,11 @@ class ManualHoldingService:
                             code="FUTU_MANAGED_HOLDING_READONLY",
                             status_code=409,
                         )
+
+                # 6. Verify preview_hash CAS against live broker set
                 live_digest = _compute_broker_set_digest(live_rows)
                 live_hash = self._compute_batch_preview_hash(
-                    account_id=account_id,
+                    account_id=cleaned_account_id,
                     canonical_broker=canonical_broker,
                     snapshot_as_of=resolved_as_of,
                     zero_missing_in_broker=zero_missing_in_broker,
@@ -1603,23 +1885,25 @@ class ManualHoldingService:
                         },
                     )
 
+                # 7. Plan live diff and enforce applying cash-effect exclusion
                 live_diff = self._plan_batch_diff(
                     current_rows=live_rows,
                     targets=normalized_targets,
                     zero_missing_in_broker=zero_missing_in_broker,
                 )
                 live_cash_identities = [
-                    (account_id, canonical_broker, item["asset_id"])
+                    (cleaned_account_id, canonical_broker, item["asset_id"])
                     for item in live_diff["to_create"]
                 ] + [
-                    (account_id, canonical_broker, item["target"]["asset_id"])
+                    (cleaned_account_id, canonical_broker, item["target"]["asset_id"])
                     for item in live_diff["to_update"]
                 ] + [
-                    (account_id, canonical_broker, item["asset_id"])
+                    (cleaned_account_id, canonical_broker, item["asset_id"])
                     for item in live_diff["to_zero"]
                 ]
                 self._assert_no_applying_cash_effect(live_cash_identities)
 
+                # 8. Apply holdings mutations, audit logs, account timestamp, and write_seq
                 now_utc = utc_now_iso()
                 now_legacy = format_holding_date(bj_now_naive())
                 snapshot_id = f"msnp_{uuid.uuid4().hex[:16]}"
@@ -1643,7 +1927,7 @@ class ManualHoldingService:
                         """,
                         (
                             new_rid,
-                            account_id,
+                            cleaned_account_id,
                             canonical_broker,
                             item["asset_id"],
                             item["asset_name"],
@@ -1675,7 +1959,7 @@ class ManualHoldingService:
                         conn,
                         entity_type="holding",
                         record_id=new_rid,
-                        account=account_id,
+                        account=cleaned_account_id,
                         action="batch_snapshot_create",
                         actor=actor,
                         before=None,
@@ -1735,7 +2019,7 @@ class ManualHoldingService:
                         conn,
                         entity_type="holding",
                         record_id=rid,
-                        account=account_id,
+                        account=cleaned_account_id,
                         action="batch_snapshot_update",
                         actor=actor,
                         before=upd["before"],
@@ -1783,7 +2067,7 @@ class ManualHoldingService:
                         conn,
                         entity_type="holding",
                         record_id=rid,
-                        account=account_id,
+                        account=cleaned_account_id,
                         action="batch_snapshot_zero",
                         actor=actor,
                         before=zero_item["before"],
@@ -1794,30 +2078,82 @@ class ManualHoldingService:
 
                 conn.execute(
                     "UPDATE accounts SET manual_snapshot_at_utc = ?, updated_at_utc = ? WHERE account_id = ?",
-                    (now_utc, now_utc, account_id),
+                    (now_utc, now_utc, cleaned_account_id),
                 )
                 write_seq = bump_write_seq(conn)
 
-        return {
-            "success": True,
-            "dry_run": False,
-            "applied": True,
-            "account_id": account_id,
-            "broker": canonical_broker,
-            "snapshot_id": snapshot_id,
-            "snapshot_as_of": resolved_as_of,
-            "zero_missing_in_broker": bool(zero_missing_in_broker),
-            "broker_set_digest": live_digest,
-            "preview_hash": live_hash,
-            "created_count": len(created_rows),
-            "updated_count": len(updated_rows),
-            "zeroed_count": len(zeroed_rows),
-            "unchanged_count": len(live_diff["unchanged"]),
-            "created": created_rows,
-            "updated": updated_rows,
-            "zeroed": zeroed_rows,
-            "write_seq": write_seq,
-        }
+                # 9. Assemble receipt payload
+                receipt_payload: dict[str, Any] = {
+                    "success": True,
+                    "dry_run": False,
+                    "applied": True,
+                    "account_id": cleaned_account_id,
+                    "broker": canonical_broker,
+                    "client_operation_id": cleaned_op_id,
+                    "request_digest": request_digest,
+                    "snapshot_id": snapshot_id,
+                    "snapshot_as_of": resolved_as_of,
+                    "zero_missing_in_broker": bool(zero_missing_in_broker),
+                    "broker_set_digest": live_digest,
+                    "preview_hash": live_hash,
+                    "created_count": len(created_rows),
+                    "updated_count": len(updated_rows),
+                    "zeroed_count": len(zeroed_rows),
+                    "unchanged_count": len(live_diff["unchanged"]),
+                    "created": created_rows,
+                    "updated": updated_rows,
+                    "zeroed": zeroed_rows,
+                    "write_seq": write_seq,
+                    "committed_at_utc": now_utc,
+                    "idempotent_replay": False,
+                    "replayed": False,
+                }
+
+                # 10. Persist receipt atomically in the same transaction when client_operation_id is supplied
+                if cleaned_op_id is not None:
+                    receipt_json = json.dumps(
+                        receipt_payload,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    cleaned_actor = str(actor or "").strip() or "manual_api"
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO batch_snapshot_operations(
+                                account_id, client_operation_id, request_digest, preview_hash,
+                                snapshot_id, broker, snapshot_as_of, zero_missing_in_broker,
+                                write_seq, receipt_json, actor, created_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                cleaned_account_id,
+                                cleaned_op_id,
+                                request_digest,
+                                live_hash,
+                                snapshot_id,
+                                canonical_broker,
+                                resolved_as_of,
+                                1 if zero_missing_in_broker else 0,
+                                write_seq,
+                                receipt_json,
+                                cleaned_actor,
+                                now_utc,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        raise ManualHoldingError(
+                            f"concurrent batch_snapshot operation conflict for ({cleaned_account_id}, {cleaned_op_id})",
+                            code="BATCH_SNAPSHOT_OPERATION_CONFLICT",
+                            status_code=409,
+                            details={
+                                "account_id": cleaned_account_id,
+                                "client_operation_id": cleaned_op_id,
+                            },
+                        ) from exc
+
+        return receipt_payload
 
 
 __all__ = [
