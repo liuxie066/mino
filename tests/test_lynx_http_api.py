@@ -2651,9 +2651,24 @@ def test_lynx_openapi_batch_snapshot_schema_and_route_descriptions():
         assert f"'{enum_member.value}'" in item_props["industry"]["description"]
 
     asset_id_desc = item_props["asset_id"]["description"]
-    for token in ("CNY-CASH", "USD-CASH", "HKD-CASH", FUTU_PENDING_ASSET_ID):
+    for token in (
+        "00700",
+        "600519",
+        "BRK.B",
+        "CNY-CASH",
+        "USD-CASH",
+        "HKD-CASH",
+        FUTU_PENDING_ASSET_ID,
+        "HK.MET261230C82500",
+        "US.AAPL260619C00200000",
+        "normalized_asset_ids",
+        "409 LEGACY_ASSET_ID_CONFLICT",
+    ):
         assert token in asset_id_desc
-    assert "no case folding" in asset_id_desc.lower()
+    assert "without stripping market prefixes" in asset_id_desc.lower()
+
+    create_asset_id_desc = schemas["CreateHoldingRequest"]["properties"]["asset_id"].get("description")
+    assert create_asset_id_desc == asset_id_desc
 
     qty_desc = item_props["quantity"]["description"]
     assert "float" in qty_desc.lower()
@@ -2724,3 +2739,277 @@ def test_lynx_openapi_batch_snapshot_schema_and_route_descriptions():
         for token in ("dry_run", "confirm", "preview_hash", "client_operation_id"):
             assert token in route_desc
     assert "operations/{client_operation_id}" in post_desc
+    assert "normalized_asset_ids" in post_desc
+    assert "LEGACY_ASSET_ID_CONFLICT" in post_desc
+
+    create_post_desc = openapi_doc["paths"]["/api/lynx/v1/accounts/{account_id}/holdings"]["post"].get("description")
+    assert isinstance(create_post_desc, str)
+    assert "both dry_run and confirm responses include normalized_asset_ids" in create_post_desc
+    assert "empty list when unchanged" in create_post_desc
+    assert "LEGACY_ASSET_ID_CONFLICT" in create_post_desc
+
+
+def test_lynx_http_holding_asset_id_normalization_and_legacy_conflict(tmp_path, monkeypatch):
+    """HTTP end-to-end verification of asset_id normalization, normalized_asset_ids, equivalent dedup, option preservation, and 409 LEGACY_ASSET_ID_CONFLICT."""
+    from decimal import Decimal
+
+    _data_dir, storage, _service, client, _ = _setup_lynx_env(tmp_path, monkeypatch)
+    storage.accounts.create_account(
+        account_id="acct_norm",
+        display_name="Norm Account",
+    )
+
+    # 1. Single create_holding normalizes 0700.HK -> 00700 and exposes normalized_asset_ids
+    r_dry = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings",
+        json={
+            "broker": "中金财富",
+            "asset_id": "0700.HK",
+            "asset_name": "腾讯控股",
+            "asset_type": "hk_stock",
+            "quantity": "100",
+            "currency": "HKD",
+            "dry_run": True,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_dry.status_code == 200
+    assert r_dry.json()["holding"]["asset_id"] == "00700"
+    assert r_dry.json()["normalized_asset_ids"] == [{"input": "0700.HK", "asset_id": "00700"}]
+
+    r_create = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings",
+        json={
+            "broker": "中金财富",
+            "asset_id": "HK.700",
+            "asset_name": "腾讯控股",
+            "asset_type": "hk_stock",
+            "quantity": "100",
+            "currency": "HKD",
+            "dry_run": False,
+            "confirm": True,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_create.status_code == 201
+    assert r_create.json()["holding"]["asset_id"] == "00700"
+    assert r_create.json()["normalized_asset_ids"] == [{"input": "HK.700", "asset_id": "00700"}]
+
+    # 2. batch-snapshot rejects equivalent duplicates in same batch with 422 DUPLICATE_BATCH_ASSET
+    r_dup = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings/batch-snapshot",
+        json={
+            "broker": "华泰",
+            "items": [
+                {
+                    "asset_id": "0700.HK",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "100",
+                    "currency": "HKD",
+                },
+                {
+                    "asset_id": "00700",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "200",
+                    "currency": "HKD",
+                },
+            ],
+            "snapshot_as_of": "2026-12-21",
+            "dry_run": True,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_dup.status_code == 422
+    assert r_dup.json()["error_code"] == "DUPLICATE_BATCH_ASSET"
+
+    # 3. batch-snapshot dry_run (aliases) -> confirm (canonical) -> replay (another alias)
+    r_bs_dry = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings/batch-snapshot",
+        json={
+            "broker": "华泰",
+            "items": [
+                {
+                    "asset_id": "0700.HK",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "100",
+                    "currency": "HKD",
+                },
+                {
+                    "asset_id": "US.BRK.B",
+                    "asset_name": "Berkshire B",
+                    "asset_type": "us_stock",
+                    "quantity": "5",
+                    "currency": "USD",
+                },
+                {
+                    "asset_id": "cny-cash",
+                    "asset_name": "人民币现金",
+                    "asset_type": "cash",
+                    "quantity": "1000.00",
+                    "currency": "CNY",
+                },
+                {
+                    "asset_id": "HK.MET261230C82500",
+                    "asset_name": "美团期权",
+                    "asset_type": "option",
+                    "quantity": "1",
+                    "currency": "HKD",
+                    "contract_multiplier": 100,
+                },
+            ],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-http-norm-1",
+            "dry_run": True,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_bs_dry.status_code == 200
+    bs_dry = r_bs_dry.json()
+    assert bs_dry["normalized_asset_ids"] == [
+        {"input": "0700.HK", "asset_id": "00700"},
+        {"input": "US.BRK.B", "asset_id": "BRK.B"},
+        {"input": "cny-cash", "asset_id": "CNY-CASH"},
+    ]
+
+    r_bs_conf = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings/batch-snapshot",
+        json={
+            "broker": "华泰",
+            "items": [
+                {
+                    "asset_id": "00700",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "100",
+                    "currency": "HKD",
+                },
+                {
+                    "asset_id": "BRK.B",
+                    "asset_name": "Berkshire B",
+                    "asset_type": "us_stock",
+                    "quantity": "5",
+                    "currency": "USD",
+                },
+                {
+                    "asset_id": "CNY-CASH",
+                    "asset_name": "人民币现金",
+                    "asset_type": "cash",
+                    "quantity": "1000.00",
+                    "currency": "CNY",
+                },
+                {
+                    "asset_id": "HK.MET261230C82500",
+                    "asset_name": "美团期权",
+                    "asset_type": "option",
+                    "quantity": "1",
+                    "currency": "HKD",
+                    "contract_multiplier": 100,
+                },
+            ],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-http-norm-1",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": bs_dry["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_bs_conf.status_code == 200
+    bs_conf = r_bs_conf.json()
+    assert bs_conf["applied"] is True
+    assert bs_conf["request_digest"] == bs_dry["request_digest"]
+    assert bs_conf["normalized_asset_ids"] == []
+
+    r_bs_replay = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings/batch-snapshot",
+        json={
+            "broker": "华泰",
+            "items": [
+                {
+                    "asset_id": "HK.700",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "100",
+                    "currency": "HKD",
+                },
+                {
+                    "asset_id": "brk.b.us",
+                    "asset_name": "Berkshire B",
+                    "asset_type": "us_stock",
+                    "quantity": "5",
+                    "currency": "USD",
+                },
+                {
+                    "asset_id": "CNY-CASH",
+                    "asset_name": "人民币现金",
+                    "asset_type": "cash",
+                    "quantity": "1000.00",
+                    "currency": "CNY",
+                },
+                {
+                    "asset_id": "hk.met261230c82500",
+                    "asset_name": "美团期权",
+                    "asset_type": "option",
+                    "quantity": "1",
+                    "currency": "HKD",
+                    "contract_multiplier": 100,
+                },
+            ],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-http-norm-1",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": bs_dry["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_bs_replay.status_code == 200
+    assert r_bs_replay.json()["idempotent_replay"] is True
+
+    # 4. Legacy non-canonical row fails closed with 409 LEGACY_ASSET_ID_CONFLICT even under zero_missing_in_broker=True
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO holdings(
+                record_id, account, broker, asset_id, asset_name, asset_type,
+                quantity, avg_cost, contract_multiplier, currency,
+                asset_class, industry, tag_json, data_source,
+                row_version, created_at_utc, updated_at_utc
+            ) VALUES (
+                'legacy_http_hk', 'acct_norm', 'IBKR', '0700.HK', '腾讯控股', 'hk_stock',
+                '100', '350', NULL, 'HKD', NULL, NULL, '[]', 'manual',
+                1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'
+            )
+            """
+        )
+
+    r_legacy = client.post(
+        "/api/lynx/v1/accounts/acct_norm/holdings/batch-snapshot",
+        json={
+            "broker": "IBKR",
+            "items": [
+                {
+                    "asset_id": "00700",
+                    "asset_name": "腾讯控股",
+                    "asset_type": "hk_stock",
+                    "quantity": "200",
+                    "currency": "HKD",
+                },
+            ],
+            "snapshot_as_of": "2026-12-21",
+            "zero_missing_in_broker": True,
+            "dry_run": True,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_legacy.status_code == 409
+    legacy_body = r_legacy.json()
+    assert legacy_body["error_code"] == "LEGACY_ASSET_ID_CONFLICT"
+    assert legacy_body["details"]["existing_asset_id"] == "0700.HK"
+    assert legacy_body["details"]["normalized_asset_id"] == "00700"
+    assert storage.holdings.find_holding_decimal_row(
+        account="acct_norm", broker="IBKR", asset_id="0700.HK"
+    )["quantity"] == Decimal("100")

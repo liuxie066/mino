@@ -5,6 +5,7 @@ These helpers are provider-facing. Routing/classification should live in
 """
 from __future__ import annotations
 
+import re
 from typing import Dict
 
 from src.asset_utils import normalize_code
@@ -14,10 +15,15 @@ STOCK_KEYWORDS = ["股份", "银行", "证券", "保险", "科技", "控股", "�
 FUND_KEYWORDS = ["基金", "混合", "债券", "货币", "指数", "ETF", "etf", "fund"]
 CASH_KEYWORDS = ["现金", "货币", "mmf", "cash", "余额宝"]
 
+_COMPACT_CN_EXCHANGE_CODE_RE = re.compile(r"^(?:SH|SZ)[0-9]{6}$", re.ASCII)
+
 
 def canonicalize_pricing_code(code: str) -> str:
-    """Strip only supported terminal market suffixes and normalize HK digits."""
-    return normalize_code((code or "").upper().strip())
+    """Strip supported terminal market suffixes and dotted prefixes while preserving explicit compact SH/SZ prefixes."""
+    cleaned = (code or "").upper().strip()
+    if _COMPACT_CN_EXCHANGE_CODE_RE.fullmatch(cleaned):
+        return cleaned
+    return normalize_code(cleaned)
 
 
 def normalize_code_with_name(code: str, name: str = "") -> str:

@@ -70,7 +70,7 @@
             "title": "Asset Class"
           },
           "asset_id": {
-            "description": "Exact holding/pricing asset identifier (1..128 chars). Only leading/trailing whitespace is stripped; NO case folding or market prefix/suffix normalization is applied, so it must match existing holding and pricing conventions verbatim (e.g. A-share '600519', HK 5-digit '00700', US ticker 'AAPL' or 'BRK.B', fund/ETF '510300'/'110011', option 'US.AAPL260619C00200000' or 'HK.<contract>'). Cash holdings (asset_type='cash') MUST use exact uppercase 'CNY-CASH', 'USD-CASH', or 'HKD-CASH' matching currency (and those IDs require asset_type='cash'). Reserved transit ID 'CNY-FUTU-PENDING' must use exact uppercase with asset_type='other' and currency='CNY'.",
+            "description": "Holding/pricing asset identifier (1..128 chars). Leading/trailing whitespace is stripped and asset_id is automatically normalized by asset_type to PM canonical format: hk_stock/hk_fund strips HK./HK prefix or .HK suffix on numeric codes and zero-pads to 5 digits (e.g. 'HK.700'/'0700.HK'/'700'->'00700', non-numeric codes kept uppercase); a_stock/exchange_fund/otc_fund/cn_fund/fund strips SH./SZ./SH/SZ prefix or .SH/.SZ suffix on 6-digit mainland codes (e.g. 'SH.600519'/'600519.SH'/'SZ000001'->'600519'/'000001'); us_stock/us_fund strips US. prefix or .US suffix while preserving internal dots (e.g. 'US.AAPL'->'AAPL', 'brk.b'/'US.BRK.B'/'BRK.B.US'->'BRK.B'); cash is uppercased ('cny-cash'->'CNY-CASH') and validated against supported cash IDs 'CNY-CASH', 'USD-CASH', or 'HKD-CASH' matching currency (and those IDs require asset_type='cash'); option, other (including reserved 'CNY-FUTU-PENDING', which requires asset_type='other' and currency='CNY'), mmf, crypto, and bond are conservatively trimmed and uppercased only without stripping market prefixes (e.g. 'HK.MET261230C82500' and 'US.AAPL260619C00200000' remain intact). Any rewritten inputs are reported in normalized_asset_ids. If the same (account_id, broker) already holds a legacy row whose asset_id differs from but normalizes to the same canonical ID, the request fails closed with 409 LEGACY_ASSET_ID_CONFLICT.",
             "maxLength": 128,
             "minLength": 1,
             "title": "Asset Id",
@@ -207,7 +207,7 @@
             "type": "boolean"
           },
           "items": {
-            "description": "Target holding items for this broker (0..10000 items; order-insensitive). Duplicate asset_id values (after strip) within items are rejected with 422 DUPLICATE_BATCH_ASSET. An empty list is valid (e.g. with zero_missing_in_broker=true to zero all existing non-zero holdings in this broker).",
+            "description": "Target holding items for this broker (0..10000 items; order-insensitive). Duplicate asset_id values (after asset_type-aware normalization) within items are rejected with 422 DUPLICATE_BATCH_ASSET. An empty list is valid (e.g. with zero_missing_in_broker=true to zero all existing non-zero holdings in this broker).",
             "items": {
               "$ref": "#/components/schemas/BatchSnapshotItemRequest"
             },
@@ -644,6 +644,7 @@
             "title": "Asset Class"
           },
           "asset_id": {
+            "description": "Holding/pricing asset identifier (1..128 chars). Leading/trailing whitespace is stripped and asset_id is automatically normalized by asset_type to PM canonical format: hk_stock/hk_fund strips HK./HK prefix or .HK suffix on numeric codes and zero-pads to 5 digits (e.g. 'HK.700'/'0700.HK'/'700'->'00700', non-numeric codes kept uppercase); a_stock/exchange_fund/otc_fund/cn_fund/fund strips SH./SZ./SH/SZ prefix or .SH/.SZ suffix on 6-digit mainland codes (e.g. 'SH.600519'/'600519.SH'/'SZ000001'->'600519'/'000001'); us_stock/us_fund strips US. prefix or .US suffix while preserving internal dots (e.g. 'US.AAPL'->'AAPL', 'brk.b'/'US.BRK.B'/'BRK.B.US'->'BRK.B'); cash is uppercased ('cny-cash'->'CNY-CASH') and validated against supported cash IDs 'CNY-CASH', 'USD-CASH', or 'HKD-CASH' matching currency (and those IDs require asset_type='cash'); option, other (including reserved 'CNY-FUTU-PENDING', which requires asset_type='other' and currency='CNY'), mmf, crypto, and bond are conservatively trimmed and uppercased only without stripping market prefixes (e.g. 'HK.MET261230C82500' and 'US.AAPL260619C00200000' remain intact). Any rewritten inputs are reported in normalized_asset_ids. If the same (account_id, broker) already holds a legacy row whose asset_id differs from but normalizes to the same canonical ID, the request fails closed with 409 LEGACY_ASSET_ID_CONFLICT.",
             "maxLength": 128,
             "minLength": 1,
             "title": "Asset Id",
@@ -2902,7 +2903,7 @@
         ]
       },
       "post": {
-        "description": "Create a non-direct manual holding. Defaults to dry_run=true, confirm=false (zero writes).",
+        "description": "Create a non-direct manual holding. Defaults to dry_run=true, confirm=false (zero writes). Normalizes asset_id by asset_type; both dry_run and confirm responses include normalized_asset_ids (empty list when unchanged), and fail closed with 409 LEGACY_ASSET_ID_CONFLICT if a legacy alias row exists in the same broker.",
         "operationId": "lynx_create_holding_api_lynx_v1_accounts__account_id__holdings_post",
         "parameters": [
           {
@@ -3176,7 +3177,7 @@
     },
     "/api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot": {
       "post": {
-        "description": "Atomic non-direct broker batch snapshot with CAS preview_hash and optional client_operation_id idempotency. Defaults to dry_run=true, confirm=false (zero writes). Two-step workflow: (1) Call with dry_run=true (recommended: include client_operation_id) to inspect diff and obtain preview_hash and request_digest; (2) Call with dry_run=false, confirm=true, preview_hash from step 1, and the same client_operation_id to commit atomically; (3) If the step 2 response is lost, safely retry with identical parameters, preview_hash, and client_operation_id (returns idempotent_replay=true) or query GET /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}.",
+        "description": "Atomic non-direct broker batch snapshot with CAS preview_hash and optional client_operation_id idempotency. Defaults to dry_run=true, confirm=false (zero writes). Asset IDs are normalized by asset_type before deduplication, digest/hash computation, and diffing; both dry_run and confirm responses include normalized_asset_ids (and fail closed with 409 LEGACY_ASSET_ID_CONFLICT if a legacy alias row exists in the same broker). Two-step workflow: (1) Call with dry_run=true (recommended: include client_operation_id) to inspect diff and obtain preview_hash and request_digest; (2) Call with dry_run=false, confirm=true, preview_hash from step 1, and the same client_operation_id to commit atomically; (3) If the step 2 response is lost, safely retry with identical parameters, preview_hash, and client_operation_id (returns idempotent_replay=true) or query GET /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}.",
         "operationId": "lynx_batch_snapshot_api_lynx_v1_accounts__account_id__holdings_batch_snapshot_post",
         "parameters": [
           {

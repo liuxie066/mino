@@ -19,6 +19,29 @@ class InvalidAssetCodeError(ValueError):
     pass
 
 
+_HK_PREFIX_NUMERIC_RE = re.compile(r"^HK\.?([0-9]+)$", re.ASCII)
+_CN_PREFIX_6DIGIT_RE = re.compile(r"^(SH|SZ)\.?([0-9]{6})$", re.ASCII)
+_CN_ANY_6DIGIT_RE = re.compile(r"^(?:(?:SH|SZ)\.?)?([0-9]{6})(?:\.(?:SH|SZ))?$", re.ASCII)
+_HK_ANY_NUMERIC_RE = re.compile(r"^(?:HK\.?)?([0-9]+)$", re.ASCII)
+_US_EQUITY_TICKER_RE = re.compile(r"^[A-Z]+(?:[.-][A-Z]+)*$", re.ASCII)
+
+_HK_HOLDING_ASSET_TYPES = frozenset({
+    AssetType.HK_STOCK.value,
+    AssetType.HK_FUND.value,
+})
+_CN_HOLDING_ASSET_TYPES = frozenset({
+    AssetType.A_STOCK.value,
+    AssetType.EXCHANGE_FUND.value,
+    AssetType.OTC_FUND.value,
+    AssetType.CN_FUND.value,
+    AssetType.FUND.value,
+})
+_US_HOLDING_ASSET_TYPES = frozenset({
+    AssetType.US_STOCK.value,
+    AssetType.US_FUND.value,
+})
+
+
 def _split_market_suffix(code: str) -> Tuple[str, Optional[str]]:
     """Split known market suffix like .US/.HK/.SH/.SZ.
 
@@ -31,38 +54,131 @@ def _split_market_suffix(code: str) -> Tuple[str, Optional[str]]:
     c = (code or '').strip().upper()
     m = re.match(r"^(.*)\.(US|HK|SH|SZ)$", c)
     if m:
-        return m.group(1), m.group(2)
+        return m.group(1).strip(), m.group(2)
     return c, None
 
 
 def normalize_code(code: str) -> str:
     """标准化资产代码格式（尽量归一为 portfolio-management 内部约定）
 
-    - 支持带后缀的输入：FUTU.US / 0700.HK / 600519.SH
-    - 港股: 补齐为5位 (700 -> 00700)
-    - A股/基金: 保持6位
-    - 美股/现金: 保持原样（保留 ticker 内部点号，如 BRK.B）
+    - 支持带后缀或前缀的输入：
+      - 美股：FUTU.US / US.AAPL / US.BRK.B -> FUTU / AAPL / BRK.B（保留内部点号）
+      - 港股：0700.HK / 700.HK / HK.00700 / HK.700 / HK700 / 700 -> 00700（5位补零）
+      - A股/基金：600519.SH / 000001.SZ / SH.600519 / SZ.000001 / SH600519 / SZ000001 -> 600519 / 000001
+    - 期权合约代码（如 HK.MET261230C82500 / US.AAPL261218C200000）保持完整不拆前缀
+    - 现金/货币基金（如 CNY-CASH / CNY-MMF）保持大写原样
+    - 严格幂等且仅匹配 ASCII 数字（不误伤全角数字）
     """
     code = (code or '').strip().upper()
 
-    if _is_cash_code(code):
+    if not code or _is_cash_code(code):
         return code
 
-    base, suffix = _split_market_suffix(code)
+    # Handle explicit market prefixes first so codes like US.SH are not misread as .SH suffix.
+    # Converge in a loop to guarantee strict idempotency and no leading/trailing whitespace.
+    suffix: Optional[str] = None
+    base = code
 
-    # If user passed HK prefix like HK700 / HK00700
-    if base.startswith('HK') and base[2:].isdigit():
-        base = base[2:]
-        suffix = suffix or 'HK'
+    while True:
+        prev_base = base
+        prev_suffix = suffix
 
-    # Normalize numeric part
-    if base.isdigit():
+        m_hk = _HK_PREFIX_NUMERIC_RE.fullmatch(base)
+        if m_hk:
+            base = m_hk.group(1)
+            suffix = suffix or 'HK'
+        else:
+            m_cn = _CN_PREFIX_6DIGIT_RE.fullmatch(base)
+            if m_cn:
+                base = m_cn.group(2)
+                suffix = suffix or m_cn.group(1)
+            elif base.startswith('US.'):
+                rest = base[3:].strip()
+                if not rest or _US_EQUITY_TICKER_RE.fullmatch(rest):
+                    base = rest
+                    suffix = suffix or 'US'
+                elif rest.endswith('.US'):
+                    inner = rest[:-3].strip()
+                    if not inner or _US_EQUITY_TICKER_RE.fullmatch(inner):
+                        base = inner
+                        suffix = suffix or 'US'
+
+        if base == prev_base:
+            split_base, split_suffix = _split_market_suffix(base)
+            if split_suffix is not None:
+                base = split_base
+                suffix = suffix or split_suffix
+
+        base = base.strip()
+        if not base or (base == prev_base and suffix == prev_suffix):
+            break
+
+    # Normalize ASCII numeric part only (never pad fullwidth/Unicode digits)
+    if base.isascii() and base.isdigit():
         if suffix == 'HK' or len(base) <= 4:
             return base.zfill(5)
         return base
 
-    # Non-numeric (US ticker etc.)
+    # Non-numeric (US ticker, option contract, etc.)
     return base
+
+
+def normalize_holding_asset_id(asset_id: str, asset_type: str | AssetType) -> str:
+    """Normalize a holding asset_id to PM canonical format based on asset_type.
+
+    Rules by asset_type (strictly idempotent, ASCII digits only, never emits leading/trailing whitespace):
+    - hk_stock / hk_fund: strip HK./HK prefix or .HK suffix on ASCII numeric codes and
+      zero-pad 1..5 digits to 5 digits (e.g. HK.700 / 0700.HK / HK700 / 700 -> 00700);
+      non-numeric codes are preserved uppercase.
+    - a_stock / exchange_fund / otc_fund / cn_fund / fund: strip SH./SZ./SH/SZ
+      prefix or .SH/.SZ suffix on 6-digit ASCII mainland codes (e.g. SH.600519 / 600519.SH
+      / SZ000001 -> 600519 / 000001); other codes are preserved uppercase.
+    - us_stock / us_fund: iteratively strip US. prefix and/or .US suffix with trim while
+      preserving internal dots (e.g. brk.b / US.BRK.B / BRK.B.US / US.US.AAPL -> BRK.B / AAPL);
+      returns '' if nothing remains after stripping.
+    - cash: strip and uppercase (e.g. cny-cash -> CNY-CASH).
+    - option / other (including CNY-FUTU-PENDING) / mmf / crypto / bond / others:
+      conservatively strip and uppercase only; never strip market prefixes from
+      option contracts (e.g. HK.MET261230C82500 / US.AAPL261218C200000).
+    """
+    cleaned = str(asset_id or '').strip().upper()
+    if not cleaned:
+        return ''
+
+    resolved_type = (
+        asset_type.value
+        if isinstance(asset_type, AssetType)
+        else str(asset_type or '').strip().lower()
+    )
+
+    if resolved_type in _HK_HOLDING_ASSET_TYPES:
+        candidate = cleaned[:-3] if cleaned.endswith('.HK') and len(cleaned) > 3 else cleaned
+        m_hk = _HK_ANY_NUMERIC_RE.fullmatch(candidate)
+        if m_hk:
+            digits = m_hk.group(1)
+            return digits.zfill(5) if len(digits) <= 5 else digits
+        return cleaned
+
+    if resolved_type in _CN_HOLDING_ASSET_TYPES:
+        m_cn = _CN_ANY_6DIGIT_RE.fullmatch(cleaned)
+        if m_cn:
+            return m_cn.group(1)
+        return cleaned
+
+    if resolved_type in _US_HOLDING_ASSET_TYPES:
+        result = cleaned
+        while True:
+            next_result = result
+            if next_result.startswith('US.'):
+                next_result = next_result[3:].strip()
+            elif next_result.endswith('.US'):
+                next_result = next_result[:-3].strip()
+            if next_result == result:
+                break
+            result = next_result
+        return result
+
+    return cleaned
 
 
 def validate_code(code: str) -> str:

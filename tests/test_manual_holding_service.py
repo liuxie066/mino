@@ -1134,12 +1134,13 @@ def test_r04_cash_identity_currency_mismatch_rejected_before_write_and_unblocked
     bad_creates = [
         # Wrong currency for CNY-CASH
         dict(asset_id="CNY-CASH", asset_name="Bad Cash", asset_type=AssetType.CASH, currency="USD"),
+        # Lowercase cash asset_id normalizes to CNY-CASH, still rejected when currency mismatches
+        dict(asset_id="cny-cash", asset_name="Lower Cash Bad Ccy", asset_type=AssetType.CASH, currency="USD"),
         # Wrong currency for USD-CASH
         dict(asset_id="USD-CASH", asset_name="Bad Cash", asset_type=AssetType.CASH, currency="CNY"),
-        # Lowercase reserved cash asset_id
-        dict(asset_id="cny-cash", asset_name="Lower Cash", asset_type=AssetType.CASH, currency="CNY"),
-        # Unsupported cash asset_id
+        # Unsupported cash asset_id (both canonical and lowercase)
         dict(asset_id="EUR-CASH", asset_name="Euro Cash", asset_type=AssetType.CASH, currency="EUR"),
+        dict(asset_id="eur-cash", asset_name="Lower Euro Cash", asset_type=AssetType.CASH, currency="EUR"),
         # Non-cash using reserved cash asset_id
         dict(asset_id="CNY-CASH", asset_name="Stock Fake", asset_type=AssetType.A_STOCK, currency="CNY"),
         dict(asset_id="cny-cash", asset_name="Stock Fake", asset_type=AssetType.A_STOCK, currency="CNY"),
@@ -1340,11 +1341,11 @@ def test_r03_option_multiplier_integer_qty_and_pending_asset_contract_integrity(
         dict(asset_id="OPT_EMPTY_MULT", asset_name="Opt", asset_type=AssetType.OPTION, quantity="2", currency="CNY", contract_multiplier=""),
         # Fractional option quantity
         dict(asset_id="OPT_FRAC", asset_name="Opt", asset_type=AssetType.OPTION, quantity="1.5", currency="CNY", contract_multiplier=100),
-        # Reserved pending asset_id written as option / cash / wrong currency / wrong case
+        # Reserved pending asset_id written as option / cash / wrong currency (including lowercase)
         dict(asset_id="CNY-FUTU-PENDING", asset_name="Pending as Opt", asset_type=AssetType.OPTION, quantity="2", currency="CNY", contract_multiplier=100),
         dict(asset_id="CNY-FUTU-PENDING", asset_name="Pending as Cash", asset_type=AssetType.CASH, quantity="2", currency="CNY", contract_multiplier=None),
         dict(asset_id="CNY-FUTU-PENDING", asset_name="Pending USD", asset_type=AssetType.OTHER, quantity="2", currency="USD", contract_multiplier=None),
-        dict(asset_id="cny-futu-pending", asset_name="Pending Lower", asset_type=AssetType.OTHER, quantity="2", currency="CNY", contract_multiplier=None),
+        dict(asset_id="cny-futu-pending", asset_name="Pending Lower USD", asset_type=AssetType.OTHER, quantity="2", currency="USD", contract_multiplier=None),
     ]
     for case in bad_creates:
         for dry_flag, conf_flag in ((True, False), (False, True)):
@@ -2297,3 +2298,635 @@ def test_batch_snapshot_corrupt_receipt_json_fails_closed_503(tmp_path, bad_json
         )
     assert get_err.value.code == "BATCH_SNAPSHOT_RECEIPT_CORRUPT"
     assert get_err.value.status_code == 503
+
+
+def test_manual_holding_asset_id_normalization_and_equivalent_batch_dedup(tmp_path):
+    """create_holding & batch_snapshot normalize asset_id by asset_type, expose normalized_asset_ids, deduplicate equivalent inputs, and preserve option prefixes."""
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+
+    # 1. Single create_holding normalization (dry_run + confirm)
+    dry_hk = svc.create_holding(
+        account_id="lx",
+        broker="中金财富",
+        asset_id="0700.HK",
+        asset_name="腾讯控股",
+        asset_type=AssetType.HK_STOCK,
+        quantity="100",
+        currency="HKD",
+        dry_run=True,
+    )
+    assert dry_hk["holding"]["asset_id"] == "00700"
+    assert dry_hk["normalized_asset_ids"] == [{"input": "0700.HK", "asset_id": "00700"}]
+
+    created_hk = svc.create_holding(
+        account_id="lx",
+        broker="中金财富",
+        asset_id="HK.700",
+        asset_name="腾讯控股",
+        asset_type=AssetType.HK_STOCK,
+        quantity="100",
+        currency="HKD",
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_hk["holding"]["asset_id"] == "00700"
+    assert created_hk["normalized_asset_ids"] == [{"input": "HK.700", "asset_id": "00700"}]
+
+    # Re-creating via another alias hits HOLDING_ALREADY_EXISTS on canonical 00700
+    with pytest.raises(ManualHoldingError) as dup_create:
+        svc.create_holding(
+            account_id="lx",
+            broker="中金财富",
+            asset_id="700.HK",
+            asset_name="腾讯控股",
+            asset_type=AssetType.HK_STOCK,
+            quantity="100",
+            currency="HKD",
+            dry_run=True,
+        )
+    assert dup_create.value.code == "HOLDING_ALREADY_EXISTS"
+    assert dup_create.value.status_code == 409
+
+    # Canonical input yields empty normalized_asset_ids list
+    created_canon = svc.create_holding(
+        account_id="lx",
+        broker="中金财富",
+        asset_id="600519",
+        asset_name="贵州茅台",
+        asset_type=AssetType.A_STOCK,
+        quantity="10",
+        currency="CNY",
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_canon["normalized_asset_ids"] == []
+
+    # Lowercase cash normalizes to canonical CNY-CASH; option keeps market prefix intact
+    created_cash = svc.create_holding(
+        account_id="lx",
+        broker="IBKR",
+        asset_id="cny-cash",
+        asset_name="人民币现金",
+        asset_type=AssetType.CASH,
+        quantity="500.00",
+        currency="CNY",
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_cash["holding"]["asset_id"] == "CNY-CASH"
+    assert created_cash["normalized_asset_ids"] == [{"input": "cny-cash", "asset_id": "CNY-CASH"}]
+
+    created_opt = svc.create_holding(
+        account_id="lx",
+        broker="IBKR",
+        asset_id="hk.met261230c82500",
+        asset_name="美团期权",
+        asset_type=AssetType.OPTION,
+        quantity="2",
+        currency="HKD",
+        contract_multiplier=100,
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_opt["holding"]["asset_id"] == "HK.MET261230C82500"
+    assert created_opt["normalized_asset_ids"] == [
+        {"input": "hk.met261230c82500", "asset_id": "HK.MET261230C82500"}
+    ]
+
+    # 2. batch_snapshot: equivalent aliases in the same batch trigger 422 DUPLICATE_BATCH_ASSET
+    for dup_pair in (
+        (
+            {"asset_id": "0700.HK", "asset_name": "腾讯", "asset_type": "hk_stock", "quantity": "100", "currency": "HKD"},
+            {"asset_id": "00700", "asset_name": "腾讯", "asset_type": "hk_stock", "quantity": "200", "currency": "HKD"},
+        ),
+        (
+            {"asset_id": "SH.600519", "asset_name": "茅台", "asset_type": "a_stock", "quantity": "10", "currency": "CNY"},
+            {"asset_id": "600519.SH", "asset_name": "茅台", "asset_type": "a_stock", "quantity": "20", "currency": "CNY"},
+        ),
+        (
+            {"asset_id": "US.BRK.B", "asset_name": "Berkshire", "asset_type": "us_stock", "quantity": "5", "currency": "USD"},
+            {"asset_id": "brk.b", "asset_name": "Berkshire", "asset_type": "us_stock", "quantity": "6", "currency": "USD"},
+        ),
+    ):
+        with pytest.raises(ManualHoldingError) as dup_err:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="华泰",
+                items=list(dup_pair),
+                snapshot_as_of="2026-12-21",
+                dry_run=True,
+            )
+        assert dup_err.value.code == "DUPLICATE_BATCH_ASSET"
+        assert dup_err.value.status_code == 422
+
+    # 3. dry_run with aliases vs confirm with canonical codes -> identical request_digest & preview_hash!
+    alias_items = [
+        {"asset_id": "0700.HK", "asset_name": "腾讯控股", "asset_type": "hk_stock", "quantity": "100", "currency": "HKD"},
+        {"asset_id": "SH.600519", "asset_name": "贵州茅台", "asset_type": "a_stock", "quantity": "50", "currency": "CNY"},
+        {"asset_id": "sz000001", "asset_name": "平安银行", "asset_type": "a_stock", "quantity": "200", "currency": "CNY"},
+        {"asset_id": "US.BRK.B", "asset_name": "Berkshire B", "asset_type": "us_stock", "quantity": "10", "currency": "USD"},
+        {"asset_id": "cny-cash", "asset_name": "人民币现金", "asset_type": "cash", "quantity": "1000.00", "currency": "CNY"},
+        {
+            "asset_id": "US.AAPL261218C200000",
+            "asset_name": "AAPL Call",
+            "asset_type": "option",
+            "quantity": "1",
+            "currency": "USD",
+            "contract_multiplier": 100,
+        },
+        {"asset_id": "cny-futu-pending", "asset_name": "在途资产", "asset_type": "other", "quantity": "10.00", "currency": "CNY"},
+    ]
+    canonical_items = [
+        {"asset_id": "00700", "asset_name": "腾讯控股", "asset_type": "hk_stock", "quantity": "100", "currency": "HKD"},
+        {"asset_id": "600519", "asset_name": "贵州茅台", "asset_type": "a_stock", "quantity": "50", "currency": "CNY"},
+        {"asset_id": "000001", "asset_name": "平安银行", "asset_type": "a_stock", "quantity": "200", "currency": "CNY"},
+        {"asset_id": "BRK.B", "asset_name": "Berkshire B", "asset_type": "us_stock", "quantity": "10", "currency": "USD"},
+        {"asset_id": "CNY-CASH", "asset_name": "人民币现金", "asset_type": "cash", "quantity": "1000.00", "currency": "CNY"},
+        {
+            "asset_id": "US.AAPL261218C200000",
+            "asset_name": "AAPL Call",
+            "asset_type": "option",
+            "quantity": "1",
+            "currency": "USD",
+            "contract_multiplier": 100,
+        },
+        {"asset_id": "CNY-FUTU-PENDING", "asset_name": "在途资产", "asset_type": "other", "quantity": "10.00", "currency": "CNY"},
+    ]
+    preview_alias = svc.batch_snapshot(
+        account_id="lx",
+        broker="华泰",
+        items=alias_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-norm-1",
+        dry_run=True,
+    )
+    preview_canon = svc.batch_snapshot(
+        account_id="lx",
+        broker="华泰",
+        items=canonical_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-norm-1",
+        dry_run=True,
+    )
+    assert preview_alias["request_digest"] == preview_canon["request_digest"]
+    assert preview_alias["preview_hash"] == preview_canon["preview_hash"]
+    assert preview_canon["normalized_asset_ids"] == []
+    assert preview_alias["normalized_asset_ids"] == [
+        {"input": "sz000001", "asset_id": "000001"},
+        {"input": "0700.HK", "asset_id": "00700"},
+        {"input": "SH.600519", "asset_id": "600519"},
+        {"input": "US.BRK.B", "asset_id": "BRK.B"},
+        {"input": "cny-cash", "asset_id": "CNY-CASH"},
+        {"input": "cny-futu-pending", "asset_id": "CNY-FUTU-PENDING"},
+    ]
+
+    # Commit with canonical codes using preview_hash from alias dry_run
+    committed = svc.batch_snapshot(
+        account_id="lx",
+        broker="华泰",
+        items=canonical_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-norm-1",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview_alias["preview_hash"],
+    )
+    assert committed["applied"] is True
+    assert committed["created_count"] == 7
+    assert committed["normalized_asset_ids"] == []
+    stored_ids = {
+        row["asset_id"]
+        for row in storage.holdings.list_holding_decimal_rows(account="lx", broker="华泰")
+    }
+    assert stored_ids == {
+        "000001",
+        "00700",
+        "600519",
+        "BRK.B",
+        "CNY-CASH",
+        "CNY-FUTU-PENDING",
+        "US.AAPL261218C200000",
+    }
+
+    # Replay with a third set of equivalent aliases -> idempotent_replay=True!
+    replay_items = [
+        {"asset_id": "HK.700", "asset_name": "腾讯控股", "asset_type": "hk_stock", "quantity": "100", "currency": "HKD"},
+        {"asset_id": "600519.SH", "asset_name": "贵州茅台", "asset_type": "a_stock", "quantity": "50", "currency": "CNY"},
+        {"asset_id": "SZ.000001", "asset_name": "平安银行", "asset_type": "a_stock", "quantity": "200", "currency": "CNY"},
+        {"asset_id": "BRK.B.US", "asset_name": "Berkshire B", "asset_type": "us_stock", "quantity": "10", "currency": "USD"},
+        {"asset_id": "CNY-CASH", "asset_name": "人民币现金", "asset_type": "cash", "quantity": "1000.00", "currency": "CNY"},
+        {
+            "asset_id": "us.aapl261218c200000",
+            "asset_name": "AAPL Call",
+            "asset_type": "option",
+            "quantity": "1",
+            "currency": "USD",
+            "contract_multiplier": 100,
+        },
+        {"asset_id": "CNY-FUTU-PENDING", "asset_name": "在途资产", "asset_type": "other", "quantity": "10.00", "currency": "CNY"},
+    ]
+    replayed = svc.batch_snapshot(
+        account_id="lx",
+        broker="华泰",
+        items=replay_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-norm-1",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview_alias["preview_hash"],
+    )
+    assert replayed["idempotent_replay"] is True
+    assert replayed["snapshot_id"] == committed["snapshot_id"]
+
+
+def test_manual_holding_legacy_non_canonical_asset_id_conflict_fails_closed(tmp_path):
+    """Existing legacy non-canonical rows (e.g. 0700.HK / lowercase aapl) must fail closed with 409 LEGACY_ASSET_ID_CONFLICT without creating duplicates or zeroing legacy rows."""
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+
+    # Seed legacy non-canonical rows directly in SQLite (simulating historical pre-normalization rows)
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO holdings(
+                record_id, account, broker, asset_id, asset_name, asset_type,
+                quantity, avg_cost, contract_multiplier, currency,
+                asset_class, industry, tag_json, data_source,
+                row_version, created_at_utc, updated_at_utc
+            ) VALUES
+                ('legacy_hk', 'lx', 'IBKR', '0700.HK', '腾讯控股', 'hk_stock', '100', '350', NULL, 'HKD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'),
+                ('legacy_us', 'lx', 'IBKR', 'aapl', 'Apple', 'us_stock', '25', '180', NULL, 'USD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')
+            """
+        )
+
+    seq_before = storage.get_write_seq()
+
+    # 1. create_holding (dry_run and confirm) must fail closed with 409 LEGACY_ASSET_ID_CONFLICT
+    for raw_id, atype, ccy, expected_existing, expected_norm in (
+        ("00700", AssetType.HK_STOCK, "HKD", "0700.HK", "00700"),
+        ("HK.700", AssetType.HK_STOCK, "HKD", "0700.HK", "00700"),
+        ("0700.HK", AssetType.HK_STOCK, "HKD", "0700.HK", "00700"),
+        ("AAPL", AssetType.US_STOCK, "USD", "aapl", "AAPL"),
+        ("US.AAPL", AssetType.US_STOCK, "USD", "aapl", "AAPL"),
+    ):
+        for dry_flag, conf_flag in ((True, False), (False, True)):
+            with pytest.raises(ManualHoldingError) as err:
+                svc.create_holding(
+                    account_id="lx",
+                    broker="IBKR",
+                    asset_id=raw_id,
+                    asset_name="Test",
+                    asset_type=atype,
+                    quantity="50",
+                    currency=ccy,
+                    dry_run=dry_flag,
+                    confirm=conf_flag,
+                )
+            assert err.value.code == "LEGACY_ASSET_ID_CONFLICT"
+            assert err.value.status_code == 409
+            assert err.value.details["existing_asset_id"] == expected_existing
+            assert err.value.details["normalized_asset_id"] == expected_norm
+
+    # 2. batch_snapshot (dry_run and confirm) with zero_missing_in_broker=True must NEVER zero legacy rows or create duplicates
+    for zero_missing in (False, True):
+        items = [
+            {
+                "asset_id": "HK.00700",
+                "asset_name": "腾讯控股",
+                "asset_type": "hk_stock",
+                "quantity": "200",
+                "currency": "HKD",
+            },
+        ]
+        with pytest.raises(ManualHoldingError) as dry_err:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="IBKR",
+                items=items,
+                snapshot_as_of="2026-12-21",
+                zero_missing_in_broker=zero_missing,
+                dry_run=True,
+            )
+        assert dry_err.value.code == "LEGACY_ASSET_ID_CONFLICT"
+        assert dry_err.value.status_code == 409
+        assert dry_err.value.details["existing_asset_id"] == "0700.HK"
+        assert dry_err.value.details["normalized_asset_id"] == "00700"
+
+        # Even if a caller directly invokes confirm=True with a synthetically computed preview_hash, confirm fails closed!
+        from src.app.manual_holding_service import _compute_broker_set_digest
+
+        live_rows = storage.holdings.list_holding_decimal_rows(account="lx", broker="IBKR")
+        norm_targets, _ = svc._normalize_batch_items(items)
+        forged_hash = svc._compute_batch_preview_hash(
+            account_id="lx",
+            canonical_broker="IBKR",
+            snapshot_as_of="2026-12-21",
+            zero_missing_in_broker=zero_missing,
+            targets=norm_targets,
+            broker_set_digest=_compute_broker_set_digest(live_rows),
+            manages_cash=False,
+        )
+        with pytest.raises(ManualHoldingError) as conf_err:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="IBKR",
+                items=items,
+                snapshot_as_of="2026-12-21",
+                zero_missing_in_broker=zero_missing,
+                dry_run=False,
+                confirm=True,
+                preview_hash=forged_hash,
+            )
+        assert conf_err.value.code == "LEGACY_ASSET_ID_CONFLICT"
+        assert conf_err.value.status_code == 409
+        assert conf_err.value.details["existing_asset_id"] == "0700.HK"
+        assert conf_err.value.details["normalized_asset_id"] == "00700"
+
+    # Verify zero writes, no duplicate 00700/AAPL created, and legacy 0700.HK/aapl untouched!
+    assert storage.get_write_seq() == seq_before
+    rows_after = {
+        r["asset_id"]: r["quantity"]
+        for r in storage.holdings.list_holding_decimal_rows(account="lx", broker="IBKR")
+    }
+    assert rows_after == {"0700.HK": Decimal("100"), "aapl": Decimal("25")}
+
+    # 3. Step 3 idempotency replay MUST NOT be blocked by a later legacy alias row!
+    clean_items = [
+        {"asset_id": "0700.HK", "asset_name": "腾讯控股", "asset_type": "hk_stock", "quantity": "300", "currency": "HKD"},
+    ]
+    p_ok = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=clean_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-replay-before-legacy",
+        dry_run=True,
+    )
+    c_ok = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=clean_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-replay-before-legacy",
+        dry_run=False,
+        confirm=True,
+        preview_hash=p_ok["preview_hash"],
+    )
+    assert c_ok["applied"] is True
+    assert c_ok["normalized_asset_ids"] == [{"input": "0700.HK", "asset_id": "00700"}]
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO holdings(
+                record_id, account, broker, asset_id, asset_name, asset_type,
+                quantity, avg_cost, contract_multiplier, currency,
+                asset_class, industry, tag_json, data_source,
+                row_version, created_at_utc, updated_at_utc
+            ) VALUES (
+                'legacy_later', 'lx', '中金财富', '0700.HK', '腾讯控股', 'hk_stock',
+                '1', NULL, NULL, 'HKD', NULL, NULL, '[]', 'manual',
+                1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'
+            )
+            """
+        )
+    replay_ok = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=[{"asset_id": "00700", "asset_name": "腾讯控股", "asset_type": "hk_stock", "quantity": "300", "currency": "HKD"}],
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-replay-before-legacy",
+        dry_run=False,
+        confirm=True,
+        preview_hash=p_ok["preview_hash"],
+    )
+    assert replay_ok["idempotent_replay"] is True
+    assert replay_ok["snapshot_id"] == c_ok["snapshot_id"]
+
+
+def test_manual_holding_us_normalization_edge_cases_and_idempotency(tmp_path):
+    """F-01 regression: US prefix/suffix edge inputs reject empty/whitespace post-strip with 422 on both dry_run & confirm, and repeated/spaced wrappers converge cleanly without self-locking."""
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+    seq_before = storage.get_write_seq()
+
+    # 1. Inputs that become empty after stripping US./.US must return 422 INVALID_HOLDING_PAYLOAD in dry_run & confirm
+    for empty_after_strip in ("US.   .US", "US.", ".US", "US..US"):
+        for atype in (AssetType.US_STOCK, AssetType.US_FUND):
+            for dry_flag, conf_flag in ((True, False), (False, True)):
+                with pytest.raises(ManualHoldingError) as err:
+                    svc.create_holding(
+                        account_id="lx",
+                        broker="IBKR",
+                        asset_id=empty_after_strip,
+                        asset_name="Empty US",
+                        asset_type=atype,
+                        quantity="10",
+                        currency="USD",
+                        dry_run=dry_flag,
+                        confirm=conf_flag,
+                    )
+                assert err.value.code == "INVALID_HOLDING_PAYLOAD"
+                assert err.value.status_code == 422
+
+            with pytest.raises(ManualHoldingError) as berr:
+                svc.batch_snapshot(
+                    account_id="lx",
+                    broker="IBKR",
+                    items=[{
+                        "asset_id": empty_after_strip,
+                        "asset_name": "Empty US",
+                        "asset_type": atype.value,
+                        "quantity": "10",
+                        "currency": "USD",
+                    }],
+                    snapshot_as_of="2026-12-21",
+                    dry_run=True,
+                )
+            assert berr.value.code == "INVALID_HOLDING_PAYLOAD"
+            assert berr.value.status_code == 422
+
+    assert storage.get_write_seq() == seq_before
+
+    # 2. Spaced/repeated wrappers ("US. AAPL", "US.US.MSFT", "NVDA.US.US") converge cleanly without self-locking
+    created_aapl = svc.create_holding(
+        account_id="lx",
+        broker="IBKR",
+        asset_id="US. AAPL",
+        asset_name="Apple",
+        asset_type=AssetType.US_STOCK,
+        quantity="10",
+        currency="USD",
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_aapl["holding"]["asset_id"] == "AAPL"
+    assert created_aapl["normalized_asset_ids"] == [{"input": "US. AAPL", "asset_id": "AAPL"}]
+
+    # Subsequent batch_snapshot updating AAPL succeeds without self-triggered 409 LEGACY_ASSET_ID_CONFLICT
+    p_upd = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=[
+            {"asset_id": "AAPL .US", "asset_name": "Apple", "asset_type": "us_stock", "quantity": "12", "currency": "USD"},
+            {"asset_id": "US.US.MSFT", "asset_name": "Microsoft", "asset_type": "us_stock", "quantity": "5", "currency": "USD"},
+            {"asset_id": "NVDA.US.US", "asset_name": "Nvidia", "asset_type": "us_stock", "quantity": "3", "currency": "USD"},
+        ],
+        snapshot_as_of="2026-12-21",
+        dry_run=True,
+    )
+    assert p_upd["diff"]["update_count"] == 1
+    assert p_upd["diff"]["create_count"] == 2
+    assert p_upd["normalized_asset_ids"] == [
+        {"input": "AAPL .US", "asset_id": "AAPL"},
+        {"input": "US.US.MSFT", "asset_id": "MSFT"},
+        {"input": "NVDA.US.US", "asset_id": "NVDA"},
+    ]
+    c_upd = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=[
+            {"asset_id": "AAPL", "asset_name": "Apple", "asset_type": "us_stock", "quantity": "12", "currency": "USD"},
+            {"asset_id": "MSFT", "asset_name": "Microsoft", "asset_type": "us_stock", "quantity": "5", "currency": "USD"},
+            {"asset_id": "NVDA", "asset_name": "Nvidia", "asset_type": "us_stock", "quantity": "3", "currency": "USD"},
+        ],
+        snapshot_as_of="2026-12-21",
+        dry_run=False,
+        confirm=True,
+        preview_hash=p_upd["preview_hash"],
+    )
+    assert c_upd["applied"] is True
+    assert c_upd["updated_count"] == 1
+    assert c_upd["created_count"] == 2
+
+
+def test_manual_holding_cross_asset_type_legacy_conflict_and_option_negative(tmp_path):
+    """F-02 regression: legacy non-canonical rows with different asset_type fail closed with 409 LEGACY_ASSET_ID_CONFLICT (never duplicated or zeroed), while legitimate options never false-positive."""
+    from src.app.manual_holding_service import _compute_broker_set_digest
+
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO holdings(
+                record_id, account, broker, asset_id, asset_name, asset_type,
+                quantity, avg_cost, contract_multiplier, currency,
+                asset_class, industry, tag_json, data_source,
+                row_version, created_at_utc, updated_at_utc
+            ) VALUES
+                ('leg_hk_fund', 'lx', 'IBKR', '2800.HK', '盈富基金', 'fund', '500', '20', NULL, 'HKD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'),
+                ('leg_us_etf', 'lx', 'IBKR', 'US.QQQ', 'QQQ ETF', 'exchange_fund', '10', '450', NULL, 'USD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'),
+                ('leg_hk_other', 'lx', 'IBKR', '0700.HK', '腾讯控股', 'other', '100', '350', NULL, 'HKD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'),
+                ('leg_us_opt', 'lx', 'IBKR', 'US.AAPL261218C200000', 'AAPL Call', 'option', '2', '10', 100, 'USD', NULL, NULL, '[]', 'manual', 1, '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z')
+            """
+        )
+
+    seq_before = storage.get_write_seq()
+
+    cross_cases = [
+        ("HK.2800", AssetType.HK_FUND, "HKD", "2800.HK", "02800"),
+        ("US.QQQ", AssetType.US_FUND, "USD", "US.QQQ", "QQQ"),
+        ("00700", AssetType.HK_STOCK, "HKD", "0700.HK", "00700"),
+    ]
+    for raw_id, atype, ccy, expected_existing, expected_norm in cross_cases:
+        # create_holding dry_run & confirm both fail closed with 409
+        for dry_flag, conf_flag in ((True, False), (False, True)):
+            with pytest.raises(ManualHoldingError) as cerr:
+                svc.create_holding(
+                    account_id="lx",
+                    broker="IBKR",
+                    asset_id=raw_id,
+                    asset_name="Cross Test",
+                    asset_type=atype,
+                    quantity="50",
+                    currency=ccy,
+                    dry_run=dry_flag,
+                    confirm=conf_flag,
+                )
+            assert cerr.value.code == "LEGACY_ASSET_ID_CONFLICT"
+            assert cerr.value.status_code == 409
+            assert cerr.value.details["existing_asset_id"] == expected_existing
+            assert cerr.value.details["normalized_asset_id"] == expected_norm
+
+        # batch_snapshot dry_run & confirm (even with zero_missing_in_broker=True) both fail closed with 409
+        items = [{
+            "asset_id": raw_id,
+            "asset_name": "Cross Test",
+            "asset_type": atype.value,
+            "quantity": "50",
+            "currency": ccy,
+        }]
+        with pytest.raises(ManualHoldingError) as bdry:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="IBKR",
+                items=items,
+                snapshot_as_of="2026-12-21",
+                zero_missing_in_broker=True,
+                dry_run=True,
+            )
+        assert bdry.value.code == "LEGACY_ASSET_ID_CONFLICT"
+        assert bdry.value.status_code == 409
+        assert bdry.value.details["existing_asset_id"] == expected_existing
+        assert bdry.value.details["normalized_asset_id"] == expected_norm
+
+        live_rows = storage.holdings.list_holding_decimal_rows(account="lx", broker="IBKR")
+        norm_targets, _ = svc._normalize_batch_items(items)
+        forged_hash = svc._compute_batch_preview_hash(
+            account_id="lx",
+            canonical_broker="IBKR",
+            snapshot_as_of="2026-12-21",
+            zero_missing_in_broker=True,
+            targets=norm_targets,
+            broker_set_digest=_compute_broker_set_digest(live_rows),
+            manages_cash=False,
+        )
+        with pytest.raises(ManualHoldingError) as bconf:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="IBKR",
+                items=items,
+                snapshot_as_of="2026-12-21",
+                zero_missing_in_broker=True,
+                dry_run=False,
+                confirm=True,
+                preview_hash=forged_hash,
+            )
+        assert bconf.value.code == "LEGACY_ASSET_ID_CONFLICT"
+        assert bconf.value.status_code == 409
+        assert bconf.value.details["existing_asset_id"] == expected_existing
+        assert bconf.value.details["normalized_asset_id"] == expected_norm
+
+    # Zero writes and all legacy rows remain untouched
+    assert storage.get_write_seq() == seq_before
+    rows_before_opt = {
+        r["asset_id"]: r["quantity"]
+        for r in storage.holdings.list_holding_decimal_rows(account="lx", broker="IBKR")
+    }
+    assert rows_before_opt == {
+        "2800.HK": Decimal("500"),
+        "US.QQQ": Decimal("10"),
+        "0700.HK": Decimal("100"),
+        "US.AAPL261218C200000": Decimal("2"),
+    }
+
+    # Negative case: legitimate option ('US.AAPL261218C200000', 'option') MUST NOT conflict with ('AAPL', 'us_stock')
+    created_aapl = svc.create_holding(
+        account_id="lx",
+        broker="IBKR",
+        asset_id="US.AAPL",
+        asset_name="Apple",
+        asset_type=AssetType.US_STOCK,
+        quantity="15",
+        currency="USD",
+        dry_run=False,
+        confirm=True,
+    )
+    assert created_aapl["holding"]["asset_id"] == "AAPL"
+    p_aapl = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=[{"asset_id": "AAPL", "asset_name": "Apple", "asset_type": "us_stock", "quantity": "20", "currency": "USD"}],
+        snapshot_as_of="2026-12-21",
+        zero_missing_in_broker=False,
+        dry_run=True,
+    )
+    assert p_aapl["diff"]["update_count"] == 1
