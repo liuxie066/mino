@@ -2615,3 +2615,112 @@ def test_lynx_batch_snapshot_idempotency_receipt_lookup_auth_and_unmigrated_v2_f
     )
     assert r_v2_confirm.status_code == 503
     assert r_v2_confirm.json()["error_code"] == "SCHEMA_MIGRATION_REQUIRED"
+
+
+def test_lynx_openapi_batch_snapshot_schema_and_route_descriptions():
+    """OpenAPI contract must document every BatchSnapshot field and route accurately against source enums/rules."""
+    from src.models import AssetClass, AssetType, FUTU_PENDING_ASSET_ID, Industry
+
+    root = Path(__file__).resolve().parents[1]
+    openapi_doc = json.loads((root / "contracts" / "lynx-api" / "v1.openapi.json").read_text(encoding="utf-8"))
+    schemas = openapi_doc["components"]["schemas"]
+
+    item_props = schemas["BatchSnapshotItemRequest"]["properties"]
+    expected_item_fields = {
+        "asset_id",
+        "asset_name",
+        "asset_type",
+        "quantity",
+        "currency",
+        "avg_cost",
+        "contract_multiplier",
+        "asset_class",
+        "industry",
+        "tag",
+    }
+    assert set(item_props) == expected_item_fields
+    for field_name in expected_item_fields:
+        desc = item_props[field_name].get("description")
+        assert isinstance(desc, str) and desc.strip(), f"missing description for BatchSnapshotItemRequest.{field_name}"
+
+    for enum_member in AssetType:
+        assert f"'{enum_member.value}'" in item_props["asset_type"]["description"]
+    for enum_member in AssetClass:
+        assert f"'{enum_member.value}'" in item_props["asset_class"]["description"]
+    for enum_member in Industry:
+        assert f"'{enum_member.value}'" in item_props["industry"]["description"]
+
+    asset_id_desc = item_props["asset_id"]["description"]
+    for token in ("CNY-CASH", "USD-CASH", "HKD-CASH", FUTU_PENDING_ASSET_ID):
+        assert token in asset_id_desc
+    assert "no case folding" in asset_id_desc.lower()
+
+    qty_desc = item_props["quantity"]["description"]
+    assert "float" in qty_desc.lower()
+    assert "'cash'" in qty_desc and "'option'" in qty_desc
+    assert "float" in item_props["avg_cost"]["description"].lower()
+    assert "'option'" in item_props["contract_multiplier"]["description"]
+    assert "1000000" in item_props["contract_multiplier"]["description"]
+    assert "64" in item_props["tag"]["description"]
+
+    req_props = schemas["BatchSnapshotRequest"]["properties"]
+    expected_req_fields = {
+        "broker",
+        "items",
+        "snapshot_as_of",
+        "zero_missing_in_broker",
+        "dry_run",
+        "confirm",
+        "preview_hash",
+        "client_operation_id",
+        "reason",
+    }
+    assert set(req_props) == expected_req_fields
+    for field_name in expected_req_fields:
+        desc = req_props[field_name].get("description")
+        assert isinstance(desc, str) and desc.strip(), f"missing description for BatchSnapshotRequest.{field_name}"
+
+    assert "富途" in req_props["broker"]["description"]
+    assert "409" in req_props["broker"]["description"]
+    assert "10000" in req_props["items"]["description"]
+    assert "DUPLICATE_BATCH_ASSET" in req_props["items"]["description"]
+    assert "YYYY-MM-DD" in req_props["snapshot_as_of"]["description"]
+    assert "false" in req_props["zero_missing_in_broker"]["description"]
+    assert "true" in req_props["zero_missing_in_broker"]["description"]
+    assert "dry_run=false" in req_props["dry_run"]["description"]
+    assert "preview_hash" in req_props["dry_run"]["description"]
+    confirm_desc = req_props["confirm"]["description"]
+    for token in (
+        "confirm=true",
+        "preview_hash",
+        "400 CONFIRMATION_REQUIRED",
+        "409 SNAPSHOT_PREVIEW_STALE",
+        "409 BATCH_SNAPSHOT_OPERATION_CONFLICT",
+    ):
+        assert token in confirm_desc
+    assert "64-char" in req_props["preview_hash"]["description"]
+    assert "SNAPSHOT_PREVIEW_STALE" in req_props["preview_hash"]["description"]
+    op_id_desc = req_props["client_operation_id"]["description"]
+    for token in (
+        "client_operation_id",
+        "422 INPUT_VALIDATION_ERROR",
+        "422 INVALID_CLIENT_OPERATION_ID",
+        "dry_run",
+        "confirm",
+        "idempotent_replay",
+        "operations/{client_operation_id}",
+    ):
+        assert token in op_id_desc
+    reason_desc = req_props["reason"]["description"]
+    for token in ("500", "batch_snapshot:<snapshot_id>", "request_digest"):
+        assert token in reason_desc
+
+    post_desc = openapi_doc["paths"]["/api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot"]["post"].get("description")
+    get_desc = openapi_doc["paths"][
+        "/api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}"
+    ]["get"].get("description")
+    for route_desc in (post_desc, get_desc):
+        assert isinstance(route_desc, str) and route_desc.strip()
+        for token in ("dry_run", "confirm", "preview_hash", "client_operation_id"):
+            assert token in route_desc
+    assert "operations/{client_operation_id}" in post_desc
