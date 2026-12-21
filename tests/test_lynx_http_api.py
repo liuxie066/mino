@@ -2094,6 +2094,7 @@ def test_readonly_gets_and_dry_run_previews_preserve_restored_delete_mode_effect
         ("GET", "/api/lynx/v1/accounts/lx/nav", None, READ_HEADERS, {200}),
         ("GET", "/api/lynx/v1/accounts/lx/distribution", None, READ_HEADERS, {200}),
         ("GET", "/api/lynx/v1/accounts/lx/holdings", None, READ_HEADERS, {200}),
+        ("GET", "/api/lynx/v1/accounts/lx/holdings/batch-snapshot/operations/op-missing", None, READ_HEADERS, {404}),
         ("GET", "/api/lynx/v1/groups/main/overview", None, READ_HEADERS, {200}),
         ("POST", "/api/lynx/v1/groups/adhoc/overview", {"account_ids": ["lx"]}, READ_HEADERS, {200}),
         ("GET", "/api/lynx/v1/cash-flows", None, READ_HEADERS, {200}),
@@ -2245,3 +2246,372 @@ def test_readonly_gets_and_dry_run_previews_preserve_restored_delete_mode_effect
         assert not (restored_dir / "cash_flow_effects.sqlite3-wal").exists()
         files_after = sorted(p.relative_to(restored_dir).as_posix() for p in restored_dir.rglob("*"))
         assert files_after == files_before, f"{method} {path} created/removed files in restored_dir"
+
+
+def test_lynx_batch_snapshot_idempotency_receipt_lookup_auth_and_unmigrated_v2_fail_closed(
+    tmp_path,
+    monkeypatch,
+):
+    """P2 HTTP E2E: idempotent replay, conflict 409, cross-account 404, auth 401/403, invalid 422, v2 503."""
+    data_dir, storage, service, client, _ = _setup_lynx_env(tmp_path, monkeypatch)
+    storage.accounts.create_account(account_id="acct_a", display_name="Account A")
+    storage.accounts.create_account(account_id="acct_b", display_name="Account B")
+
+    items_v1 = [
+        {
+            "asset_id": "600519",
+            "asset_name": "贵州茅台",
+            "asset_type": "a_stock",
+            "quantity": "100.00",
+            "avg_cost": "1500.50",
+            "currency": "CNY",
+        },
+        {
+            "asset_id": "CNY-CASH",
+            "asset_name": "人民币现金",
+            "asset_type": "cash",
+            "quantity": "50000.00",
+            "currency": "CNY",
+        },
+    ]
+
+    # 1. dry_run with client_operation_id -> zero writes across all 3 DBs
+    before_dry = _snapshot_three_dbs_and_jsonl(data_dir)
+    r_dry = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": items_v1,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "  initial sync  ",
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_dry.status_code == 200
+    assert r_dry.headers["x-pm-lynx-api-version"] == PM_LYNX_API_VERSION
+    assert r_dry.headers["cache-control"] == "no-store"
+    dry_body = r_dry.json()
+    assert dry_body["dry_run"] is True
+    assert dry_body["already_committed"] is False
+    assert dry_body["client_operation_id"] == "op_20261221_001"
+    assert len(dry_body["request_digest"]) == 64
+    assert _snapshot_three_dbs_and_jsonl(data_dir) == before_dry
+
+    # 2. First real commit -> 200 idempotent_replay=False
+    r_commit = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": items_v1,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "  initial sync  ",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": dry_body["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_commit.status_code == 200
+    c_body = r_commit.json()
+    assert c_body["applied"] is True
+    assert c_body["idempotent_replay"] is False
+    assert c_body["replayed"] is False
+    assert c_body["client_operation_id"] == "op_20261221_001"
+    assert c_body["created_count"] == 2
+    after_commit = _snapshot_three_dbs_and_jsonl(data_dir)
+
+    # 3. Safe retry with reordered items, trailing-zero variations, and whitespace -> 200 idempotent_replay=True, ZERO writes!
+    items_reordered = [
+        {
+            "asset_id": " CNY-CASH ",
+            "asset_name": "人民币现金",
+            "asset_type": "cash",
+            "quantity": 50000,
+            "currency": "cny",
+        },
+        {
+            "asset_id": "600519",
+            "asset_name": " 贵州茅台 ",
+            "asset_type": "a_stock",
+            "quantity": "100",
+            "avg_cost": "1500.5",
+            "currency": "CNY",
+        },
+    ]
+    r_replay = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": " 中金财富 ",
+            "items": items_reordered,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "initial sync",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": dry_body["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_replay.status_code == 200
+    rep_body = r_replay.json()
+    assert rep_body["idempotent_replay"] is True
+    assert rep_body["replayed"] is True
+    assert rep_body["snapshot_id"] == c_body["snapshot_id"]
+    assert rep_body["write_seq"] == c_body["write_seq"]
+    assert _snapshot_three_dbs_and_jsonl(data_dir) == after_commit
+
+    # 4. Conflicting params or preview_hash with same client_operation_id -> 409 BATCH_SNAPSHOT_OPERATION_CONFLICT
+    r_conflict = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": [{**items_v1[0], "quantity": "101"}],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": dry_body["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_conflict.status_code == 409
+    assert r_conflict.json()["error_code"] == "BATCH_SNAPSHOT_OPERATION_CONFLICT"
+
+    r_conflict_hash = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": items_reordered,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "initial sync",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": "a" * 64,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_conflict_hash.status_code == 409
+    assert r_conflict_hash.json()["error_code"] == "BATCH_SNAPSHOT_OPERATION_CONFLICT"
+
+    # 5. Invalid client_operation_id in POST body -> 422 INVALID_CLIENT_OPERATION_ID
+    for bad_op in ("op/1", "..", "op 1"):
+        r_bad_post = client.post(
+            "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+            json={
+                "broker": "中金财富",
+                "items": items_v1,
+                "snapshot_as_of": "2026-12-21",
+                "client_operation_id": bad_op,
+            },
+            headers=WRITE_HEADERS,
+        )
+        assert r_bad_post.status_code == 422
+        assert r_bad_post.json()["error_code"] == "INVALID_CLIENT_OPERATION_ID"
+
+    # 6. GET receipt lookup: both READ and WRITE tokens succeed with zero writes
+    for headers in (READ_HEADERS, WRITE_HEADERS):
+        r_get = client.get(
+            "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/op_20261221_001",
+            headers=headers,
+        )
+        assert r_get.status_code == 200
+        assert r_get.headers["x-pm-lynx-api-version"] == PM_LYNX_API_VERSION
+        assert r_get.headers["cache-control"] == "no-store"
+        g_body = r_get.json()
+        assert g_body["success"] is True
+        assert g_body["account_id"] == "acct_a"
+        assert g_body["client_operation_id"] == "op_20261221_001"
+        assert g_body["request_digest"] == dry_body["request_digest"]
+        assert g_body["preview_hash"] == dry_body["preview_hash"]
+        assert g_body["snapshot_id"] == c_body["snapshot_id"]
+        assert g_body["broker"] == "中金财富"
+        assert g_body["snapshot_as_of"] == "2026-12-21"
+        assert g_body["zero_missing_in_broker"] is False
+        assert g_body["write_seq"] == c_body["write_seq"]
+        assert g_body["committed_at_utc"] == c_body["committed_at_utc"]
+        assert g_body["receipt"]["snapshot_id"] == c_body["snapshot_id"]
+    assert _snapshot_three_dbs_and_jsonl(data_dir) == after_commit
+
+    # 7. Cross-account isolation: acct_b gets 404 BATCH_SNAPSHOT_OPERATION_NOT_FOUND, and can commit same ID independently
+    r_cross = client.get(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot/operations/op_20261221_001",
+        headers=READ_HEADERS,
+    )
+    assert r_cross.status_code == 404
+    assert r_cross.json()["error_code"] == "BATCH_SNAPSHOT_OPERATION_NOT_FOUND"
+    assert r_cross.json()["details"] == {
+        "account_id": "acct_b",
+        "client_operation_id": "op_20261221_001",
+    }
+
+    r_b_dry = client.post(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot",
+        json={
+            "broker": "IBKR",
+            "items": [{
+                "asset_id": "AAPL",
+                "asset_name": "Apple",
+                "asset_type": "us_stock",
+                "quantity": "10",
+                "currency": "USD",
+            }],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_b_dry.status_code == 200
+    assert r_b_dry.json()["already_committed"] is False
+    r_b_commit = client.post(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot",
+        json={
+            "broker": "IBKR",
+            "items": [{
+                "asset_id": "AAPL",
+                "asset_name": "Apple",
+                "asset_type": "us_stock",
+                "quantity": "10",
+                "currency": "USD",
+            }],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": r_b_dry.json()["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_b_commit.status_code == 200
+    assert r_b_commit.json()["snapshot_id"] != c_body["snapshot_id"]
+
+    # 8. Auth, CIDR, and invalid path format checks on GET receipt route
+    assert client.get(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/op_20261221_001",
+    ).status_code == 401
+
+    public_client = TestClient(client.app, client=("203.0.113.9", 50000))
+    assert public_client.get(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/op_20261221_001",
+        headers=READ_HEADERS,
+    ).status_code == 403
+
+    for bad_path_id in ("op@1", "op%201", "%2e", "%2e%2e", "op%0a", "x" * 129):
+        r_bad_get = client.get(
+            f"/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/{bad_path_id}",
+            headers=READ_HEADERS,
+        )
+        assert r_bad_get.status_code == 422, bad_path_id
+
+    # 9. Archived account: both GET historical receipt AND idempotent retry of committed op succeed!
+    assert client.patch(
+        "/api/lynx/v1/accounts/acct_a",
+        json={"status": "archived", "confirm": True},
+        headers=WRITE_HEADERS,
+    ).status_code == 200
+    assert client.get(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/op_20261221_001",
+        headers=READ_HEADERS,
+    ).status_code == 200
+    r_arch_replay = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": items_reordered,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "initial sync",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": dry_body["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_arch_replay.status_code == 200
+    assert r_arch_replay.json()["idempotent_replay"] is True
+
+    # 9b. Corrupt receipt_json fails closed with HTTP 503 BATCH_SNAPSHOT_RECEIPT_CORRUPT on both GET and replay
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            "UPDATE batch_snapshot_operations SET receipt_json = '{bad-json' "
+            "WHERE account_id = 'acct_a' AND client_operation_id = 'op_20261221_001'"
+        )
+    r_corrupt_get = client.get(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot/operations/op_20261221_001",
+        headers=READ_HEADERS,
+    )
+    assert r_corrupt_get.status_code == 503
+    assert r_corrupt_get.json()["error_code"] == "BATCH_SNAPSHOT_RECEIPT_CORRUPT"
+
+    r_corrupt_replay = client.post(
+        "/api/lynx/v1/accounts/acct_a/holdings/batch-snapshot",
+        json={
+            "broker": "中金财富",
+            "items": items_reordered,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op_20261221_001",
+            "reason": "initial sync",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": dry_body["preview_hash"],
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_corrupt_replay.status_code == 503
+    assert r_corrupt_replay.json()["error_code"] == "BATCH_SNAPSHOT_RECEIPT_CORRUPT"
+
+    # 10. Unmigrated v2 DB fail-closed -> HTTP 503 SCHEMA_MIGRATION_REQUIRED on POST with op_id and GET receipt
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("DROP TABLE batch_snapshot_operations")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 3")
+        conn.execute("UPDATE db_meta SET value = '2' WHERE key = 'schema_version'")
+
+    r_v2_get = client.get(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot/operations/op_20261221_001",
+        headers=READ_HEADERS,
+    )
+    assert r_v2_get.status_code == 503
+    assert r_v2_get.json()["error_code"] == "SCHEMA_MIGRATION_REQUIRED"
+
+    r_v2_dry = client.post(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot",
+        json={
+            "broker": "IBKR",
+            "items": [{
+                "asset_id": "AAPL",
+                "asset_name": "Apple",
+                "asset_type": "us_stock",
+                "quantity": "10",
+                "currency": "USD",
+            }],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-v2-fail",
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_v2_dry.status_code == 503
+    assert r_v2_dry.json()["error_code"] == "SCHEMA_MIGRATION_REQUIRED"
+
+    r_v2_confirm = client.post(
+        "/api/lynx/v1/accounts/acct_b/holdings/batch-snapshot",
+        json={
+            "broker": "IBKR",
+            "items": [{
+                "asset_id": "AAPL",
+                "asset_name": "Apple",
+                "asset_type": "us_stock",
+                "quantity": "10",
+                "currency": "USD",
+            }],
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-v2-fail",
+            "dry_run": False,
+            "confirm": True,
+            "preview_hash": "b" * 64,
+        },
+        headers=WRITE_HEADERS,
+    )
+    assert r_v2_confirm.status_code == 503
+    assert r_v2_confirm.json()["error_code"] == "SCHEMA_MIGRATION_REQUIRED"

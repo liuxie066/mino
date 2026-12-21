@@ -123,6 +123,12 @@ Route categories and side-effect boundaries:
    - `GET /api/lynx/v1/accounts/{account_id}/nav`
    - `GET /api/lynx/v1/accounts/{account_id}/distribution`
    - `GET /api/lynx/v1/accounts/{account_id}/holdings`
+   - `GET /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}`
+     (account-scoped read-only lookup of a committed batch-snapshot receipt;
+     archived accounts remain auditable; cross-account or missing IDs always
+     return `404 BATCH_SNAPSHOT_OPERATION_NOT_FOUND` with zero cross-account
+     disclosure; unmigrated v1/v2 databases fail closed with
+     `503 SCHEMA_MIGRATION_REQUIRED`)
    - `GET /api/lynx/v1/groups`
    - `GET /api/lynx/v1/groups/{group_id}/overview`
    - `POST /api/lynx/v1/groups/adhoc/overview` (`read` scope, read-only ad-hoc
@@ -133,7 +139,18 @@ Route categories and side-effect boundaries:
 2. **Standard financial fact writes (`write` scope; default `dry_run=true, confirm=false`; zero writes unless `dry_run=false` and `confirm=true`)**:
    - `POST /api/lynx/v1/accounts/{account_id}/holdings`
    - `PATCH /api/lynx/v1/holdings/{record_id}`
-   - `POST /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot`
+   - `POST /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot` (accepts
+     optional URL-safe `client_operation_id` up to 128 chars; `dry_run=true`
+     returns canonical `request_digest` and `already_committed` status with zero
+     writes and rejects conflicting parameters with
+     `409 BATCH_SNAPSHOT_OPERATION_CONFLICT`; `dry_run=false, confirm=true`
+     checks `(account_id, client_operation_id)` idempotency inside
+     `BEGIN IMMEDIATE` before `archived`, `futu_sync`, `preview_hash` stale, or
+     `applying` checks so retries with matching `request_digest` and
+     `preview_hash` replay the stored receipt with `idempotent_replay: true` and
+     zero duplicate writes, while mismatched retries fail with
+     `409 BATCH_SNAPSHOT_OPERATION_CONFLICT` and unmigrated v1/v2 databases fail
+     closed with `503 SCHEMA_MIGRATION_REQUIRED`)
    - `POST /api/lynx/v1/cash-flows` (managed Futu accounts accept canonical
      `"富途"` to enter the posting-voucher flow; non-canonical Futu aliases
      fail with `422 NON_CANONICAL_FUTU_BROKER`)
