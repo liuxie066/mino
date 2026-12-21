@@ -54,3 +54,39 @@ def prepare_payload(payload, operation):
         if operation == 'confirm' and not isinstance(p.get('preview_hash'), str):
             raise ValueError('preview required')
     return p
+
+
+HOLDING_FIELDS = {'broker', 'asset_name', 'asset_type', 'quantity', 'currency', 'avg_cost',
+                  'contract_multiplier', 'asset_class', 'industry', 'tag', 'snapshot_as_of', 'reason'}
+
+
+def prepare_holding_payload(payload, operation):
+    allowed = {'delete': {'expected_row_version', 'confirm', 'reason'},
+               'create': HOLDING_FIELDS | {'asset_id'},
+               'update': HOLDING_FIELDS | {'expected_row_version'}}[operation]
+    if set(payload) - allowed:
+        raise ValueError('unknown keys')
+    p = dict(payload)
+    if operation == 'create' and not {'broker', 'asset_id', 'asset_name', 'asset_type', 'quantity', 'currency'} <= p.keys():
+        raise ValueError('required fields')
+    for key, value in p.items():
+        if key == 'expected_row_version':
+            if type(value) is not int or value < 1:
+                raise ValueError('invalid version')
+        elif key == 'confirm':
+            if value is not True:
+                raise ValueError('confirmation required')
+        elif key == 'tag':
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ValueError('invalid tags')
+        elif value is not None and not isinstance(value, str):
+            raise ValueError('strings required')
+    for key in ('quantity', 'avg_cost', 'contract_multiplier'):
+        if key in p and p[key] is not None:
+            if not isinstance(p[key], str) or not re.fullmatch(r'-?(?:0|[1-9][0-9]{0,23})(?:\.[0-9]{1,16})?', p[key]):
+                raise ValueError('invalid decimal')
+    if operation in {'update', 'delete'} and 'expected_row_version' not in p:
+        raise ValueError('version required')
+    if operation == 'delete' and p.get('confirm') is not True:
+        raise ValueError('confirmation required')
+    return p
