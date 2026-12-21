@@ -576,6 +576,69 @@ document.addEventListener('DOMContentLoaded', function () {
   $('latest-snapshot-btn').addEventListener('click',guarded(async()=> {state.asOf='';$('snapshot-select').selectedIndex=0;await loadHoldings();}));
   $('holdings-mode-btn').addEventListener('click',()=> {state.merged=!state.merged;$('holdings-mode-btn').textContent=state.merged?'明细视图':'合并视图';$('holdings-mode-btn').setAttribute('aria-pressed',String(state.merged));renderHoldings();});
   $('category-filter').addEventListener('change',renderHoldings);$('holdings-search').addEventListener('input',renderHoldings);
+  let holdingEditing=null, holdingDeleting=null;
+  function holdingBrokerHint() {
+    // Immediate form feedback only; the writer enforces the shared broker policy.
+    const value=$('holding-broker').value.normalize('NFKC').replace(/\s/g,'').toLowerCase();
+    const hint=/^[([<{【「『《]*(?:futu|moomoo|富途)/u.test(value)?'富途同步持仓为只读，无法手工维护':'';
+    $('holding-broker').setCustomValidity(hint);
+  }
+  $('holding-broker').addEventListener('input',holdingBrokerHint);
+  function holdingFields() {
+    $('holding-multiplier-field').hidden=$('holding-asset-type').value!=='option';
+    $('holding-cash-note').hidden=$('holding-asset-type').value!=='cash';
+  }
+  async function loadManualHoldings() {
+    const data=await api(path('manual-holdings','?include_zero='+$('holding-include-zero').checked));if(!data)return;
+    $('holding-add-btn').disabled=data.account_status!=='active';
+    $('manual-holdings-context').textContent=data.account_status!=='active'?'该账户已归档，仅可查看。':'实时持仓 · 手工更新 '+(data.manual_snapshot_at_bj||'—')+' · 同步 '+(data.online_sync_at_bj||'—');
+    $('manual-broker-options').replaceChildren(...data.known_non_futu_brokers.map(v=>{const o=node('option');o.value=v;return o;}));
+    const body=$('manual-holdings-table').tBodies[0];body.replaceChildren();
+    for(const r of data.items) {
+      const tr=node('tr');cell(tr,(r.asset_name||'—')+' / '+r.asset_id);cell(tr,r.broker);cell(tr,Array.from($('holding-asset-type').options).find(o=>o.value===r.asset_type)?.textContent||'—');cell(tr,r.quantity??'待核实');cell(tr,(r.avg_cost??'—')+' / '+r.currency);cell(tr,(r.asset_class||'—')+' / '+(r.updated_at_bj||'—'));
+      const readonlyLabels={ACCOUNT_ARCHIVED:'账户归档 · 只读',RESERVED_FUTU_ASSET:'富途在途 · 只读',FUTU_SYNC:'富途同步 · 只读',FUTU_BROKER_SCOPE:'富途同步 · 只读',INVALID_BROKER_IDENTITY:'券商待核实 · 只读'};
+      const status=cell(tr,'');status.append(node('span',r.editable_by_manual?'手工维护':readonlyLabels[r.readonly_reason]||'持仓待核实 · 只读','readonly-badge'));
+      const actions=cell(tr,'');if(r.editable_by_manual){const group=node('div',undefined,'cash-row-actions');group.append(cashButton('编辑',()=>openHolding(r)),cashButton('删除',()=>openHoldingDelete(r),false,'btn-danger-ghost'));actions.append(group);}else actions.textContent='—';body.append(tr);
+    }
+  }
+  function manualMode(manual) {
+    $('holding-snapshot-panel').hidden=manual;$('holding-manual-panel').hidden=!manual;
+    $('holding-manual-tab').setAttribute('aria-selected',String(manual));$('holding-snapshot-tab').setAttribute('aria-selected',String(!manual));
+    if(manual)return loadManualHoldings();
+  }
+  $('holding-manual-tab').addEventListener('click',guarded(()=>manualMode(true)));
+  $('holding-snapshot-tab').addEventListener('click',()=>manualMode(false));
+  $('holding-include-zero').addEventListener('change',guarded(loadManualHoldings));
+  function openHolding(row=null) {
+    cashAccount=state.account;holdingEditing=row;
+    $('holding-asset-class').querySelectorAll('[data-legacy]').forEach(o=>o.remove());$('holding-form').reset();
+    const legacyClass=row?.asset_class && !Array.from($('holding-asset-class').options).some(o=>o.value===row.asset_class);
+    if(legacyClass){const o=node('option',row.asset_class+'（旧值，未更改时保留）');o.value=row.asset_class;o.dataset.legacy='true';$('holding-asset-class').append(o);}
+    $('holding-drawer-title').textContent=row?'编辑手工持仓':'新增手工持仓';
+    for(const key of ['broker','asset_id','asset_name','asset_type','currency','quantity','avg_cost','contract_multiplier','asset_class']) if(row)$('holding-'+key.replaceAll('_','-')).value=row[key]??'';
+    $('holding-asset-id').readOnly=!!row;holdingBrokerHint();holdingFields();showNotice('holding-drawer-notice',legacyClass?'该记录的资产区域为旧值；可保持不变，或选择有效区域。':'');$('holding-drawer').showModal();
+  }
+  $('holding-add-btn').addEventListener('click',()=>openHolding());$('holding-asset-type').addEventListener('change',holdingFields);
+  async function refreshManual() {await Promise.all([loadManualHoldings(),refreshOverviewStatus(),loadHoldings()]);}
+  $('holding-form').addEventListener('submit',event=>{event.preventDefault();if($('holding-save').disabled)return;cashBusy($('holding-save'),'holding-drawer-notice',async()=>{
+    if($('holding-asset-id').value.trim().toUpperCase()==='CNY-FUTU-PENDING')throw new Error('富途在途资产为只读');
+    const payload={};for(const key of ['broker','asset_name','asset_type','currency','quantity','avg_cost','asset_class','reason'])payload[key]=$('holding-'+key.replaceAll('_','-')).value||null;
+    if(holdingEditing && $('holding-asset-class').selectedOptions[0]?.dataset.legacy)delete payload.asset_class;
+    payload.contract_multiplier=$('holding-asset-type').value==='option'?$('holding-contract-multiplier').value:null;
+    if(holdingEditing)payload.expected_row_version=holdingEditing.row_version;else payload.asset_id=$('holding-asset-id').value;
+    await cashWrite('manual-holdings'+(holdingEditing?'/'+encodeURIComponent(holdingEditing.record_id):''),holdingEditing?'PATCH':'POST',payload);
+    $('holding-drawer').close();await refreshManual();
+  });});
+  function openHoldingDelete(row) {
+    cashAccount=state.account;holdingDeleting=row;$('delete-confirm-title').textContent='删除手工持仓';
+    $('cash-delete-summary').textContent=row.asset_name+' · '+row.asset_id+' · '+row.broker;
+    $('cash-delete-note').textContent='删除后将从当前持仓中永久移除该条手工记录（保留操作审计日志），不会改动历史已保存的持仓快照或历史净值；如为正常卖出清仓，建议改用“编辑”将数量设为 0。';
+    showNotice('cash-delete-notice','');$('delete-confirm-dialog').showModal();
+  }
+  async function deleteManualHolding() {
+    await cashWrite('manual-holdings/'+encodeURIComponent(holdingDeleting.record_id),'DELETE',{expected_row_version:holdingDeleting.row_version,confirm:true});
+    $('delete-confirm-dialog').close();holdingDeleting=null;await refreshManual();
+  }
   let cashEditing=null, cashDeleting=null, cashEffect=null, cashPreview=null, cashRequestId=null, cashAccount='';
   const createNote='保存后仅登记外部出入金流水并留存审计记录，不会自动重算历史净值，也不会直接修改对应券商的现金余额。如属生效期内的流水，将生成待确认项，需确认后才会同步现金余额或放行后续净值记录。';
   const editNote='修改流水（含备注）会生成新的待确认状态，不会自动重算历史净值，也不会立即改动现金余额；在完成确认前会暂停该账户后续正式净值写入。';
@@ -621,12 +684,13 @@ document.addEventListener('DOMContentLoaded', function () {
     if(result.discovery_status==='pending_scan') showNotice('business-notice','已保存，待系统扫描后请在现金流页确认核对。');
   });});
   function openDelete(row) {
-    cashAccount=state.account;cashDeleting=row;$('cash-delete-summary').textContent=row.flow_date+' · '+row.broker+' · '+row.amount+' '+row.currency;
+    holdingDeleting=null;$('delete-confirm-title').textContent='删除现金流';cashAccount=state.account;cashDeleting=row;$('cash-delete-summary').textContent=row.flow_date+' · '+row.broker+' · '+row.amount+' '+row.currency;
     const prefix='删除后将永久移除这条现金流记录（保留操作审计日志）。此操作不会自动重算历史净值，';
     $('cash-delete-note').textContent=prefix+(row.broker==='富途'?'也不会改动富途现金持仓；系统会生成待确认项，确认闭环前将暂停后续正式净值写入。':row.latest_effect?.state==='applied' && row.latest_effect?.mode==='apply'?'也不会立即回滚该券商的现金余额；系统会生成一条待确认的删除核对项，需人工确认是否冲销现金余额，确认前将暂停后续正式净值写入。':'也不会改动任何现金余额；如已生成待确认项，仍需完成一次删除确认闭环。');
     showNotice('cash-delete-notice','');$('delete-confirm-dialog').showModal();
   }
   $('cash-delete-submit').addEventListener('click',()=>cashBusy($('cash-delete-submit'),'cash-delete-notice',async()=>{
+    if(holdingDeleting) {await deleteManualHolding();return;}
     const result=await cashWrite('cash-flows/'+encodeURIComponent(cashDeleting.record_id),'DELETE',{expected_updated_at_utc:cashDeleting.updated_at_utc,confirm:true});
     $('delete-confirm-dialog').close();await loadCash();
     if(result.discovery_status==='pending_scan') showNotice('business-notice','已删除台账，待系统扫描后请完成删除核对。');
@@ -698,7 +762,7 @@ document.addEventListener('DOMContentLoaded', function () {
   let quality = null;
   $('quality-btn').addEventListener('click',()=> {const pop=$('quality-popover');pop.hidden=!pop.hidden;$('quality-btn').setAttribute('aria-expanded',String(!pop.hidden));pop.replaceChildren(node('h2','数据质量'));if(!quality)return;pop.append(node('p',qualityLabels[quality.overall_status] || '待核实'),node('p','检查时间 '+(quality.observed_at_bj||'—')));for(const d of quality.datasets||[])pop.append(node('p',({'pm.cost_basis':'成本依据','pm.nav':'净值','pm.holdings_quantity':'持仓数量','pm.cash_aggregate':'现金余额','pm.prices':'价格','pm.fx':'汇率','pm.futu_sync':'富途同步','pm.futu_snapshot':'富途快照','pm.account_mapping':'账户映射','pm.fund_mmf':'货币基金','pm.cash_like_assets':'现金类资产','pm.nav_history':'净值历史'}[d.dataset_id]||'数据检查')+' · '+(qualityLabels[d.status]||'待核实')));});
   async function switchAccount() {
-    const generation=++state.generation;state.account=$('investment-account').value;state.asOf='';state.range='ytd';state.metric='nav';state.merged=false;state.holdings=null;state.history=[];state.series=[];quality=null;
+    const generation=++state.generation;state.account=$('investment-account').value;manualMode(false);state.asOf='';state.range='ytd';state.metric='nav';state.merged=false;state.holdings=null;state.history=[];state.series=[];quality=null;
     $('holdings-mode-btn').textContent='合并视图';$('holdings-mode-btn').setAttribute('aria-pressed','false');$('category-filter').value='';$('holdings-search').value='';$('cash-type').value='';
     const year=new Intl.DateTimeFormat('en',{timeZone:'Asia/Shanghai',year:'numeric'}).format(new Date());const o=node('option',year);o.value=year;$('cash-year').replaceChildren(o);
     for(const id of ['account-menu','quality-popover']) $(id).hidden=true;

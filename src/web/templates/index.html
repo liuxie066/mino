@@ -39,10 +39,20 @@
         <div class="allocation-grid"><section class="business-card"><h2>资产分布</h2><div id="category-allocation"></div></section><section class="business-card"><h2>券商分布</h2><div id="broker-allocation"></div></section></div>
       </section>
       <section id="holdings-view" aria-labelledby="holdings-title" hidden>
-        <h1 id="holdings-title">持仓快照</h1>
+        <h1 id="holdings-title">持仓</h1>
+        <div class="toolbar holding-mode-tabs" role="tablist" aria-label="持仓模式"><button type="button" id="holding-snapshot-tab" class="btn-secondary" role="tab" aria-selected="true">持仓快照</button><button type="button" id="holding-manual-tab" class="btn-secondary" role="tab" aria-selected="false">手工持仓维护</button></div>
+        <p id="holdings-update" class="subtle-notice" hidden></p>
+        <div id="holding-snapshot-panel">
         <div class="toolbar"><label>快照日期 <select id="snapshot-select"></select></label><button class="btn-secondary" id="latest-snapshot-btn">回到最新</button><button class="btn-secondary" id="holdings-mode-btn" aria-pressed="false">合并视图</button><label>类别 <select id="category-filter"><option value="">全部类别</option><option value="equity">股票</option><option value="fund">基金</option><option value="option">期权</option><option value="cash_and_mmf">现金及货基</option><option value="pending_asset">在途资产</option><option value="other">其他</option></select></label><label>搜索 <input id="holdings-search" type="search" placeholder="名称或代码"></label></div>
-        <p id="holdings-context" class="muted"></p><p id="historical-notice" class="subtle-notice" hidden></p><p id="holdings-update" class="subtle-notice" hidden></p>
+        <p id="holdings-context" class="muted"></p><p id="historical-notice" class="subtle-notice" hidden></p>
         <div class="business-card table-scroll"><table id="holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>资产区域</th><th>数量</th><th>单价 / 币种</th><th>平均成本</th><th>市值 CNY</th><th>占比</th></tr></thead><tbody></tbody></table></div>
+        </div>
+        <div id="holding-manual-panel" hidden>
+          <div class="toolbar"><button type="button" id="holding-add-btn" class="btn-secondary">+ 新增手工持仓</button><label class="zero-toggle"><input type="checkbox" id="holding-include-zero">显示清零持仓</label></div>
+          <p id="manual-holdings-context" class="muted"></p><p id="manual-holdings-notice" role="alert" hidden></p>
+          <datalist id="manual-broker-options"></datalist>
+          <div class="business-card table-scroll"><table id="manual-holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>类型</th><th>数量</th><th>平均成本 / 币种</th><th>区域 / 更新时间</th><th>来源 / 状态</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+        </div>
       </section>
       <section id="cash-view" aria-labelledby="cash-title" hidden>
         <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <select id="cash-year"></select></label><label>类型 <select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select></label><div class="toolbar-actions"><button type="button" class="btn-secondary" id="cash-add-deposit-btn">+ 记入金</button><button type="button" class="btn-secondary" id="cash-add-withdraw-btn">+ 记出金</button></div></div>
@@ -95,6 +105,22 @@
       </div>
     </form>
   </dialog>
+<dialog id="holding-drawer" class="side-drawer"><form id="holding-form">
+<h2 id="holding-drawer-title">新增手工持仓</h2>
+<label>券商<input id="holding-broker" list="manual-broker-options" required maxlength="128"></label>
+<label>代码<input id="holding-asset-id" required maxlength="128"></label>
+<label>名称<input id="holding-asset-name" required maxlength="256"></label>
+<label>资产类型<select id="holding-asset-type"><option value="a_stock">A股</option><option value="hk_stock">港股</option><option value="us_stock">美股</option><option value="fund">基金</option><option value="exchange_fund">场内基金</option><option value="otc_fund">场外基金</option><option value="cn_fund">中国基金</option><option value="us_fund">美国基金</option><option value="hk_fund">香港基金</option><option value="cash">现金</option><option value="mmf">货币基金</option><option value="crypto">加密资产</option><option value="bond">债券</option><option value="other">其他</option><option value="option">期权</option></select></label>
+<label>币种<select id="holding-currency"><option>CNY</option><option>USD</option><option>HKD</option></select></label>
+<label>数量（0 表示清仓）<input id="holding-quantity" inputmode="decimal" required></label>
+<label>平均成本（可选）<input id="holding-avg-cost" inputmode="decimal"></label>
+<label id="holding-multiplier-field" hidden>合约乘数<input id="holding-contract-multiplier" inputmode="numeric"></label>
+<label>资产区域（可选）<select id="holding-asset-class"><option value="">未设置</option><option>中国资产</option><option>美国资产</option><option>港股资产</option><option>现金</option><option>另类资产</option></select></label>
+<label>备注 / 原因<input id="holding-reason" maxlength="2000"></label>
+<p id="holding-cash-note" class="drawer-effect-note" hidden>修改非富途现金持仓后，下次现金流扫描将提示确认新的现金基线。</p>
+<p id="holding-drawer-notice" role="alert" hidden></p>
+<div class="modal-actions"><button type="button" class="btn-secondary" data-close="holding-drawer">取消</button><button id="holding-save" type="submit" class="btn-primary btn-inline">保存</button></div>
+</form></dialog>
 <dialog id="cash-drawer" class="side-drawer"><form id="cash-form">
 <h2 id="cash-drawer-title">记入金</h2>
 <label>日期<input id="cash-date" type="date" required></label>
@@ -106,7 +132,7 @@
 <label>备注<input id="cash-remark" maxlength="2000"></label><p id="cash-effect-note" class="drawer-effect-note"></p><p id="cash-drawer-notice" role="alert" hidden></p>
 <div class="modal-actions"><button type="button" class="btn-secondary" data-close="cash-drawer">取消</button><button id="cash-save" class="btn-primary btn-inline" type="submit">保存</button></div>
 </form></dialog>
-<dialog id="delete-confirm-dialog" class="modal-dialog"><h2>删除现金流</h2><p id="cash-delete-summary"></p><p id="cash-delete-note"></p><p id="cash-delete-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button><button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button></div></dialog>
+<dialog id="delete-confirm-dialog" class="modal-dialog"><h2 id="delete-confirm-title">删除现金流</h2><p id="cash-delete-summary"></p><p id="cash-delete-note"></p><p id="cash-delete-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button><button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button></div></dialog>
 <dialog id="effect-confirm-dialog" class="modal-dialog"><h2>确认现金影响</h2><p id="effect-summary"></p><label id="effect-action-label">现金余额处理<select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">按差额调整现金余额</option><option value="already_reflected">余额已包含此变动，仅确认核对</option></select></label>
 <div id="effect-posting-fields" hidden><label>富途凭证编号<input id="effect-reference"></label><label>到账时间（含时区）<input id="effect-posted-at" placeholder="2026-12-21T12:00:00+08:00"></label></div><p id="effect-record-note" hidden>本次仅确认核对记录，不改动现金余额。</p><div id="effect-preview-detail"></div><p id="effect-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="effect-confirm-dialog">取消</button><button id="effect-preview" type="button" class="btn-secondary">预览影响</button><button id="effect-confirm" type="button" class="btn-primary btn-inline" disabled>确认生效</button></div></dialog>
 {% endblock %}

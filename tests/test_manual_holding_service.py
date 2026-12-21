@@ -429,6 +429,9 @@ def test_manual_cash_write_blocked_while_effect_is_applying(tmp_path):
             confirm=True,
         )
     assert exc.value.code == "EFFECT_APPLYING_IN_PROGRESS"
+    with pytest.raises(ManualHoldingError) as deletion:
+        svc.delete_holding(cash_row['record_id'], expected_account='lx', expected_row_version=1, confirm=True)
+    assert deletion.value.code == 'EFFECT_APPLYING_IN_PROGRESS'
     assert exc.value.status_code == 409
     assert storage.holdings.get_holding_decimal_row(cash_row["record_id"])["quantity"] == Decimal("100")
 
@@ -1629,3 +1632,110 @@ def test_r03_option_multiplier_integer_qty_and_pending_asset_contract_integrity(
         "CNY-FUTU-PENDING",
         "OPT_NOMULT",
     }
+
+
+def test_web_manual_delete_atomic_and_account_boundary(tmp_path):
+    import json
+    storage, _, _, svc = _setup_manual(tmp_path)
+    row = svc.create_holding(account_id='lx', broker='中金财富', asset_id='AAPL', asset_name='Apple',
+                             asset_type='us_stock', quantity='2', currency='USD', dry_run=False, confirm=True)['holding']
+    rid = row['record_id']
+    for operation in ('update', 'delete'):
+        with pytest.raises(ManualHoldingError) as error:
+            getattr(svc, operation+'_holding')(rid, expected_account='sy', expected_row_version=1, confirm=True)
+        assert error.value.code == 'HOLDING_NOT_FOUND'
+    svc.update_holding(rid, expected_account='lx', expected_row_version=1, quantity='0', dry_run=False, confirm=True)
+    with pytest.raises(ManualHoldingError) as error:
+        svc.delete_holding(rid, expected_account='lx', expected_row_version=1, confirm=True)
+    assert error.value.code == 'HOLDING_VERSION_CONFLICT'
+    seq = storage.get_write_seq()
+    with storage.connection_manager.read_connection() as conn:
+        history = {t: [tuple(r) for r in conn.execute('SELECT * FROM '+t)] for t in ('nav_history', 'holdings_snapshot')}
+    svc.delete_holding(rid, expected_account='lx', expected_row_version=2, confirm=True, actor='mino_web:test', reason='误录')
+    assert storage.get_write_seq() == seq+1
+    with storage.connection_manager.read_connection() as conn:
+        audit = dict(conn.execute("SELECT * FROM holding_audit_log WHERE action='manual_delete'").fetchone())
+        assert json.loads(audit['before_json'])['quantity'] == '0' and audit['after_json'] is None
+        assert audit['actor'] == 'mino_web:test' and audit['reason'] == '误录'
+        assert conn.execute("SELECT manual_snapshot_at_utc FROM accounts WHERE account_id='lx'").fetchone()[0]
+        for table, rows in history.items():
+            assert [tuple(r) for r in conn.execute('SELECT * FROM '+table)] == rows
+
+
+@pytest.mark.parametrize('broker,source,asset,code', [
+    ('富途', 'manual', 'AAPL', 'AMBIGUOUS_FUTU_BROKER_ALIAS'),
+    ('（Ｆｕｔｕ）', 'manual', 'AAPL', 'AMBIGUOUS_FUTU_BROKER_ALIAS'),
+    ('moomoo SG', 'manual', 'AAPL', 'AMBIGUOUS_FUTU_BROKER_ALIAS'),
+    ('中金财富', 'futu_sync', 'AAPL', 'FUTU_MANAGED_HOLDING_READONLY'),
+    ('中金财富', 'manual', 'CNY-FUTU-PENDING', 'RESERVED_FUTU_ASSET'),
+])
+def test_web_manual_mutations_readonly(tmp_path, broker, source, asset, code):
+    storage, _, _, svc = _setup_manual(tmp_path)
+    row = svc.create_holding(account_id='lx', broker='中金财富', asset_id='AAPL', asset_name='Apple',
+                             asset_type='us_stock', quantity='2', currency='USD', dry_run=False, confirm=True)['holding']
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute('UPDATE holdings SET broker=?,data_source=?,asset_id=?', (broker, source, asset))
+    for op in ('update', 'delete'):
+        with pytest.raises((ManualHoldingError, BrokerPolicyError)) as error:
+            getattr(svc, op+'_holding')(row['record_id'], expected_account='lx', expected_row_version=1, confirm=True, **({'dry_run': False, 'quantity': '3'} if op == 'update' else {}))
+        assert error.value.code == code
+
+
+@pytest.mark.parametrize('operation', ['create', 'update', 'delete'])
+def test_web_manual_archived(tmp_path, operation):
+    storage, _, _, svc = _setup_manual(tmp_path)
+    payload = dict(account_id='lx', broker='中金财富', asset_id='AAPL', asset_name='Apple', asset_type='us_stock', quantity='2', currency='USD', dry_run=False, confirm=True)
+    row = svc.create_holding(**payload)['holding']
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("UPDATE accounts SET status='archived'")
+    with pytest.raises(ManualHoldingError) as error:
+        if operation == 'create':
+            svc.create_holding(**payload)
+        else:
+            getattr(svc, operation+'_holding')(row['record_id'], expected_account='lx', expected_row_version=1, confirm=True, **({'dry_run': False} if operation == 'update' else {}))
+    assert error.value.code == 'ACCOUNT_ARCHIVED'
+
+
+@pytest.mark.parametrize('other_table', ['holdings', 'cash_flow'])
+def test_r2_delete_misspelled_broker_despite_existing_name(tmp_path, other_table):
+    import json
+    storage, _, _, svc = _setup_manual(tmp_path)
+    row = svc.create_holding(account_id='lx', broker='中金财富', asset_id='ABC', asset_name='测试',
+                             asset_type='a_stock', quantity='1', currency='CNY', dry_run=False, confirm=True)['holding']
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("UPDATE holdings SET broker='中金 财富' WHERE record_id=?", (row['record_id'],))
+        if other_table == 'holdings':
+            conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES ('canonical','lx','中金财富','DEF','测试','a_stock','1','CNY','manual',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')")
+        else:
+            conn.execute("INSERT INTO cash_flow(record_id,account,broker,flow_date,amount,currency,created_at_utc,updated_at_utc) VALUES ('canonical-cf','lx','中金财富','2026-12-21','10','CNY','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')")
+    assert svc.delete_holding(row['record_id'], expected_account='lx', expected_row_version=1, confirm=True)['deleted']
+    with storage.connection_manager.read_connection() as conn:
+        audit = conn.execute("SELECT before_json FROM holding_audit_log WHERE action='manual_delete'").fetchone()
+        assert json.loads(audit[0])['broker'] == '中金 财富'
+
+
+@pytest.mark.parametrize('asset_type', [t.value for t in AssetType if t not in {AssetType.CASH, AssetType.OPTION}])
+def test_r2_negative_non_cash_non_option_quantity_rejected(tmp_path, asset_type):
+    storage, _, _, svc = _setup_manual(tmp_path)
+    payload = dict(account_id='lx', broker='中金财富', asset_id='ABC', asset_name='测试',
+                   asset_type=asset_type, quantity='1', currency='CNY', dry_run=False, confirm=True)
+    seq = storage.get_write_seq()
+    with pytest.raises(ManualHoldingError) as error:
+        svc.create_holding(**{**payload, 'quantity': '-1'})
+    assert error.value.code == 'INVALID_HOLDING_PAYLOAD' and error.value.status_code == 422
+    assert storage.get_write_seq() == seq
+    row = svc.create_holding(**payload)['holding']
+    with pytest.raises(ManualHoldingError) as error:
+        svc.update_holding(row['record_id'], expected_account='lx', expected_row_version=1, quantity='-1', dry_run=False, confirm=True)
+    assert error.value.code == 'INVALID_HOLDING_PAYLOAD'
+    assert storage.holdings.get_holding_decimal_row(row['record_id'])['quantity'] == Decimal('1')
+
+
+@pytest.mark.parametrize('asset_type,asset_id,multiplier', [('cash', 'CNY-CASH', None), ('option', 'OPT', 100)])
+def test_r2_cash_and_option_negative_quantity_contract_preserved(tmp_path, asset_type, asset_id, multiplier):
+    storage, _, _, svc = _setup_manual(tmp_path)
+    row = svc.create_holding(account_id='lx', broker='中金财富', asset_id=asset_id, asset_name='测试',
+                             asset_type=asset_type, quantity='-2', currency='CNY', contract_multiplier=multiplier,
+                             dry_run=False, confirm=True)['holding']
+    svc.update_holding(row['record_id'], expected_account='lx', expected_row_version=1, quantity='-3', dry_run=False, confirm=True)
+    assert storage.holdings.get_holding_decimal_row(row['record_id'])['quantity'] == Decimal('-3')
