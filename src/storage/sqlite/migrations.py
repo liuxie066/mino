@@ -15,12 +15,14 @@ from .schema import (
     SCHEMA_TABLES,
     SCHEMA_VERSION,
     V1_SCHEMA_DDL,
+    V1_SCHEMA_TABLES,
     V2_SCHEMA_MIGRATION_DDL,
+    V3_SCHEMA_MIGRATION_DDL,
     snapshot_sqlite_schema,
     verify_sqlite_schema_matches,
 )
 
-REQUIRED_PORTFOLIO_INDEXES: tuple[str, ...] = (
+V1_PORTFOLIO_INDEXES: tuple[str, ...] = (
     "idx_account_group_members_account",
     "idx_holdings_account_broker",
     "idx_holdings_account_type",
@@ -34,6 +36,11 @@ REQUIRED_PORTFOLIO_INDEXES: tuple[str, ...] = (
     "idx_holding_audit_entity",
     "idx_holding_audit_account",
     "idx_effect_apply_receipts_futu_posting",
+)
+
+REQUIRED_PORTFOLIO_INDEXES: tuple[str, ...] = (
+    *V1_PORTFOLIO_INDEXES,
+    "idx_batch_snapshot_ops_account_created",
 )
 
 REQUIRED_DB_META_KEYS: tuple[str, ...] = (
@@ -64,6 +71,12 @@ MIGRATIONS: tuple[SqliteMigration, ...] = (
         sql=V1_SCHEMA_DDL,
     ),
     SqliteMigration(2, "0002_lossless_source_timestamps", "Lossless source audit timestamps", V2_SCHEMA_MIGRATION_DDL),
+    SqliteMigration(
+        3,
+        "0003_batch_snapshot_operations",
+        "Batch snapshot idempotency and operation receipts",
+        V3_SCHEMA_MIGRATION_DDL,
+    ),
 )
 
 
@@ -141,6 +154,21 @@ def _expected_portfolio_schema_spec(target_version: int = SCHEMA_VERSION) -> dic
         ref_conn.close()
 
 
+def required_tables_for_version(target_version: int) -> tuple[str, ...]:
+    if target_version < 3:
+        return V1_SCHEMA_TABLES
+    return SCHEMA_TABLES
+
+
+_required_tables_for_version = required_tables_for_version
+
+
+def _required_indexes_for_version(target_version: int) -> tuple[str, ...]:
+    if target_version < 3:
+        return V1_PORTFOLIO_INDEXES
+    return REQUIRED_PORTFOLIO_INDEXES
+
+
 def _verify_portfolio_objects_and_meta(conn: sqlite3.Connection, label: str, target_version: int = SCHEMA_VERSION) -> tuple[int, str]:
     """Verify all required portfolio tables, columns, affinities/constraints/defaults, indexes, predicates, and db_meta entries."""
     expected = _expected_portfolio_schema_spec(target_version)
@@ -149,8 +177,8 @@ def _verify_portfolio_objects_and_meta(conn: sqlite3.Connection, label: str, tar
         actual,
         expected,
         label=f"SQLite database {label}",
-        required_tables=SCHEMA_TABLES,
-        required_indexes=REQUIRED_PORTFOLIO_INDEXES,
+        required_tables=required_tables_for_version(target_version),
+        required_indexes=_required_indexes_for_version(target_version),
     )
 
     # Verify required db_meta keys exist and are valid.

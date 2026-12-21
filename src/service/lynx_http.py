@@ -52,6 +52,10 @@ _UNSET = object()
 _RETURN_PCT_QUANT = Decimal("0.0001")
 _ACCOUNT_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,63}$"
 _RECORD_ID_PATTERN = r"^[A-Za-z0-9_.:|-]{1,128}$"
+# Equivalent to ^(?!\.\.?$)[A-Za-z0-9_.:-]+$ without look-around (supported by pydantic_core Rust regex)
+_CLIENT_OPERATION_ID_PATTERN = (
+    r"^(?:[A-Za-z0-9_:-][A-Za-z0-9_.:-]*|\.[A-Za-z0-9_:-][A-Za-z0-9_.:-]*|\.\.[A-Za-z0-9_.:-]+)$"
+)
 _DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
 _MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
@@ -268,6 +272,16 @@ class BatchSnapshotRequest(BaseModel):
     dry_run: StrictBool = True
     confirm: StrictBool = False
     preview_hash: Optional[str] = Field(default=None, max_length=128)
+    client_operation_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description=(
+            "Optional account-scoped idempotency key (1..128 URL-safe characters matching "
+            "[A-Za-z0-9_.:-], rejecting '.', '..', whitespace, and control characters; "
+            "invalid values return 422 INVALID_CLIENT_OPERATION_ID)."
+        ),
+    )
     reason: Optional[str] = Field(default=None, max_length=500)
 
 
@@ -1729,12 +1743,36 @@ def lynx_patch_holding(
     return _call_lynx(_run)
 
 
+@router.get(
+    "/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}",
+    tags=["lynx-holdings"],
+    response_model=LynxBaseResponse,
+    responses=LYNX_ERROR_RESPONSES,
+    description="Read-only lookup of a committed manual batch-snapshot operation receipt scoped strictly to the account.",
+)
+def lynx_get_batch_snapshot_operation(
+    request: Request,
+    account_id: Annotated[str, Path(min_length=1, max_length=64)],
+    client_operation_id: Annotated[
+        str,
+        Path(min_length=1, max_length=128, pattern=_CLIENT_OPERATION_ID_PATTERN),
+    ],
+    _principal: LynxPrincipal = Depends(require_lynx_scope("read")),
+):
+    return _call_lynx(
+        lambda: _service(request).manual_holding_service().get_batch_snapshot_operation(
+            account_id=account_id,
+            client_operation_id=client_operation_id,
+        )
+    )
+
+
 @router.post(
     "/accounts/{account_id}/holdings/batch-snapshot",
     tags=["lynx-holdings"],
     response_model=LynxBaseResponse,
     responses=LYNX_ERROR_RESPONSES,
-    description="Atomic non-direct broker batch snapshot preview -> confirm. Defaults to dry_run=true, confirm=false.",
+    description="Atomic non-direct broker batch snapshot preview -> confirm with optional client_operation_id idempotency. Defaults to dry_run=true, confirm=false.",
 )
 def lynx_batch_snapshot(
     request: Request,
@@ -1752,6 +1790,7 @@ def lynx_batch_snapshot(
             dry_run=payload.dry_run,
             confirm=payload.confirm,
             preview_hash=payload.preview_hash,
+            client_operation_id=payload.client_operation_id,
             actor=principal.actor,
             reason=payload.reason,
         )

@@ -1739,3 +1739,561 @@ def test_r2_cash_and_option_negative_quantity_contract_preserved(tmp_path, asset
                              dry_run=False, confirm=True)['holding']
     svc.update_holding(row['record_id'], expected_account='lx', expected_row_version=1, quantity='-3', dry_run=False, confirm=True)
     assert storage.holdings.get_holding_decimal_row(row['record_id'])['quantity'] == Decimal('-3')
+
+
+def test_batch_snapshot_idempotent_retry_normalization_archived_and_applying_replay(tmp_path):
+    """P2: client_operation_id enables safe retry across item reordering, trailing zeros, whitespace, applying effects, and archiving."""
+    storage, _ev, effect_store, svc = _setup_manual(tmp_path)
+
+    # Seed an omitted holding to also confirm default zero_missing_in_broker=False keeps it untouched
+    omitted = svc.create_holding(
+        account_id="lx",
+        broker="中金财富",
+        asset_id="000001",
+        asset_name="平安银行",
+        asset_type=AssetType.A_STOCK,
+        quantity="500",
+        currency="CNY",
+        dry_run=False,
+        confirm=True,
+    )["holding"]
+
+    items_a = [
+        {
+            "asset_id": "600519",
+            "asset_name": "贵州茅台",
+            "asset_type": "a_stock",
+            "quantity": "100.00",
+            "avg_cost": "1500.50",
+            "currency": "CNY",
+            "tag": ["核心"],
+        },
+        {
+            "asset_id": "CNY-CASH",
+            "asset_name": "人民币现金",
+            "asset_type": "cash",
+            "quantity": "20000.00",
+            "currency": "CNY",
+        },
+    ]
+
+    seq_before_preview = storage.get_write_seq()
+    preview = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=items_a,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op_20261221_001",
+        reason="  dec snapshot  ",
+        dry_run=True,
+    )
+    assert preview["dry_run"] is True
+    assert preview["applied"] is False
+    assert preview["client_operation_id"] == "op_20261221_001"
+    assert len(preview["request_digest"]) == 64
+    assert preview["already_committed"] is False
+    assert preview["diff"]["create_count"] == 2
+    assert preview["diff"]["zero_count"] == 0
+    assert storage.get_write_seq() == seq_before_preview
+
+    # First real commit persists holdings + audit + receipt atomically
+    committed = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=items_a,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op_20261221_001",
+        reason="  dec snapshot  ",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+        actor="lynx_api",
+    )
+    assert committed["applied"] is True
+    assert committed["idempotent_replay"] is False
+    assert committed["replayed"] is False
+    assert committed["client_operation_id"] == "op_20261221_001"
+    assert committed["request_digest"] == preview["request_digest"]
+    assert committed["created_count"] == 2
+    assert committed["zeroed_count"] == 0
+    assert committed["committed_at_utc"]
+    # Omitted holding untouched when zero_missing_in_broker defaults to False
+    assert storage.holdings.get_holding_decimal_row(omitted["record_id"])["quantity"] == Decimal("500")
+
+    seq_after_commit = storage.get_write_seq()
+    audit_count_after_commit = len(storage.accounts.list_audit_logs(account="lx"))
+    holdings_count_after_commit = len(storage.holdings.list_holding_decimal_rows(account="lx"))
+
+    # Semantically identical retry payload: reversed item order, different trailing zeros / int, extra whitespace
+    items_equivalent = [
+        {
+            "asset_id": "  CNY-CASH  ",
+            "asset_name": " 人民币现金 ",
+            "asset_type": "CASH",
+            "quantity": 20000,
+            "avg_cost": None,
+            "currency": "cny",
+            "asset_class": "",
+            "industry": None,
+            "tag": [],
+        },
+        {
+            "asset_id": "600519",
+            "asset_name": " 贵州茅台 ",
+            "asset_type": "a_stock",
+            "quantity": "100.0",
+            "avg_cost": "1500.5",
+            "currency": "CNY",
+            "tag": ["  核心  "],
+        },
+    ]
+
+    # dry_run retry on already-committed operation: zero writes + already_committed=True
+    dry_again = svc.batch_snapshot(
+        account_id="lx",
+        broker="  中金财富  ",
+        items=items_equivalent,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op_20261221_001",
+        reason="dec snapshot",
+        dry_run=True,
+    )
+    assert dry_again["already_committed"] is True
+    assert dry_again["existing_snapshot_id"] == committed["snapshot_id"]
+    assert dry_again["existing_preview_hash"] == preview["preview_hash"]
+    assert dry_again["request_digest"] == preview["request_digest"]
+    assert storage.get_write_seq() == seq_after_commit
+
+    # Confirm retry right after commit (broker_set_digest has ALREADY changed!) must replay 200, NOT stale!
+    replayed = svc.batch_snapshot(
+        account_id="lx",
+        broker="  中金财富  ",
+        items=items_equivalent,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op_20261221_001",
+        reason="dec snapshot",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+    )
+    assert replayed["idempotent_replay"] is True
+    assert replayed["replayed"] is True
+    assert replayed["snapshot_id"] == committed["snapshot_id"]
+    assert replayed["write_seq"] == committed["write_seq"]
+    assert replayed["committed_at_utc"] == committed["committed_at_utc"]
+    assert replayed["created_count"] == 2
+    assert storage.get_write_seq() == seq_after_commit
+    assert len(storage.accounts.list_audit_logs(account="lx")) == audit_count_after_commit
+    assert len(storage.holdings.list_holding_decimal_rows(account="lx")) == holdings_count_after_commit
+
+    # Even if an applying cash effect starts AND the account is archived later, retrying the ALREADY-COMMITTED
+    # operation must still succeed idempotently without being blocked pre-lock!
+    source = {
+        "record_id": "cf_applying_after_commit",
+        "account": "lx",
+        "broker": "中金财富",
+        "currency": "CNY",
+        "signed_amount": "100.00",
+        "flow_date": "2026-12-21",
+    }
+    eff = effect_store.create_version(
+        source=source,
+        source_hash=compute_effect_source_hash(source),
+        state="pending",
+        mode="apply",
+    )
+    effect_store.update_effect(
+        eff["effect_id"],
+        state="applying",
+        fields={
+            "targets_json": [{
+                "account": "lx",
+                "broker": "中金财富",
+                "asset_id": "CNY-CASH",
+                "currency": "CNY",
+                "quantity": 20100.0,
+            }],
+        },
+        event_type="applying",
+        expected_states={"pending"},
+    )
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("UPDATE accounts SET status = 'archived' WHERE account_id = 'lx'")
+
+    replayed_archived = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=items_equivalent,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op_20261221_001",
+        reason="dec snapshot",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+    )
+    assert replayed_archived["idempotent_replay"] is True
+    assert replayed_archived["replayed"] is True
+    assert replayed_archived["snapshot_id"] == committed["snapshot_id"]
+    assert storage.get_write_seq() == seq_after_commit
+
+    # A NEW operation on the archived account is still rejected with 409 ACCOUNT_ARCHIVED
+    with pytest.raises(ManualHoldingError) as arch_err:
+        svc.batch_snapshot(
+            account_id="lx",
+            broker="中金财富",
+            items=items_a,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op_archived_new",
+            dry_run=False,
+            confirm=True,
+            preview_hash=preview["preview_hash"],
+        )
+    assert arch_err.value.code == "ACCOUNT_ARCHIVED"
+    assert arch_err.value.status_code == 409
+
+    # Historical receipt lookup remains readable even after account is archived
+    fetched = svc.get_batch_snapshot_operation(
+        account_id="lx",
+        client_operation_id="op_20261221_001",
+    )
+    assert fetched["success"] is True
+    assert fetched["account_id"] == "lx"
+    assert fetched["client_operation_id"] == "op_20261221_001"
+    assert fetched["snapshot_id"] == committed["snapshot_id"]
+    assert fetched["write_seq"] == committed["write_seq"]
+    assert fetched["actor"] == "lynx_api"
+    assert fetched["receipt"]["snapshot_id"] == committed["snapshot_id"]
+
+
+def test_batch_snapshot_conflict_validation_and_cross_account_isolation(tmp_path):
+    """P2: conflicting params/preview_hash -> 409; invalid IDs -> 422; cross-account isolation -> 404."""
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+    storage.accounts.create_account(account_id="sy", display_name="SY")
+
+    base_items = [
+        {
+            "asset_id": "600519",
+            "asset_name": "贵州茅台",
+            "asset_type": "a_stock",
+            "quantity": "10",
+            "currency": "CNY",
+        }
+    ]
+
+    # Invalid client_operation_id formats rejected with 422 INVALID_CLIENT_OPERATION_ID
+    for bad_id in (
+        123,
+        "",
+        "   ",
+        " op-1 ",
+        "op 1",
+        "op/1",
+        "op\\1",
+        "op?1",
+        "op#1",
+        "op%20",
+        ".",
+        "..",
+        "op\n1",
+        "a" * 129,
+    ):
+        with pytest.raises(ManualHoldingError) as bad_err:
+            svc.batch_snapshot(
+                account_id="lx",
+                broker="中金财富",
+                items=base_items,
+                snapshot_as_of="2026-12-21",
+                client_operation_id=bad_id,  # type: ignore[arg-type]
+                dry_run=True,
+            )
+        assert bad_err.value.code == "INVALID_CLIENT_OPERATION_ID", bad_id
+        assert bad_err.value.status_code == 422
+
+    # Valid boundary IDs (128 chars, "...", punctuation)
+    for good_id in ("...", "op_1:a.b-c", "x" * 128):
+        p = svc.batch_snapshot(
+            account_id="lx",
+            broker="中金财富",
+            items=base_items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id=good_id,
+            dry_run=True,
+        )
+        assert p["client_operation_id"] == good_id
+
+    # Commit op-shared in account lx
+    prev_lx = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=base_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-shared",
+        dry_run=True,
+    )
+    comm_lx = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=base_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-shared",
+        dry_run=False,
+        confirm=True,
+        preview_hash=prev_lx["preview_hash"],
+    )
+    seq_after_lx = storage.get_write_seq()
+
+    # Same (lx, op-shared) with any changed param -> 409 BATCH_SNAPSHOT_OPERATION_CONFLICT in dry_run & confirm
+    mutated_cases = [
+        {"items": [{**base_items[0], "quantity": "20"}]},
+        {"snapshot_as_of": "2026-12-22"},
+        {"zero_missing_in_broker": True},
+        {"broker": "平安证券"},
+        {"reason": "different reason"},
+    ]
+    for override in mutated_cases:
+        kwargs = {
+            "account_id": "lx",
+            "broker": "中金财富",
+            "items": base_items,
+            "snapshot_as_of": "2026-12-21",
+            "client_operation_id": "op-shared",
+            **override,
+        }
+        with pytest.raises(ManualHoldingError) as dry_c:
+            svc.batch_snapshot(**kwargs, dry_run=True)
+        assert dry_c.value.code == "BATCH_SNAPSHOT_OPERATION_CONFLICT"
+        assert dry_c.value.status_code == 409
+        assert dry_c.value.details == {"account_id": "lx", "client_operation_id": "op-shared"}
+
+        with pytest.raises(ManualHoldingError) as conf_c:
+            svc.batch_snapshot(
+                **kwargs,
+                dry_run=False,
+                confirm=True,
+                preview_hash=prev_lx["preview_hash"],
+            )
+        assert conf_c.value.code == "BATCH_SNAPSHOT_OPERATION_CONFLICT"
+        assert conf_c.value.status_code == 409
+
+    # Same params but mismatched preview_hash -> 409 BATCH_SNAPSHOT_OPERATION_CONFLICT
+    with pytest.raises(ManualHoldingError) as ph_c:
+        svc.batch_snapshot(
+            account_id="lx",
+            broker="中金财富",
+            items=base_items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op-shared",
+            dry_run=False,
+            confirm=True,
+            preview_hash="0" * 64,
+        )
+    assert ph_c.value.code == "BATCH_SNAPSHOT_OPERATION_CONFLICT"
+    assert ph_c.value.status_code == 409
+    assert storage.get_write_seq() == seq_after_lx
+
+    # Cross-account isolation: account sy can commit the SAME client_operation_id="op-shared" independently!
+    sy_items = [
+        {
+            "asset_id": "AAPL",
+            "asset_name": "Apple",
+            "asset_type": "us_stock",
+            "quantity": "5",
+            "currency": "USD",
+        }
+    ]
+    prev_sy = svc.batch_snapshot(
+        account_id="sy",
+        broker="IBKR",
+        items=sy_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-shared",
+        dry_run=True,
+    )
+    assert prev_sy["already_committed"] is False
+    comm_sy = svc.batch_snapshot(
+        account_id="sy",
+        broker="IBKR",
+        items=sy_items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-shared",
+        dry_run=False,
+        confirm=True,
+        preview_hash=prev_sy["preview_hash"],
+    )
+    assert comm_sy["snapshot_id"] != comm_lx["snapshot_id"]
+
+    # Commit an lx-only operation and verify sy gets 404 BATCH_SNAPSHOT_OPERATION_NOT_FOUND with zero leakage
+    prev_only_lx = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=[{**base_items[0], "quantity": "12"}],
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-only-in-lx",
+        dry_run=True,
+    )
+    svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=[{**base_items[0], "quantity": "12"}],
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-only-in-lx",
+        dry_run=False,
+        confirm=True,
+        preview_hash=prev_only_lx["preview_hash"],
+    )
+    with pytest.raises(ManualHoldingError) as cross_err:
+        svc.get_batch_snapshot_operation(account_id="sy", client_operation_id="op-only-in-lx")
+    assert cross_err.value.code == "BATCH_SNAPSHOT_OPERATION_NOT_FOUND"
+    assert cross_err.value.status_code == 404
+    assert cross_err.value.details == {"account_id": "sy", "client_operation_id": "op-only-in-lx"}
+
+    with pytest.raises(ManualHoldingError) as missing_acc_err:
+        svc.get_batch_snapshot_operation(account_id="nonexistent", client_operation_id="op-only-in-lx")
+    assert missing_acc_err.value.code == "ACCOUNT_NOT_FOUND"
+    assert missing_acc_err.value.status_code == 404
+
+
+def test_batch_snapshot_replay_unaffected_by_later_broker_alias_collision_and_effect_store_unavailable(
+    tmp_path,
+):
+    """F-02 regression: committed op replay performs single-DB lookup without live_brokers collision or effects DB I/O."""
+    storage, _ev, effect_store, svc = _setup_manual(tmp_path)
+    items = [
+        {
+            "asset_id": "AAPL",
+            "asset_name": "Apple",
+            "asset_type": "us_stock",
+            "quantity": "10",
+            "currency": "USD",
+        }
+    ]
+    preview = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-ibkr-1",
+        dry_run=True,
+    )
+    committed = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-ibkr-1",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+    )
+    seq_after_commit = storage.get_write_seq()
+
+    # Introduce a later case-variant broker alias in cash_flow AND make effect_store raise if touched
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO cash_flow(
+                record_id, flow_date, account, broker, amount, currency,
+                created_at_utc, updated_at_utc
+            ) VALUES (
+                'cf_alias_ibkr', '2026-12-21', 'lx', 'ibkr', '100', 'USD',
+                '2026-12-21T00:00:00Z', '2026-12-21T00:00:00Z'
+            )
+            """
+        )
+
+    class _UnavailableEffectStore:
+        def list_effects(self, *_args, **_kwargs):
+            raise AssertionError("idempotent replay must not read cash_flow_effects.sqlite3")
+
+    svc.effect_store = _UnavailableEffectStore()  # type: ignore[assignment]
+    replayed = svc.batch_snapshot(
+        account_id="lx",
+        broker="IBKR",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-ibkr-1",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+    )
+    assert replayed["idempotent_replay"] is True
+    assert replayed["replayed"] is True
+    assert replayed["snapshot_id"] == committed["snapshot_id"]
+    assert replayed["write_seq"] == committed["write_seq"]
+    assert storage.get_write_seq() == seq_after_commit
+
+    # Restore healthy effect_store: a NEW operation on the same account is still blocked with 409 AMBIGUOUS_BROKER_NAME
+    svc.effect_store = effect_store
+    with pytest.raises(BrokerPolicyError) as alias_err:
+        svc.batch_snapshot(
+            account_id="lx",
+            broker="IBKR",
+            items=items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op-ibkr-2",
+            dry_run=False,
+            confirm=True,
+            preview_hash=preview["preview_hash"],
+        )
+    assert alias_err.value.code == "AMBIGUOUS_BROKER_NAME"
+    assert alias_err.value.status_code == 409
+
+
+@pytest.mark.parametrize("bad_json", ["{corrupt-json", "[]"])
+def test_batch_snapshot_corrupt_receipt_json_fails_closed_503(tmp_path, bad_json):
+    """Corrupt persisted receipt_json fails closed with 503 BATCH_SNAPSHOT_RECEIPT_CORRUPT on replay and GET."""
+    storage, _ev, _eff, svc = _setup_manual(tmp_path)
+    items = [
+        {
+            "asset_id": "600519",
+            "asset_name": "贵州茅台",
+            "asset_type": "a_stock",
+            "quantity": "10",
+            "currency": "CNY",
+        }
+    ]
+    preview = svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-corrupt-1",
+        dry_run=True,
+    )
+    svc.batch_snapshot(
+        account_id="lx",
+        broker="中金财富",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        client_operation_id="op-corrupt-1",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview["preview_hash"],
+    )
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute(
+            "UPDATE batch_snapshot_operations SET receipt_json = ? WHERE account_id = 'lx' AND client_operation_id = 'op-corrupt-1'",
+            (bad_json,),
+        )
+
+    with pytest.raises(ManualHoldingError) as replay_err:
+        svc.batch_snapshot(
+            account_id="lx",
+            broker="中金财富",
+            items=items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op-corrupt-1",
+            dry_run=False,
+            confirm=True,
+            preview_hash=preview["preview_hash"],
+        )
+    assert replay_err.value.code == "BATCH_SNAPSHOT_RECEIPT_CORRUPT"
+    assert replay_err.value.status_code == 503
+
+    with pytest.raises(ManualHoldingError) as get_err:
+        svc.get_batch_snapshot_operation(
+            account_id="lx",
+            client_operation_id="op-corrupt-1",
+        )
+    assert get_err.value.code == "BATCH_SNAPSHOT_RECEIPT_CORRUPT"
+    assert get_err.value.status_code == 503

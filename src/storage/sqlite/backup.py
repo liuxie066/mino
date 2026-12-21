@@ -26,7 +26,7 @@ from src.service.auth import BackupQuiesceCoordinator
 from src.service.bind import is_loopback_host
 
 from .connection import utc_now_iso
-from .migrations import verify_schema_readonly
+from .migrations import required_tables_for_version, verify_schema_readonly
 from .repositories.holdings import _convert_raw_holdings, _row_to_raw_holding_record
 from .schema import SCHEMA_TABLES
 from .storage import SqliteStorage
@@ -1731,7 +1731,18 @@ def _verify_empty_cold_start_retry(
             f"(write_seq={portfolio_info['write_seq']})",
             code="STORAGE_ALREADY_INITIALIZED",
         )
-    portfolio_counts = _count_rows_in_tables(portfolio_path, PORTFOLIO_BUSINESS_TABLES)
+    portfolio_business_tables = tuple(
+        t
+        for t in required_tables_for_version(int(portfolio_info["schema_version"]))
+        if t not in {"schema_migrations", "db_meta"}
+    )
+    try:
+        portfolio_counts = _count_rows_in_tables(portfolio_path, portfolio_business_tables)
+    except sqlite3.DatabaseError as exc:
+        raise RecoveryVerificationError(
+            f"existing portfolio.sqlite3 row-count check failed during init retry: {exc}",
+            code="STORAGE_ALREADY_INITIALIZED",
+        ) from exc
     non_empty_portfolio = {k: v for k, v in portfolio_counts.items() if v > 0}
     if non_empty_portfolio:
         raise RecoveryVerificationError(
@@ -1774,7 +1785,13 @@ def _verify_empty_cold_start_retry(
     finally:
         eff_conn.close()
 
-    effects_counts = _count_rows_in_tables(effects_path, EFFECTS_DATA_TABLES)
+    try:
+        effects_counts = _count_rows_in_tables(effects_path, EFFECTS_DATA_TABLES)
+    except sqlite3.DatabaseError as exc:
+        raise RecoveryVerificationError(
+            f"existing cash_flow_effects.sqlite3 row-count check failed during init retry: {exc}",
+            code="STORAGE_ALREADY_INITIALIZED",
+        ) from exc
     non_empty_effects = {k: v for k, v in effects_counts.items() if v > 0}
     if non_empty_effects:
         raise RecoveryVerificationError(
@@ -1806,7 +1823,13 @@ def _verify_empty_cold_start_retry(
     finally:
         op_conn.close()
 
-    op_counts = _count_rows_in_tables(operation_path, OPERATION_DATA_TABLES)
+    try:
+        op_counts = _count_rows_in_tables(operation_path, OPERATION_DATA_TABLES)
+    except sqlite3.DatabaseError as exc:
+        raise RecoveryVerificationError(
+            f"existing pm_operation_state.sqlite3 row-count check failed during init retry: {exc}",
+            code="STORAGE_ALREADY_INITIALIZED",
+        ) from exc
     non_empty_op = {k: v for k, v in op_counts.items() if v > 0}
     if non_empty_op:
         raise RecoveryVerificationError(
