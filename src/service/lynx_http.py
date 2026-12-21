@@ -251,38 +251,198 @@ class PatchHoldingRequest(BaseModel):
 
 class BatchSnapshotItemRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    asset_id: str = Field(min_length=1, max_length=128)
-    asset_name: str = Field(min_length=1, max_length=256)
-    asset_type: str = Field(min_length=1, max_length=32)
-    quantity: DecimalInput
-    currency: str = Field(min_length=3, max_length=5)
-    avg_cost: Optional[DecimalInput] = None
-    contract_multiplier: Optional[StrictInt] = Field(default=None, ge=1, le=1_000_000)
-    asset_class: Optional[str] = None
-    industry: Optional[str] = None
-    tag: list[str] = Field(default_factory=list, max_length=64)
+    asset_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description=(
+            "Exact holding/pricing asset identifier (1..128 chars). Only leading/trailing "
+            "whitespace is stripped; NO case folding or market prefix/suffix normalization is "
+            "applied, so it must match existing holding and pricing conventions verbatim "
+            "(e.g. A-share '600519', HK 5-digit '00700', US ticker 'AAPL' or 'BRK.B', "
+            "fund/ETF '510300'/'110011', option 'US.AAPL260619C00200000' or 'HK.<contract>'). "
+            "Cash holdings (asset_type='cash') MUST use exact uppercase 'CNY-CASH', 'USD-CASH', "
+            "or 'HKD-CASH' matching currency (and those IDs require asset_type='cash'). "
+            "Reserved transit ID 'CNY-FUTU-PENDING' must use exact uppercase with "
+            "asset_type='other' and currency='CNY'."
+        ),
+    )
+    asset_name: str = Field(
+        min_length=1,
+        max_length=256,
+        description=(
+            "Display name of the asset (1..256 chars; only leading/trailing whitespace is "
+            "stripped; whitespace-only values are rejected with 422)."
+        ),
+    )
+    asset_type: str = Field(
+        min_length=1,
+        max_length=32,
+        description=(
+            "Asset type enum (case-insensitive input, trimmed and normalized to lowercase). "
+            "Allowed values: 'a_stock', 'hk_stock', 'us_stock', 'fund', 'exchange_fund', "
+            "'otc_fund', 'cn_fund', 'us_fund', 'hk_fund', 'cash', 'mmf', 'crypto', 'bond', "
+            "'other', 'option'."
+        ),
+    )
+    quantity: DecimalInput = Field(
+        description=(
+            "Lossless exact holding quantity. Must be encoded as a finite decimal string "
+            "(e.g. '12.5', '100') or JSON integer; JSON float and boolean are rejected with 422 "
+            "to prevent IEEE-754 precision loss. Bounds: |quantity| < 10^12; up to 12 decimal "
+            "places for general assets, at most 2 decimal places for cash-like assets "
+            "(asset_type in 'cash'/'mmf', asset_id ending in '-CASH'/'-MMF', or "
+            "'CNY-FUTU-PENDING'), and integer contract counts only for 'option'. Negative "
+            "quantities are permitted ONLY for asset_type 'cash' or 'option'; '0' zeroes/closes "
+            "the position while keeping the holding row."
+        ),
+    )
+    currency: str = Field(
+        min_length=3,
+        max_length=5,
+        description=(
+            "Currency code of 3..5 ASCII letters, automatically trimmed and uppercased "
+            "(e.g. 'CNY', 'USD', 'HKD'). For asset_type='cash', currency must match asset_id "
+            "('CNY-CASH'->'CNY', 'USD-CASH'->'USD', 'HKD-CASH'->'HKD'); for reserved "
+            "'CNY-FUTU-PENDING', currency must be 'CNY'."
+        ),
+    )
+    avg_cost: Optional[DecimalInput] = Field(
+        default=None,
+        description=(
+            "Optional lossless unit average cost; omit or pass null when unknown/unavailable. "
+            "When provided, must be a finite decimal string (e.g. '1480.50') or JSON integer "
+            "(JSON float, boolean, and empty string are rejected with 422). Bounds: "
+            "0 <= avg_cost < 10^9 with up to 8 decimal places."
+        ),
+    )
+    contract_multiplier: Optional[StrictInt] = Field(
+        default=None,
+        ge=1,
+        le=1_000_000,
+        description=(
+            "Optional positive integer contract multiplier in [1, 1000000] (strict JSON integer; "
+            "booleans, floats, and strings are rejected with 422). Required for "
+            "asset_type='option' (e.g. 100). For non-option asset types, pass null (1 is "
+            "normalized to null; any value > 1 returns 422)."
+        ),
+    )
+    asset_class: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional asset class (null or blank normalizes to null; exact match after strip). "
+            "Allowed values: '中国资产', '美国资产', '港股资产', '现金', '另类资产'."
+        ),
+    )
+    industry: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional industry classification (null or blank normalizes to null; exact match "
+            "after strip). Allowed values: 'AI', '中概', '消费', '能源', '半导体', '金融', "
+            "'互联网', '科技', '医疗', '房地产', '文体娱乐', '非行业指数', '现金', '区块链', '其他'."
+        ),
+    )
+    tag: list[str] = Field(
+        default_factory=list,
+        max_length=64,
+        description=(
+            "Optional list of up to 64 tag strings (default []). Each entry is trimmed and "
+            "empty/whitespace-only entries are dropped; order is preserved without deduplication."
+        ),
+    )
 
 
 class BatchSnapshotRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    broker: str = Field(min_length=1, max_length=128)
-    items: list[BatchSnapshotItemRequest] = Field(max_length=10000)
-    snapshot_as_of: str = Field(pattern=_DATE_PATTERN)
-    zero_missing_in_broker: StrictBool = False
-    dry_run: StrictBool = True
-    confirm: StrictBool = False
-    preview_hash: Optional[str] = Field(default=None, max_length=128)
+    broker: str = Field(
+        min_length=1,
+        max_length=128,
+        description=(
+            "Non-direct broker name (1..128 chars, trimmed). Compared using NFKC, "
+            "whitespace/bracket folding, and casefold: Futu and all aliases (e.g. '富途', "
+            "'Futu', 'Moomoo') or brokers containing futu_sync rows are rejected with 409; "
+            "same-account width/case/whitespace collisions return 409; unknown/placeholder names "
+            "return 422."
+        ),
+    )
+    items: list[BatchSnapshotItemRequest] = Field(
+        max_length=10000,
+        description=(
+            "Target holding items for this broker (0..10000 items; order-insensitive). "
+            "Duplicate asset_id values (after strip) within items are rejected with 422 "
+            "DUPLICATE_BATCH_ASSET. An empty list is valid (e.g. with zero_missing_in_broker=true "
+            "to zero all existing non-zero holdings in this broker)."
+        ),
+    )
+    snapshot_as_of: str = Field(
+        pattern=_DATE_PATTERN,
+        description=(
+            "Holding snapshot effective date in ISO YYYY-MM-DD format (must be a valid calendar "
+            "date; bound into preview_hash and request_digest)."
+        ),
+    )
+    zero_missing_in_broker: StrictBool = Field(
+        default=False,
+        description=(
+            "Strict boolean, default false. When false, only creates/updates holdings listed in "
+            "items and leaves omitted broker holdings unchanged. When true, any existing non-zero "
+            "holding in this (account_id, broker) omitted from items is set to quantity='0' "
+            "(row kept, not deleted)."
+        ),
+    )
+    dry_run: StrictBool = Field(
+        default=True,
+        description=(
+            "Strict boolean, default true. When true (even if confirm=true), performs zero writes "
+            "and returns diff, broker_set_digest, preview_hash, and request_digest. To persist "
+            "changes, pass dry_run=false together with confirm=true and a matching preview_hash."
+        ),
+    )
+    confirm: StrictBool = Field(
+        default=False,
+        description=(
+            "Strict boolean, default false. Explicit write gate: writes execute ONLY when "
+            "dry_run=false, confirm=true, and a valid preview_hash is supplied (dry_run=false "
+            "with confirm=false or missing/blank preview_hash returns 400 CONFIRMATION_REQUIRED; "
+            "a mismatched or stale preview_hash returns 409 SNAPSHOT_PREVIEW_STALE, or 409 "
+            "BATCH_SNAPSHOT_OPERATION_CONFLICT when reusing a committed client_operation_id)."
+        ),
+    )
+    preview_hash: Optional[str] = Field(
+        default=None,
+        max_length=128,
+        description=(
+            "64-char hex SHA-256 preview hash returned by the preceding dry_run=true call, "
+            "binding the target snapshot and live broker holdings state for compare-and-swap "
+            "(CAS) drift protection. Required when dry_run=false (missing returns 400 "
+            "CONFIRMATION_REQUIRED; concurrent drift returns 409 SNAPSHOT_PREVIEW_STALE)."
+        ),
+    )
     client_operation_id: Optional[str] = Field(
         default=None,
         min_length=1,
         max_length=128,
         description=(
             "Optional account-scoped idempotency key (1..128 URL-safe characters matching "
-            "[A-Za-z0-9_.:-], rejecting '.', '..', whitespace, and control characters; "
-            "invalid values return 422 INVALID_CLIENT_OPERATION_ID)."
+            "[A-Za-z0-9_.:-], rejecting '.', '..', whitespace, and control characters; empty "
+            "or >128-char values return 422 INPUT_VALIDATION_ERROR from schema validation, "
+            "while 1..128-char values with disallowed characters, '.', '..', whitespace, or "
+            "control characters return 422 INVALID_CLIENT_OPERATION_ID). Recommended for agents to "
+            "pass the same client_operation_id in both dry_run=true and dry_run=false/confirm=true "
+            "requests so lost commit responses can be safely retried (returning idempotent_replay=true "
+            "when parameters and preview_hash match, or 409 BATCH_SNAPSHOT_OPERATION_CONFLICT on "
+            "mismatch) or queried via GET .../holdings/batch-snapshot/operations/{client_operation_id}."
         ),
     )
-    reason: Optional[str] = Field(default=None, max_length=500)
+    reason: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Optional audit reason recorded in holding_audit_log (max 500 chars; omitted, null, "
+            "or empty falls back to 'batch_snapshot:<snapshot_id>' in audit logs while non-empty "
+            "strings are stored as given, whereas request_digest trims whitespace and normalizes "
+            "blank values to null)."
+        ),
+    )
 
 
 class CreateCashFlowRequest(BaseModel):
@@ -1748,7 +1908,16 @@ def lynx_patch_holding(
     tags=["lynx-holdings"],
     response_model=LynxBaseResponse,
     responses=LYNX_ERROR_RESPONSES,
-    description="Read-only lookup of a committed manual batch-snapshot operation receipt scoped strictly to the account.",
+    description=(
+        "Read-only lookup of a committed manual batch-snapshot operation receipt scoped strictly "
+        "to account_id (zero writes; returns 404 BATCH_SNAPSHOT_OPERATION_NOT_FOUND if "
+        "uncommitted or owned by another account). Companion recovery endpoint for the "
+        "POST .../holdings/batch-snapshot two-step flow: "
+        "(1) dry_run=true to obtain preview_hash; "
+        "(2) dry_run=false, confirm=true, preview_hash with the same client_operation_id; "
+        "(3) if the commit response is lost, retry step 2 with identical parameters or query "
+        "this endpoint to inspect the persisted receipt."
+    ),
 )
 def lynx_get_batch_snapshot_operation(
     request: Request,
@@ -1772,7 +1941,18 @@ def lynx_get_batch_snapshot_operation(
     tags=["lynx-holdings"],
     response_model=LynxBaseResponse,
     responses=LYNX_ERROR_RESPONSES,
-    description="Atomic non-direct broker batch snapshot preview -> confirm with optional client_operation_id idempotency. Defaults to dry_run=true, confirm=false.",
+    description=(
+        "Atomic non-direct broker batch snapshot with CAS preview_hash and optional "
+        "client_operation_id idempotency. Defaults to dry_run=true, confirm=false (zero writes). "
+        "Two-step workflow: "
+        "(1) Call with dry_run=true (recommended: include client_operation_id) to inspect diff "
+        "and obtain preview_hash and request_digest; "
+        "(2) Call with dry_run=false, confirm=true, preview_hash from step 1, and the same "
+        "client_operation_id to commit atomically; "
+        "(3) If the step 2 response is lost, safely retry with identical parameters, "
+        "preview_hash, and client_operation_id (returns idempotent_replay=true) or query "
+        "GET /api/lynx/v1/accounts/{account_id}/holdings/batch-snapshot/operations/{client_operation_id}."
+    ),
 )
 def lynx_batch_snapshot(
     request: Request,
