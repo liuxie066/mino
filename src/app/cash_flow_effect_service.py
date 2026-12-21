@@ -11,6 +11,7 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Dict, Optional
 
+from src.domain.cash_flow_effect_inputs import cash_flow_operations
 from src import config
 from src.domain.broker_policy import (
     BrokerPolicyError,
@@ -1558,32 +1559,9 @@ class CashFlowEffectService:
             effect,
             require_digest=require_digest,
         )
-        current_amount = self._decimal(current_source.get("signed_amount") or "0")
         previous = self.store.get_previous_applied(effect["effect_id"])
-        if not previous:
-            return [(current_source, current_amount)]
-
-        previous_source = self._verified_effect_source(
-            previous,
-            require_digest=require_digest,
-        )
-        previous_amount = self._decimal(
-            previous_source.get("signed_amount") or "0"
-        )
-        if self._source_identity(previous_source) == self._source_identity(
-            current_source
-        ):
-            return [(current_source, current_amount - previous_amount)]
-
-        operations = [
-            (previous_source, -previous_amount),
-            (current_source, current_amount),
-        ]
-        return [
-            (operation_source, delta)
-            for operation_source, delta in operations
-            if delta != 0
-        ]
+        previous_source = self._verified_effect_source(previous, require_digest=require_digest) if previous else None
+        return cash_flow_operations(current_source, previous_source)
 
     def _effect_accounts(self, effect: Dict[str, Any]) -> set[str]:
         accounts = {

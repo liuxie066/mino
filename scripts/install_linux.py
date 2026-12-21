@@ -1173,7 +1173,7 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
     payload = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) if paths.config_file.exists() else {}
     env = {} if paths.env_file.exists() else {"PM_DATA_DIR": str(paths.data_dir)}
     keys = {"PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
-            "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR"}
+            "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR", "PM_WEB_API_BASE_URL"}
     overrides = _read_target_env_deployment_overrides(paths.env_file, keys=keys)
     env.update(overrides)
     configured = enable or (isinstance(payload, dict) and "web" in payload) or any(

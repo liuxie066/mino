@@ -4,8 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 
-from test_web_login_ui import CHROME_BINARY, run_chrome_flow, test_templates_and_static_strict_csp_and_sanitization_scan as static_scan
+from tests.test_web_login_ui import CHROME_BINARY, run_chrome_flow, test_templates_and_static_strict_csp_and_sanitization_scan as static_scan
 import pytest
+from tests.test_web_write_integration import live_pair as live_pair
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -13,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def test_workspace_static_contract():
     static_scan()
     html=(ROOT/'src/web/templates/index.html').read_text()
-    assert html.count('<th>')==28  # holdings 8 + cash 7 + history 13
+    assert html.count('<th>')==29  # holdings 8 + cash 8 + history 13
     assert '>CAGR<' not in html  # generated from the client registry
     js=(ROOT/'src/web/static/site.js').read_text()
     assert "['CAGR','cagr_pct'" in js
@@ -102,3 +103,124 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
         await send('Emulation.setTouchEmulationEnabled',{'enabled':False})
         await send('Emulation.setDeviceMetricsOverride',{'width':820,'height':900,'deviceScaleFactor':1,'mobile':False})
     run_chrome_flow(tmp_path,flow)
+
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_cash_write_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
+    from dataclasses import replace
+    import tests.test_web_login_ui as harness
+    from src.web.auth import AuthStore
+    from src.web.app import create_app
+    env, _, _, _, processes = live_pair
+    with env['storage'].connection_manager.write_transaction() as conn:
+        conn.execute("INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES ('ui-snapshot','2026-07-25','lx','CNY-CASH','现金','中金财富','0','CNY','1','1','0','ui-snapshot','2026-07-25T08:00:00Z')")
+    def make_app(_tmp_path, *, port):
+        settings = replace(env['settings'], port=port)
+        auth = AuthStore(settings.auth_db_path, session_ttl_seconds=43200)
+        return settings, auth, create_app(settings, auth)
+    monkeypatch.setattr(harness, '_make_app', make_app)
+    output = Path(os.environ.get('PM_WEB_SCREENSHOT_DIR', str(tmp_path/'screenshots')))
+    output.mkdir(parents=True, exist_ok=True)
+    async def flow(send, evaluate, wait):
+        contrast_results = []
+        await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+        await evaluate("delete document.documentElement.dataset.theme")
+        assert await evaluate("getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor") == 'rgb(213, 37, 37)'
+        await send('Emulation.setEmulatedMedia', {'features': []})
+        # Numeric Tailscale HTTP origins can lack secure-context randomUUID.
+        await evaluate("Object.defineProperty(crypto,'randomUUID',{value:undefined,configurable:true})")
+        for label, width, height, mobile in [('desktop', 1440, 900, False), ('mobile', 390, 844, True)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
+            for theme in ('light', 'dark'):
+                async def shot(name):
+                    assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+                    data = await send('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': False})
+                    (output/f'{label}-{theme}-{name}.png').write_bytes(base64.b64decode(data['data']))
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=cash]').click()")
+                await wait("!!document.querySelector('#cash-year option')")
+                await evaluate("document.getElementById('cash-add-deposit-btn').click()")
+                await wait("document.getElementById('cash-drawer').open")
+                assert await evaluate("document.getElementById('cash-fx-fields').hidden")
+                await evaluate("document.getElementById('cash-currency').value='USD';document.getElementById('cash-currency').dispatchEvent(new Event('change'))")
+                assert not await evaluate("document.getElementById('cash-fx-fields').hidden")
+                await evaluate("document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='10';document.getElementById('cash-rate').value='7';document.getElementById('cash-rate-source').value='offline';document.getElementById('cash-remark').value='UI acceptance'")
+                expected = 44 if mobile else 40
+                assert await evaluate("document.getElementById('cash-add-deposit-btn').offsetHeight") == expected
+                assert await evaluate("document.getElementById('cash-save').offsetHeight") == expected
+                assert await evaluate("[...document.querySelectorAll('#cash-form input,#cash-form select')].filter(e=>e.getClientRects().length).every(e=>{const s=getComputedStyle(e);return s.borderRadius==='8px' && s.paddingLeft==='12px' && s.borderTopWidth==='1px' && s.backgroundColor===getComputedStyle(document.getElementById('cash-drawer')).backgroundColor;})")
+                assert await evaluate("getComputedStyle(document.getElementById('cash-save')).marginTop") == '0px'
+                assert await evaluate("document.getElementById('cash-save').offsetWidth < 160")
+                assert await evaluate("document.getElementById('cash-drawer-notice').hidden")
+                await shot('create-drawer')
+                await evaluate("document.getElementById('cash-form').requestSubmit()")
+                await wait("!document.getElementById('cash-drawer').open && [...document.querySelectorAll('#cash-table tbody tr')].some(r=>r.textContent.includes('UI acceptance'))")
+                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelector('button').click()")
+                await wait("document.getElementById('cash-drawer').open")
+                await evaluate("document.getElementById('cash-amount').value='12';document.getElementById('cash-rate-source').value='offline';document.getElementById('cash-form').requestSubmit()")
+                await wait("!document.getElementById('cash-drawer').open")
+                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')[2].click()")
+                await wait("document.getElementById('effect-confirm-dialog').open")
+                await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('input'));document.getElementById('effect-preview').click()")
+                await wait("!document.getElementById('effect-confirm').disabled")
+                assert await evaluate("document.getElementById('effect-preview-detail').textContent.includes('12.00')")
+                assert await evaluate("(()=>{const e=document.getElementById('effect-action'),s=getComputedStyle(e);return s.borderRadius==='8px' && s.paddingLeft==='12px' && s.borderTopWidth==='1px' && s.backgroundColor===getComputedStyle(document.getElementById('effect-confirm-dialog')).backgroundColor})()")
+                assert await evaluate("(()=>{const a=document.getElementById('effect-preview').getBoundingClientRect(),b=document.getElementById('effect-confirm').getBoundingClientRect();return Math.abs(a.top-b.top)<1 && b.width<160;})()")
+                await shot('effect-preview')
+                await evaluate("document.getElementById('effect-confirm').click()")
+                await wait("!document.getElementById('effect-confirm-dialog').open && !document.getElementById('overview-update').hidden && !document.getElementById('holdings-update').hidden")
+                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')[1].click()")
+                await wait("document.getElementById('delete-confirm-dialog').open")
+                assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('不会立即回滚')")
+                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected
+                contrast = await evaluate(r"""(()=>{const c=getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor.match(/\d+/g).slice(0,3).map(Number).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return 1.05/(.2126*c[0]+.7152*c[1]+.0722*c[2]+.05)})()""")
+                contrast_results.append((label, theme, contrast))
+                await shot('delete-confirm')
+                await evaluate("document.getElementById('cash-delete-submit').click()")
+                await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('cash-pending').textContent.includes('删除核对')")
+                await send('Page.reload')
+                await wait("document.readyState==='complete' && !!document.querySelector('[data-view=cash]')")
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=cash]').click()")
+                await wait("document.getElementById('cash-pending').textContent.includes('删除核对')")
+                await shot('deletion-pending-after-refresh')
+                await evaluate("document.querySelector('#cash-pending button').click();document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('input'));document.getElementById('effect-preview').click()")
+                await wait("!document.getElementById('effect-confirm').disabled")
+                await evaluate("document.getElementById('effect-confirm').click()")
+                await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-pending').hidden")
+        # Both compound directions need manual and Futu inputs simultaneously.
+        await evaluate("document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='20';document.getElementById('cash-remark').value='UI compound';document.getElementById('cash-form').requestSubmit()")
+        await wait("!document.getElementById('cash-drawer').open && document.getElementById('cash-table').textContent.includes('UI compound')")
+        await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelectorAll('button')[2].click();document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-preview').click()")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open")
+        for broker, reference in [('富途', 'ui-to-futu'), ('中金财富', 'ui-from-futu')]:
+            await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelector('button').click()")
+            await evaluate("document.getElementById('cash-broker').value="+repr(broker)+";document.getElementById('cash-form').requestSubmit()")
+            await wait("!document.getElementById('cash-drawer').open")
+            await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelectorAll('button')[2].click()")
+            assert await evaluate("!document.getElementById('effect-action-label').hidden && !document.getElementById('effect-posting-fields').hidden")
+            await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-reference').value="+repr(reference)+";document.getElementById('effect-posted-at').value='2026-07-26T09:30:00+08:00';document.getElementById('effect-preview').click()")
+            await wait("!document.getElementById('effect-confirm').disabled")
+            await shot('compound-'+reference)
+            await evaluate("document.getElementById('effect-confirm').click()")
+            await wait("!document.getElementById('effect-confirm-dialog').open")
+        # Non-JSON failures must retain the draft and show controlled Chinese text.
+        await evaluate("window.savedCashFetch=window.fetch;window.fetch=async()=>new Response('<html>private upstream</html>',{status:502});document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='15';document.getElementById('cash-form').requestSubmit()")
+        await wait("document.getElementById('cash-drawer-notice').textContent.includes('暂不可用')")
+        assert await evaluate("document.getElementById('cash-drawer-notice').textContent") == '写入服务暂不可用，请稍后重试（只读页面不受影响）'
+        assert await evaluate("document.getElementById('cash-amount').value") == '15'
+        await evaluate("window.fetch=window.savedCashFetch;document.querySelector('[data-close=cash-drawer]').click()")
+        processes[0].terminate()
+        processes[0].join(5)
+        await evaluate("document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='15';document.getElementById('cash-form').requestSubmit()")
+        await wait("document.getElementById('cash-drawer-notice').textContent.includes('暂不可用')")
+        assert await evaluate("document.getElementById('cash-amount').value") == '15'
+        assert await evaluate("document.getElementById('cash-drawer').open")
+        await shot('backend-unavailable-input-retained')
+        await evaluate("document.querySelector('[data-close=cash-drawer]').click()")
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        assert all(value >= 5 for _, _, value in contrast_results), contrast_results
+    harness.run_chrome_flow(tmp_path/'chrome', flow, expected_network_statuses=(401, 503))

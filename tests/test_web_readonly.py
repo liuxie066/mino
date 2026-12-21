@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_MODULES = (
     "src.config",
     "src.app",
+    "src.service",
     "src.service.application",
     "src.pricing",
     "src.feishu",
@@ -52,6 +53,7 @@ import src.web.network
 import src.web.config
 import src.web.auth
 import src.web.app
+import src.web.write_client
 import scripts.serve_web
 
 from src.web.config import load_web_settings
@@ -171,3 +173,63 @@ print(json.dumps({{"loaded": sorted(sys.modules.keys())}}))
         if mod in loaded or any(name.startswith(mod + ".") for name in loaded)
     ]
     assert violations == [], f"Forbidden heavy modules imported by pm web auth init: {violations}"
+
+
+def test_write_client_only_stdlib_and_web_no_forbidden_imports():
+    import ast
+    import sys
+    tree = ast.parse((ROOT/'src/web/write_client.py').read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split('.')[0] in sys.stdlib_module_names for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            assert node.module.split('.')[0] in sys.stdlib_module_names
+    for file in (ROOT/'src/web').rglob('*.py'):
+        tree = ast.parse(file.read_text())
+        names = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.extend(a.name for a in node.names)
+            if isinstance(node, ast.ImportFrom):
+                names.append(node.module or '')
+        assert not any(n == f or n.startswith(f+'.') for n in names for f in (*FORBIDDEN_MODULES, 'httpx'))
+
+
+def test_r3_bad_effect_is_isolated_from_normal_pending_rows(tmp_path):
+    from fastapi.testclient import TestClient
+    from tests.test_web_login_ui import _make_app, _PeerASGI
+    from src.web.repository import WebRepository
+
+    settings, _, app = _make_app(tmp_path)
+    client = TestClient(_PeerASGI(app), base_url='http://127.0.0.1:8767')
+    assert client.post('/login', json={'username': 'user', 'password': 'initial-pw-123'},
+                       headers={'Origin': 'http://127.0.0.1:8767'}).status_code == 200
+    normal = {'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'CNY',
+              'flow_date': '2026-12-18', 'signed_amount': '100'}
+    with sqlite3.connect(settings.effects_db_path) as db:
+        db.execute('CREATE TABLE cash_flow_effects(record_id TEXT,effect_id TEXT,account TEXT,effect_kind TEXT,state TEXT,mode TEXT,version INTEGER,source_json TEXT,confirmation_json TEXT)')
+        db.executemany('INSERT INTO cash_flow_effects VALUES (?,?,?,?,?,?,?,?,?)', [
+            ('acct_primary0', 'bad-effect', 'acct_primary', 'cash_flow', 'blocked', 'apply', 1, '{}', '{}'),
+            ('acct_primary1', 'good-effect', 'acct_primary', 'cash_flow', 'pending', 'apply', 1, json.dumps(normal), '{}'),
+        ])
+    for source, confirmation in [
+        ({**normal, 'signed_amount': value}, {}) for value in ('bad_amount', ' ', 'NaN', 'Infinity')
+    ] + [([], {}), (None, {}), (normal, []), (normal, None)]:
+        with sqlite3.connect(settings.effects_db_path) as db:
+            db.execute('UPDATE cash_flow_effects SET source_json=?,confirmation_json=? WHERE effect_id=?',
+                       (json.dumps(source), json.dumps(confirmation), 'bad-effect'))
+        response = client.get('/api/accounts/acct_primary/cash-flows')
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data == WebRepository(settings).read('cash_flows', 'acct_primary')
+        assert data['effects_available'] is True
+        rows = {r['record_id']: r for r in data['items']}
+        effects = {r['effect_id']: r for r in data['pending_effects']}
+        bad = effects['bad-effect']
+        assert not bad['can_confirm_effect'] and not bad['requires_external_action'] and not bad['requires_futu_posting']
+        assert bad['operation_legs'] == []
+        good = effects['good-effect']
+        assert good['can_confirm_effect'] and good['requires_external_action']
+        assert good['operation_legs'] == [{'broker': 'broker_a', 'currency': 'CNY', 'delta': '100'}]
+        assert rows['acct_primary1']['latest_effect'] == good and rows['acct_primary1']['can_confirm_effect']
+        assert rows['acct_primary0']['latest_effect'] == bad and not rows['acct_primary0']['can_confirm_effect']
