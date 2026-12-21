@@ -32,6 +32,7 @@ import uuid
 
 from src.app.cash_flow_effect_store import CashFlowEffectStore, UNRESOLVED_STATES
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
+from src.asset_utils import normalize_holding_asset_id
 from src.domain.broker_policy import (
     BrokerPolicyError,
     evaluate_manual_holding_broker_policy,
@@ -782,6 +783,58 @@ class ManualHoldingService:
             "count": len(items),
         }
 
+    @staticmethod
+    def _assert_no_legacy_asset_id_conflict(
+        *,
+        account_id: str,
+        broker: str,
+        existing_rows: Sequence[Mapping[str, Any]],
+        target_types_by_asset_id: Mapping[str, str],
+    ) -> None:
+        """Fail closed if any existing row in (account_id, broker) uses a non-canonical alias of a target asset_id."""
+        if not target_types_by_asset_id:
+            return
+        targets_by_type: dict[str, set[str]] = {}
+        for target_asset_id, target_type in target_types_by_asset_id.items():
+            targets_by_type.setdefault(str(target_type), set()).add(str(target_asset_id))
+        distinct_target_types = sorted(targets_by_type)
+
+        ordered_rows = sorted(
+            existing_rows,
+            key=lambda row: (str(row["asset_id"]), str(row["record_id"])),
+        )
+        for row in ordered_rows:
+            existing_asset_id = str(row["asset_id"])
+            if existing_asset_id in target_types_by_asset_id:
+                continue
+
+            matched_norm: Optional[str] = None
+            existing_norm = normalize_holding_asset_id(existing_asset_id, row["asset_type"])
+            if existing_asset_id != existing_norm and existing_norm in target_types_by_asset_id:
+                matched_norm = existing_norm
+            else:
+                for target_type in distinct_target_types:
+                    cand = normalize_holding_asset_id(existing_asset_id, target_type)
+                    if cand != existing_asset_id and cand in targets_by_type[target_type]:
+                        matched_norm = cand
+                        break
+
+            if matched_norm is not None:
+                raise ManualHoldingError(
+                    f"legacy non-canonical holding asset_id {existing_asset_id!r} conflicts with "
+                    f"normalized asset_id {matched_norm!r} in ({account_id}, {broker}); "
+                    "migrate or clean up the legacy row before writing the canonical asset_id",
+                    code="LEGACY_ASSET_ID_CONFLICT",
+                    status_code=409,
+                    details={
+                        "account": account_id,
+                        "broker": broker,
+                        "record_id": str(row["record_id"]),
+                        "existing_asset_id": existing_asset_id,
+                        "normalized_asset_id": matched_norm,
+                    },
+                )
+
     # ========== Single Holding Create ==========
 
     def create_holding(
@@ -814,15 +867,27 @@ class ManualHoldingService:
             )
 
         self._require_active_account(account_id)
-        cleaned_asset_id = str(asset_id or "").strip()
+        raw_asset_id = str(asset_id or "").strip()
         cleaned_asset_name = str(asset_name or "").strip()
-        if not cleaned_asset_id or not cleaned_asset_name:
+        if not raw_asset_id or not cleaned_asset_name:
             raise ManualHoldingError(
                 "asset_id and asset_name must be non-empty",
                 code="INVALID_HOLDING_PAYLOAD",
                 status_code=422,
             )
         resolved_type = _normalize_asset_type(asset_type)
+        cleaned_asset_id = normalize_holding_asset_id(raw_asset_id, resolved_type)
+        if not cleaned_asset_id or not cleaned_asset_id.strip():
+            raise ManualHoldingError(
+                "asset_id and asset_name must be non-empty",
+                code="INVALID_HOLDING_PAYLOAD",
+                status_code=422,
+            )
+        normalized_asset_ids = (
+            [{"input": raw_asset_id, "asset_id": cleaned_asset_id}]
+            if cleaned_asset_id != raw_asset_id
+            else []
+        )
         resolved_currency = _normalize_currency(currency)
         _validate_cash_holding_identity(
             asset_id=cleaned_asset_id,
@@ -852,14 +917,11 @@ class ManualHoldingService:
         )
         canonical_broker = decision.canonical_broker
 
-        if (
-            self.storage.holdings.find_holding_decimal_row(
-                account=account_id,
-                broker=canonical_broker,
-                asset_id=cleaned_asset_id,
-            )
-            is not None
-        ):
+        broker_rows = self.storage.holdings.list_holding_decimal_rows(
+            account=account_id,
+            broker=canonical_broker,
+        )
+        if any(str(row["asset_id"]) == cleaned_asset_id for row in broker_rows):
             raise ManualHoldingError(
                 f"holding already exists for ({account_id}, {canonical_broker}, {cleaned_asset_id})",
                 code="HOLDING_ALREADY_EXISTS",
@@ -870,6 +932,12 @@ class ManualHoldingService:
                     "asset_id": cleaned_asset_id,
                 },
             )
+        self._assert_no_legacy_asset_id_conflict(
+            account_id=account_id,
+            broker=canonical_broker,
+            existing_rows=broker_rows,
+            target_types_by_asset_id={cleaned_asset_id: resolved_type},
+        )
         self._assert_no_applying_cash_effect([(account_id, canonical_broker, cleaned_asset_id)])
 
         planned = {
@@ -895,6 +963,7 @@ class ManualHoldingService:
                 "applied": False,
                 "action": "create",
                 "holding": planned,
+                "normalized_asset_ids": normalized_asset_ids,
             }
 
         with ExitStack() as stack:
@@ -926,16 +995,27 @@ class ManualHoldingService:
                     manages_cash=bool(self.evidence_store.manages_cash(account_id)),
                     existing_brokers=live_brokers,
                 )
-                dup = conn.execute(
-                    "SELECT record_id FROM holdings WHERE account = ? AND broker = ? AND asset_id = ?",
-                    (account_id, canonical_broker, cleaned_asset_id),
-                ).fetchone()
-                if dup is not None:
+                live_broker_rows = conn.execute(
+                    """
+                    SELECT record_id, asset_id, asset_type
+                    FROM holdings
+                    WHERE account = ? AND broker = ?
+                    ORDER BY asset_id ASC, record_id ASC
+                    """,
+                    (account_id, canonical_broker),
+                ).fetchall()
+                if any(str(row["asset_id"]) == cleaned_asset_id for row in live_broker_rows):
                     raise ManualHoldingError(
                         f"holding already exists for ({account_id}, {canonical_broker}, {cleaned_asset_id})",
                         code="HOLDING_ALREADY_EXISTS",
                         status_code=409,
                     )
+                self._assert_no_legacy_asset_id_conflict(
+                    account_id=account_id,
+                    broker=canonical_broker,
+                    existing_rows=live_broker_rows,
+                    target_types_by_asset_id={cleaned_asset_id: resolved_type},
+                )
                 self._assert_no_applying_cash_effect([(account_id, canonical_broker, cleaned_asset_id)])
 
                 now_utc = utc_now_iso()
@@ -1005,6 +1085,7 @@ class ManualHoldingService:
             "applied": True,
             "action": "create",
             "holding": created,
+            "normalized_asset_ids": normalized_asset_ids,
             "write_seq": write_seq,
         }
 
@@ -1344,8 +1425,9 @@ class ManualHoldingService:
     def _normalize_batch_items(
         self,
         items: Sequence[Mapping[str, Any]],
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
         normalized: list[dict[str, Any]] = []
+        normalized_asset_ids: list[dict[str, str]] = []
         seen_asset_ids: set[str] = set()
         for idx, raw in enumerate(items):
             if not isinstance(raw, Mapping):
@@ -1354,9 +1436,17 @@ class ManualHoldingService:
                     code="INVALID_HOLDING_PAYLOAD",
                     status_code=422,
                 )
-            aid = str(raw.get("asset_id") or "").strip()
+            raw_aid = str(raw.get("asset_id") or "").strip()
             aname = str(raw.get("asset_name") or "").strip()
-            if not aid or not aname:
+            if not raw_aid or not aname:
+                raise ManualHoldingError(
+                    f"batch item #{idx} requires non-empty asset_id and asset_name",
+                    code="INVALID_HOLDING_PAYLOAD",
+                    status_code=422,
+                )
+            atype = _normalize_asset_type(raw.get("asset_type"))
+            aid = normalize_holding_asset_id(raw_aid, atype)
+            if not aid or not aid.strip():
                 raise ManualHoldingError(
                     f"batch item #{idx} requires non-empty asset_id and asset_name",
                     code="INVALID_HOLDING_PAYLOAD",
@@ -1367,10 +1457,14 @@ class ManualHoldingService:
                     f"duplicate asset_id in batch snapshot: {aid!r}",
                     code="DUPLICATE_BATCH_ASSET",
                     status_code=422,
-                    details={"asset_id": aid},
+                    details={
+                        "asset_id": aid,
+                        **({"input": raw_aid} if raw_aid != aid else {}),
+                    },
                 )
             seen_asset_ids.add(aid)
-            atype = _normalize_asset_type(raw.get("asset_type"))
+            if aid != raw_aid:
+                normalized_asset_ids.append({"input": raw_aid, "asset_id": aid})
             ccy = _normalize_currency(raw.get("currency"))
             _validate_cash_holding_identity(
                 asset_id=aid,
@@ -1397,7 +1491,8 @@ class ManualHoldingService:
                 "tag": _normalize_tags(raw.get("tag")),
             })
         normalized.sort(key=lambda item: item["asset_id"])
-        return normalized
+        normalized_asset_ids.sort(key=lambda item: (item["asset_id"], item["input"]))
+        return normalized, normalized_asset_ids
 
     @staticmethod
     def _compute_batch_request_digest(
@@ -1627,7 +1722,10 @@ class ManualHoldingService:
                 )
 
         resolved_as_of = _parse_iso_date_str(snapshot_as_of)
-        normalized_targets = self._normalize_batch_items(items)
+        normalized_targets, normalized_asset_ids = self._normalize_batch_items(items)
+        target_types_by_asset_id = {
+            item["asset_id"]: item["asset_type"] for item in normalized_targets
+        }
 
         if dry_run:
             self._require_active_account(cleaned_account_id)
@@ -1659,6 +1757,12 @@ class ManualHoldingService:
                         code="FUTU_MANAGED_HOLDING_READONLY",
                         status_code=409,
                     )
+            self._assert_no_legacy_asset_id_conflict(
+                account_id=cleaned_account_id,
+                broker=canonical_broker,
+                existing_rows=current_rows,
+                target_types_by_asset_id=target_types_by_asset_id,
+            )
 
             broker_set_digest = _compute_broker_set_digest(current_rows)
             computed_preview_hash = self._compute_batch_preview_hash(
@@ -1699,6 +1803,7 @@ class ManualHoldingService:
                 "broker_set_digest": broker_set_digest,
                 "preview_hash": computed_preview_hash,
                 "request_digest": request_digest,
+                "normalized_asset_ids": normalized_asset_ids,
                 "diff": {
                     "create_count": len(diff["to_create"]),
                     "update_count": len(diff["to_update"]),
@@ -1861,6 +1966,14 @@ class ManualHoldingService:
                             code="FUTU_MANAGED_HOLDING_READONLY",
                             status_code=409,
                         )
+
+                # 5.5. Guard against legacy non-canonical asset_id aliases before CAS/diff/write/zero
+                self._assert_no_legacy_asset_id_conflict(
+                    account_id=cleaned_account_id,
+                    broker=canonical_broker,
+                    existing_rows=live_rows,
+                    target_types_by_asset_id=target_types_by_asset_id,
+                )
 
                 # 6. Verify preview_hash CAS against live broker set
                 live_digest = _compute_broker_set_digest(live_rows)
@@ -2096,6 +2209,7 @@ class ManualHoldingService:
                     "zero_missing_in_broker": bool(zero_missing_in_broker),
                     "broker_set_digest": live_digest,
                     "preview_hash": live_hash,
+                    "normalized_asset_ids": normalized_asset_ids,
                     "created_count": len(created_rows),
                     "updated_count": len(updated_rows),
                     "zeroed_count": len(zeroed_rows),

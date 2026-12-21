@@ -36,3 +36,15 @@ def test_pricing_code_canonicalization_strips_only_known_terminal_suffixes():
     assert canonicalize_pricing_code("600519.SH") == "600519"
     assert canonicalize_pricing_code("000001.SZ") == "000001"
     assert canonicalize_pricing_code("BRK.B") == "BRK.B"
+
+
+def test_pricing_classifier_preserves_explicit_compact_sh_sz_prefixes():
+    assert canonicalize_pricing_code("SH000001") == "SH000001"
+    assert canonicalize_pricing_code("SH000300") == "SH000300"
+    assert canonicalize_pricing_code("SH004001") == "SH004001"
+    assert canonicalize_pricing_code("SH600519") == "SH600519"
+    assert canonicalize_pricing_code("SZ000001") == "SZ000001"
+    assert normalize_code_with_name("SH000001", "上证指数") == "SH000001"
+    assert normalize_code_with_name("SH000300", "沪深300") == "SH000300"
+    assert normalize_code_with_name("SH004001", "") == "SH004001"
+    assert is_otc_fund(normalize_code_with_name("SH004001", "")) is False
