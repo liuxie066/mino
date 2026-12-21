@@ -10,6 +10,7 @@ from typing import Any, Mapping
 import yaml
 
 from .network import NetworkPolicy
+from .write_client import validate_api_base_url
 
 CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
 
@@ -25,6 +26,7 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300
 ACCOUNT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 _ALLOWED_WEB_KEYS = frozenset({
+    "api_base_url",
     "listen_host",
     "port",
     "allowed_cidrs",
@@ -69,9 +71,11 @@ class WebSettings:
     visible_accounts: tuple[str, ...]
     default_account: str
     rate_limit: RateLimitConfig
+    api_base_url: str = "http://127.0.0.1:8765"
     operation_state_db_path: Path | None = None
 
     def __post_init__(self) -> None:
+        validate_api_base_url(self.api_base_url, self.port)
         if self.operation_state_db_path is None:
             object.__setattr__(self, "operation_state_db_path", self.data_dir / "pm_operation_state.sqlite3")
 
@@ -299,6 +303,7 @@ def load_web_settings(
 
     auth_db_path = state_dir / "auth" / "auth.sqlite3"
     return WebSettings(
+        api_base_url=env.get("PM_WEB_API_BASE_URL", web_section.get("api_base_url") or "http://127.0.0.1:8765"),
         network=network,
         port=port,
         state_dir=state_dir,

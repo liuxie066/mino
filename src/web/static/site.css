@@ -744,3 +744,41 @@ th:first-child, td:first-child { text-align: left; }
   .sidebar .brand-inline { min-height: 44px; width: fit-content; }
   .mino-workspace button, .mino-workspace .segmented button, .business-main select, .business-main input, .history-drawer button { min-height: 44px; height: 44px; }
 }
+/* Cash ledger writes: native dialogs, no inline styles. */
+.toolbar-actions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
+.side-drawer { box-sizing: border-box; position: fixed; inset: 0 0 0 auto; margin: 0; width: min(480px, 100vw); max-width: 100vw; height: 100dvh; max-height: 100dvh; border: 0; border-left: 1px solid var(--border); background: var(--surface); color: var(--text); padding: 24px; overflow-y: auto; }
+.side-drawer::backdrop { background: rgb(0 0 0 / 40%); }
+#cash-form, #effect-posting-fields { display: grid; gap: 16px; }
+#cash-form label, #effect-confirm-dialog label { display: grid; gap: 8px; }
+#cash-form input, #cash-form select, #effect-confirm-dialog input, #effect-confirm-dialog select { box-sizing: border-box; width: 100%; min-width: 0; height: 40px; }
+#cash-fx-fields[hidden], #effect-posting-fields[hidden] { display: none; }
+#cash-pending { margin-bottom: 16px; padding: 16px; }
+#cash-pending p { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cash-row-actions { display: flex; gap: 8px; }
+.btn-danger-solid, .btn-danger-ghost { height: 40px; min-height: 40px; border-radius: 8px; padding: 0 12px; font: inherit; font-weight: 600; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.btn-danger-solid { background: #B91C1C; border: 1px solid #B91C1C; color: #FFFFFF; }
+.btn-danger-ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+[data-theme="dark"] .btn-danger-solid { background: #D52525; border-color: #D52525; }
+#effect-preview-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (hover: hover) and (pointer: fine) {
+  .btn-danger-solid:hover { background: #991B1B; }
+  [data-theme="dark"] .btn-danger-solid:hover { background: #C81E1E; }
+}
+@media (max-width: 700px), (pointer: coarse), (hover: none) {
+  .side-drawer { width: 100vw; padding: 16px; }
+  .btn-danger-solid, .btn-danger-ghost, #cash-form input, #cash-form select, #effect-confirm-dialog input, #effect-confirm-dialog select { height: 44px; min-height: 44px; }
+  .toolbar-actions { margin-left: 0; }
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .btn-danger-solid { background: #D52525; border-color: #D52525; }
+}
+@media (prefers-color-scheme: dark) and (hover: hover) and (pointer: fine) {
+  :root:not([data-theme="light"]) .btn-danger-solid:hover { background: #C81E1E; }
+}
+
+#cash-form input, #cash-form select, #effect-confirm-dialog input, #effect-confirm-dialog select {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 8px; padding: 0 12px; font: inherit; font-size: 14px;
+}
+#cash-form input:focus-visible, #cash-form select:focus-visible, #effect-confirm-dialog input:focus-visible, #effect-confirm-dialog select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#cash-drawer-notice, #cash-delete-notice, #effect-notice { color: var(--down); margin: 0; }

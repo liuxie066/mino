@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, Mapping, Optional
 
+from src.domain.cash_flow_effect_inputs import managed_futu_posting_terminal
 from src import config
 from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.storage.sqlite.schema import (
@@ -796,19 +797,7 @@ class CashFlowEffectStore:
 
     @staticmethod
     def _is_managed_futu_posting_terminal(effect: Dict[str, Any]) -> bool:
-        """Return True iff a record_only effect is a confirmed managed-Futu posting (not historical baseline)."""
-        if effect.get("state") != "record_only":
-            return False
-        if effect.get("mode") != "apply":
-            return False
-        source = effect.get("source") or {}
-        if source.get("deleted"):
-            return False
-        confirmation = effect.get("confirmation") or {}
-        posting = confirmation.get("futu_posting")
-        if not isinstance(posting, dict) or posting.get("deleted"):
-            return False
-        return bool(str(posting.get("reference") or "").strip())
+        return managed_futu_posting_terminal(effect)
 
     def get_previous_applied(self, effect_id: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

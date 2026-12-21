@@ -4567,3 +4567,204 @@ def test_r02_legacy_bare_first_insert_provenance_isolation_and_feishu_first_inse
     )
     assert comp_ok.get_task(t_buy_first.task_id)["supported"] is True
     assert svc_ok is not None
+
+
+@pytest.mark.parametrize('currency', ['CNY', 'USD'])
+def test_web_update_delete_version_audit_and_deletion_closed_loop(tmp_path, monkeypatch, currency):
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    fields = dict(broker='中金财富', flow_date='2026-07-26', amount='100', currency=currency)
+    if currency == 'USD':
+        fields.update(exchange_rate='7', rate_date='2026-07-26', rate_source='offline', exchange_rate_evidence_type='manual_supplement')
+    result = api.create_cash_flow(account='lx', **fields, dry_run=False, confirm=True, client_request_id='web-create-123')
+    rid = result['record_id']
+    def row():
+        with storage.connection_manager.read_connection() as c:
+            return dict(c.execute('SELECT * FROM cash_flow WHERE record_id=?', (rid,)).fetchone())
+    def unchanged():
+        with storage.connection_manager.read_connection() as c:
+            return [tuple(r) for r in c.execute('SELECT * FROM nav_history')], [tuple(r) for r in c.execute('SELECT * FROM holdings')]
+    old = row()
+    facts = unchanged()
+    for operation in ('update', 'delete'):
+        method = getattr(api, operation+'_cash_flow')
+        kwargs = fields if operation == 'update' else {'confirm': True}
+        with pytest.raises(CashFlowApiError) as exc:
+            method(rid, account='sy', expected_updated_at_utc=old['updated_at_utc'], **kwargs)
+        assert exc.value.code == 'CASH_FLOW_NOT_FOUND'
+        with pytest.raises(CashFlowApiError) as exc:
+            method(rid, account='lx', expected_updated_at_utc='stale', **kwargs)
+        assert exc.value.code == 'CASH_FLOW_VERSION_CONFLICT'
+    effect_id = result['effect']['effect_id']
+    for operation in ('preview', 'confirm'):
+        with pytest.raises(CashFlowApiError) as exc:
+            getattr(api, operation+'_effect')(effect_id, expected_account='sy', **({'preview_hash': 'x', 'confirm': True} if operation == 'confirm' else {}))
+        assert exc.value.status_code == 404
+    for state in ('applying', 'compensation_pending'):
+        env['eff_store'].update_effect(effect_id, state=state, event_type='test', allow_applying_transition=True)
+        for operation in ('update', 'delete'):
+            with pytest.raises(CashFlowApiError) as exc:
+                getattr(api, operation+'_cash_flow')(rid, account='lx', expected_updated_at_utc=old['updated_at_utc'], **(fields if operation == 'update' else {'confirm': True}))
+            assert exc.value.code == 'EFFECT_APPLYING_IN_PROGRESS'
+    env['eff_store'].update_effect(effect_id, state='pending', event_type='test', allow_applying_transition=True)
+    fields['amount'] = '120'
+    if currency == 'USD':
+        fields['exchange_rate'] = '7.1'
+    updated = api.update_cash_flow(rid, account='lx', expected_updated_at_utc=old['updated_at_utc'], **fields)
+    assert updated['status_code'] == 200
+    current = row()
+    assert current['updated_at_utc'] != old['updated_at_utc']
+    assert unchanged() == facts
+    if currency == 'USD':
+        assert env['op_store'].latest_fx_confirmation(rid)['exchange_rate'] == '7.1'
+    preview = api.preview_effect(updated['effect']['effect_id'], expected_account='lx', external_action='apply_delta')
+    api.confirm_effect(updated['effect']['effect_id'], expected_account='lx', preview_hash=preview['preview_hash'], confirm=True, external_action='apply_delta')
+    deleted = api.delete_cash_flow(rid, account='lx', expected_updated_at_utc=current['updated_at_utc'], confirm=True)
+    assert deleted['effect']['source']['deleted'] is True
+    preview = api.preview_effect(deleted['effect']['effect_id'], expected_account='lx', external_action='apply_delta')
+    api.confirm_effect(deleted['effect']['effect_id'], expected_account='lx', preview_hash=preview['preview_hash'], confirm=True, external_action='apply_delta')
+    with storage.connection_manager.read_connection() as c:
+        assert c.execute('SELECT COUNT(*) FROM cash_flow WHERE record_id=?', (rid,)).fetchone()[0] == 0
+        actions = [r[0] for r in c.execute('SELECT action FROM holding_audit_log WHERE record_id=?', (rid,))]
+    assert actions == ['create', 'update', 'delete']
+
+
+def test_web_update_duplicate_candidate_and_write_seq(tmp_path, monkeypatch):
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    fields = dict(account='lx', broker='中金财富', flow_date='2026-07-26', currency='CNY')
+    first = api.create_cash_flow(**fields, amount='100', client_request_id='duplicate-test-1', dry_run=False, confirm=True)
+    second = api.create_cash_flow(**fields, amount='200', client_request_id='duplicate-test-2', dry_run=False, confirm=True)
+    with storage.connection_manager.read_connection() as conn:
+        version = conn.execute('SELECT updated_at_utc FROM cash_flow WHERE record_id=?', (second['record_id'],)).fetchone()[0]
+    seq = storage.get_write_seq()
+    with pytest.raises(CashFlowApiError) as error:
+        api.update_cash_flow(second['record_id'], **fields, amount='100', expected_updated_at_utc=version)
+    assert error.value.code == 'CASH_FLOW_DEDUP_CONFLICT'
+    assert storage.get_write_seq() == seq
+    result = api.update_cash_flow(second['record_id'], **fields, amount='201', expected_updated_at_utc=version)
+    assert result['write_seq'] == seq+1
+    result = api.delete_cash_flow(second['record_id'], account='lx', expected_updated_at_utc=result['cash_flow']['updated_at_utc'], confirm=True)
+    assert result['write_seq'] == seq+2
+    assert storage.get_raw_cash_flows(record_id=first['record_id'])
+
+
+@pytest.mark.parametrize('source,currency,target_currency', [
+    ('feishu', 'USD', 'USD'), (None, 'USD', 'USD'), (None, 'CNY', 'CNY'),
+    ('feishu', 'CNY', 'USD'), ('auto', 'CNY', 'CNY'), ('import', 'HKD', 'HKD'),
+])
+def test_r2_edit_imported_source_and_fx_fingerprint(tmp_path, monkeypatch, source, currency, target_currency):
+    from src.domain.cash_flow_contracts import CompletedCashFlowFacts, cash_flow_generated_fingerprint
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    fields = dict(broker='中金财富', flow_date='2026-07-26', amount='100', currency=currency)
+    if currency != 'CNY':
+        fields.update(exchange_rate='7', rate_date='2026-07-26', rate_source='offline', exchange_rate_evidence_type='manual_supplement')
+    created = api.create_cash_flow(account='lx', **fields, client_request_id='imported-record', dry_run=False, confirm=True)
+    rid = created['record_id']
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute('UPDATE cash_flow SET source=? WHERE record_id=?', (source, rid))
+        if source is None:
+            conn.execute('UPDATE cash_flow SET flow_type=NULL,exchange_rate=NULL,cny_amount=NULL,dedup_key=NULL WHERE record_id=?', (rid,))
+        version = conn.execute('SELECT updated_at_utc FROM cash_flow WHERE record_id=?', (rid,)).fetchone()[0]
+    fields.update(currency=target_currency, amount='123')
+    if target_currency != 'CNY':
+        fields.update(exchange_rate='7.1', rate_date='2026-07-26', rate_source='offline-new', exchange_rate_evidence_type='manual_supplement')
+    result = api.update_cash_flow(rid, account='lx', expected_updated_at_utc=version, actor='mino_web:user', **fields)
+    assert result['status_code'] == 200 and result['effect']['state'] != 'blocked'
+    assert result['cash_flow']['source'] == (source or 'manual')
+    assert result['cash_flow']['updated_at_utc'].endswith('Z')
+    if target_currency != 'CNY':
+        facts = CompletedCashFlowFacts.require(storage.get_raw_cash_flows(record_id=rid)[0])
+        fx = env['op_store'].latest_fx_confirmation(rid)
+        assert fx['source_hash'] == cash_flow_generated_fingerprint(facts)
+        assert {'confirmed_at', 'run_id', 'hostname', 'local_username', 'actor'} <= fx['confirmation'].keys()
+
+
+def test_r2_archived_effects_are_readonly_and_cross_account_stays_404(tmp_path, monkeypatch):
+    from src.web.repository import WebRepository
+    from dataclasses import replace
+    from tests.test_web_security import _make_settings
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    created = api.create_cash_flow(account='lx', broker='中金财富', flow_date='2026-07-26', amount='100', currency='CNY', client_request_id='archive-record', dry_run=False, confirm=True)
+    eid = created['effect']['effect_id']
+    preview = api.preview_effect(eid, expected_account='lx', external_action='apply_delta')
+    before = env['eff_store'].get_effect(eid)
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("UPDATE accounts SET status='archived' WHERE account_id='lx'")
+    seq = storage.get_write_seq()
+    for account, code in [('sy', 'EFFECT_NOT_FOUND'), ('lx', 'ACCOUNT_ARCHIVED'), (None, 'ACCOUNT_ARCHIVED')]:
+        for operation in ['preview', 'confirm']:
+            with pytest.raises(CashFlowApiError) as error:
+                getattr(api, operation+'_effect')(eid, expected_account=account, external_action='apply_delta',
+                    **({'preview_hash': preview['preview_hash'], 'confirm': True} if operation == 'confirm' else {}))
+            assert error.value.code == code
+    assert env['eff_store'].get_effect(eid) == before and storage.get_write_seq() == seq
+    settings = replace(_make_settings(tmp_path, visible_accounts=('lx',), default_account='lx'),
+                       sqlite_db_path=env['data_dir']/'portfolio.sqlite3', effects_db_path=env['data_dir']/'cash_flow_effects.sqlite3')
+    data = WebRepository(settings).read('cash_flows', 'lx')
+    assert not data['items'][0]['can_confirm_effect']
+    assert not data['pending_effects'][0]['can_confirm_effect']
+
+
+def test_r2_delete_unscanned_and_stale_discovery(tmp_path, monkeypatch):
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    original = env['eff_service'].scan
+    def unavailable():
+        raise OSError('offline')
+    monkeypatch.setattr(env['eff_service'], 'scan', unavailable)
+    created = api.create_cash_flow(account='lx', broker='中金财富', flow_date='2026-07-26', amount='100', currency='CNY', client_request_id='unscanned-record', dry_run=False, confirm=True)
+    assert created['status_code'] == 202
+    def version(rid):
+        with storage.connection_manager.read_connection() as conn:
+            return conn.execute('SELECT updated_at_utc FROM cash_flow WHERE record_id=?', (rid,)).fetchone()[0]
+    monkeypatch.setattr(env['eff_service'], 'scan', original)
+    result = api.delete_cash_flow(created['record_id'], account='lx', expected_updated_at_utc=version(created['record_id']), confirm=True)
+    assert result['status_code'] == 200 and result['effect'] is None
+    created = api.create_cash_flow(account='lx', broker='中金财富', flow_date='2026-07-26', amount='100', currency='CNY', client_request_id='discovered-record', dry_run=False, confirm=True)
+    monkeypatch.setattr(env['eff_service'], 'scan', lambda: {})
+    result = api.delete_cash_flow(created['record_id'], account='lx', expected_updated_at_utc=version(created['record_id']), confirm=True)
+    assert result['status_code'] == 202  # existing effect was not advanced to a deletion version
+
+
+def test_r2_mutation_uses_transaction_connection(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, manager = env['api'], env['storage'].connection_manager
+    created = api.create_cash_flow(account='lx', broker='中金财富', flow_date='2026-07-26', amount='100', currency='CNY', client_request_id='connection-record', dry_run=False, confirm=True)
+    with manager.read_connection() as conn:
+        version = conn.execute('SELECT updated_at_utc FROM cash_flow WHERE record_id=?', (created['record_id'],)).fetchone()[0]
+    original_write, original_read = manager.write_transaction, manager.read_connection
+    writing = [False]
+    @contextmanager
+    def write():
+        with original_write() as conn:
+            writing[0] = True
+            try:
+                yield conn
+            finally:
+                writing[0] = False
+    @contextmanager
+    def read():
+        assert not writing[0], 'nested portfolio connection during mutation'
+        with original_read() as conn:
+            yield conn
+    monkeypatch.setattr(manager, 'write_transaction', write)
+    monkeypatch.setattr(manager, 'read_connection', read)
+    api.update_cash_flow(created['record_id'], account='lx', expected_updated_at_utc=version, broker='中金财富', flow_date='2026-07-26', amount='101', currency='CNY')
+
+
+def test_r2_unchanged_fx_evidence_is_reused(tmp_path, monkeypatch):
+    env = _isolated_env(tmp_path, monkeypatch)
+    api, storage = env['api'], env['storage']
+    fields = dict(broker='中金财富', flow_date='2026-07-26', amount='100', currency='USD', exchange_rate='7', rate_date='2026-07-26', rate_source='offline', exchange_rate_evidence_type='manual_supplement')
+    created = api.create_cash_flow(account='lx', **fields, client_request_id='fx-reuse', dry_run=False, confirm=True)
+    rid = created['record_id']
+    confirmation = env['op_store'].latest_fx_confirmation(rid)
+    with storage.connection_manager.read_connection() as conn:
+        version = conn.execute('SELECT updated_at_utc FROM cash_flow WHERE record_id=?', (rid,)).fetchone()[0]
+    result = api.update_cash_flow(rid, account='lx', expected_updated_at_utc=version, remark='remark only', **fields)
+    assert result['status_code'] == 200
+    assert env['op_store'].latest_fx_confirmation(rid)['confirmation_id'] == confirmation['confirmation_id']

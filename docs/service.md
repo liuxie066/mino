@@ -520,3 +520,51 @@ opens in a right drawer; mobile holdings retain a horizontally scrollable table.
 Working-day gaps remain explicitly unverified because the database contains no
 holiday-calendar proof. During a SQLite cutover window the Web process must be
 stopped along with all other live database readers.
+
+### Mino Web cash-flow writes
+
+Mino keeps every business GET on short-lived SQLite `mode=ro` connections, even while
+8765 is unavailable or backup quiesce is active. `web.api_base_url` (environment:
+`PM_WEB_API_BASE_URL`, default `http://127.0.0.1:8765`) must specify a numeric
+loopback HTTP address with an explicit port different from the Web port. The
+stdlib transport ignores environment proxies, never follows redirects and uses
+3-second connect / 15-second socket timeouts.
+
+Authenticated `POST /api/accounts/{account}/cash-flows`, `PATCH` / `DELETE` on
+`/{record_id}`, and `POST /effects/{effect_id}/preview` / `confirm` forward only to
+loopback `/internal/web/v1/accounts/{account_id}/cash-flows` routes. These internal
+routes are excluded from OpenAPI and retain loopback admission and backup-quiesce
+protection. Web applies peer, Host, session, Origin/JSON/64-KiB/CSRF and account
+visibility checks before forwarding; account mismatches are 404. Decimal values
+must be strings. Create requires `client_request_id`; edit/delete require the
+last read `expected_updated_at_utc`; delete and effect confirmation require
+literal `confirm: true`. Actor is `mino_web:<sanitized username>`.
+
+Edits and deletions use host-quiesce → account → cash-flow-record locks and one
+main-DB transaction for the ledger, audit and write sequence. Foreign edits
+append FX evidence for the new fingerprint. After unlocking, scanning creates
+a new effect; it does not recalculate NAV or silently change cash holdings.
+`202 pending_scan` means the ledger was saved but discovery needs the next scan.
+The cash-flow GET includes `known_brokers`, row versions/modification flags and
+account-wide `pending_effects`, including physically deleted records. The UI
+retains these deletion checks after refresh, previews cash impact and requires
+explicit confirmation (manual `apply_delta` / `already_reflected`, historical
+record-only, or Futu posting evidence). Scheduled and inflight effects cannot be
+confirmed. Cash preview failures keep the form open. Manual holdings are outside
+this phase.
+
+
+Cash-effect preview/confirmation rejects archived accounts, including legacy callers;
+cross-account IDs still return 404 before account-state checks. The read-only ledger
+projects `requires_external_action`, `requires_futu_posting` and `operation_legs`
+from the same pure history/operation rules as the writer. Mixed Futu/manual
+corrections require both inputs; the dialog displays both legs and refreshes the
+overview/holdings snapshot-update notices after confirmation. Business failures
+use controlled codes for stale previews, negative cash and missing preceding final
+NAV rather than backend-unavailable errors. Imported cash-flow edits preserve a
+nonempty source (missing sources become `manual`) consistently in storage and FX
+fingerprints. Unchanged FX evidence is reused; changed evidence is re-signed with
+full operator context. Successfully deleting a never-discovered row requires no
+delete effect. Linux installation validates `PM_WEB_API_BASE_URL` from its target
+environment file; a YAML null value uses the default, while an explicitly empty
+environment override fails closed.

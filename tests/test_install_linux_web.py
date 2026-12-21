@@ -411,3 +411,13 @@ def test_installer_read_text_always_explicit_utf8():
     assert calls
     assert all(any(kw.arg == 'encoding' and isinstance(kw.value, ast.Constant)
                    and kw.value.value == 'utf-8' for kw in call.keywords) for call in calls)
+
+
+def test_r2_api_base_url_environment_preflight(installation):
+    _, paths, _, _ = installation
+    paths.env_file.write_text('PM_WEB_PORT=8765\nPM_WEB_API_BASE_URL=http://127.0.0.1:8766\n')
+    settings, configured = install._load_install_web_settings(paths)
+    assert configured and settings.api_base_url == 'http://127.0.0.1:8766' and settings.port == 8765
+    paths.env_file.write_text('PM_WEB_API_BASE_URL=http://example.com:8765\n')
+    with pytest.raises(ValueError):
+        install._load_install_web_settings(paths)

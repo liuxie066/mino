@@ -501,6 +501,8 @@ def create_app(
     app.state.agent_name_service = agent_name_service
     app.include_router(router)
     app.include_router(lynx_router)
+    from src.service.web_internal_http import router as web_internal_router
+    app.include_router(web_internal_router)
     app.add_exception_handler(AgentNameError, error_response)
 
     @app.exception_handler(LynxAuthError)

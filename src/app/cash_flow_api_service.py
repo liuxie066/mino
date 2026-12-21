@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Optional
 import uuid
 
 from src.app.cash_flow_effect_service import (
+    _PROTECTED_INFLIGHT_STATES,
     CashFlowEffectConflictError,
     CashFlowEffectService,
 )
@@ -259,7 +260,7 @@ class CashFlowApiService:
         with self.storage.connection_manager.read_connection() as conn:
             return self._account_brokers_in_conn(conn, account_id)
 
-    def _require_active_account(self, account_id: str) -> dict[str, Any]:
+    def _require_active_account(self, account_id: str, *, conn=None) -> dict[str, Any]:
         cleaned = str(account_id or "").strip()
         if not cleaned or cleaned != str(account_id):
             raise CashFlowApiError(
@@ -268,7 +269,8 @@ class CashFlowApiService:
                 status_code=422,
                 details={"field": "account"},
             )
-        row = self.storage.accounts.get_account(cleaned)
+        row = (conn.execute("SELECT * FROM accounts WHERE account_id=?", (cleaned,)).fetchone()
+               if conn is not None else self.storage.accounts.get_account(cleaned))
         if row is None:
             raise CashFlowApiError(
                 f"account not found: {cleaned}",
@@ -276,7 +278,7 @@ class CashFlowApiService:
                 status_code=404,
                 details={"account": cleaned},
             )
-        if row["status"] == "archived":
+        if row["status"] != "active":
             raise CashFlowApiError(
                 f"archived account cannot accept cash-flow writes: {cleaned}",
                 code="ACCOUNT_ARCHIVED",
@@ -298,8 +300,10 @@ class CashFlowApiService:
         rate_date: Optional[str | date],
         rate_source: Optional[str],
         exchange_rate_evidence_type: Optional[str],
+        source: str = "manual",
+        conn=None,
     ) -> dict[str, Any]:
-        self._require_active_account(account)
+        self._require_active_account(account, conn=conn)
         parsed_date = _parse_strict_date(flow_date, field_name="flow_date")
         resolved_currency = str(currency or "").strip().upper()
         if resolved_currency not in _SUPPORTED_CURRENCIES:
@@ -327,7 +331,7 @@ class CashFlowApiService:
             )
 
         manages_cash = bool(self.evidence_store.manages_cash(account))
-        existing_brokers = self._account_brokers(account)
+        existing_brokers = self._account_brokers_in_conn(conn, account) if conn is not None else self._account_brokers(account)
         broker_decision = evaluate_cash_flow_broker_policy(
             raw_broker=broker,
             manages_cash=manages_cash,
@@ -421,7 +425,7 @@ class CashFlowApiService:
                     "exchange_rate": resolved_rate,
                     "cny_amount": resolved_cny,
                     "dedup_key": expected_dedup_key,
-                    "source": "manual",
+                    "source": source,
                     "remark": cleaned_remark,
                 },
                 source="application-write",
@@ -441,6 +445,7 @@ class CashFlowApiService:
             "dedup_key": expected_dedup_key,
             "remark": cleaned_remark,
             "fx_evidence": fx_evidence,
+            **({"source": source} if source != "manual" else {}),
         })
         return {
             "account": account,
@@ -877,6 +882,123 @@ class CashFlowApiService:
             **({"write_seq": write_seq} if write_seq is not None else {}),
         }
 
+    def update_cash_flow(self, record_id: str, *, account: str,
+                         expected_updated_at_utc: str, actor: str = "mino_web",
+                         reason: str = "web_edit", **fields) -> Dict[str, Any]:
+        return self._mutate_cash_flow(record_id, account=account,
+                                     expected_updated_at_utc=expected_updated_at_utc,
+                                     actor=actor, reason=reason, fields=fields)
+
+    def delete_cash_flow(self, record_id: str, *, account: str,
+                         expected_updated_at_utc: str, confirm: bool = False,
+                         actor: str = "mino_web", reason: str = "web_delete") -> Dict[str, Any]:
+        if confirm is not True:
+            raise CashFlowApiError("confirmation required", code="CONFIRMATION_REQUIRED", status_code=400)
+        return self._mutate_cash_flow(record_id, account=account,
+                                     expected_updated_at_utc=expected_updated_at_utc,
+                                     actor=actor, reason=reason, fields=None)
+
+    def _mutate_cash_flow(self, record_id, *, account, expected_updated_at_utc,
+                          actor, reason, fields):
+        self._require_sqlite_storage()
+        q_dir = self._quiesce_data_dir()
+        effect_svc = self._get_effect_service()
+        with host_quiesce_shared(data_dir=q_dir), process_lock(
+            account_lock_key(account), data_dir=q_dir
+        ), process_lock(cash_flow_record_lock_key(record_id), data_dir=q_dir):
+            with self.storage.connection_manager.write_transaction() as conn:
+                row = conn.execute("SELECT * FROM cash_flow WHERE record_id=?", (record_id,)).fetchone()
+                if row is None or row["account"] != account:
+                    raise CashFlowApiError("not found", code="CASH_FLOW_NOT_FOUND", status_code=404)
+                before = dict(row)
+                self._require_active_account(account, conn=conn)
+                if not expected_updated_at_utc or row["updated_at_utc"] != expected_updated_at_utc:
+                    raise CashFlowApiError("version conflict", code="CASH_FLOW_VERSION_CONFLICT", status_code=409)
+                prior_effect = latest = effect_svc.store.get_latest_for_record(record_id, effect_kind="cash_flow")
+                if latest and latest["state"] in _PROTECTED_INFLIGHT_STATES:
+                    raise CashFlowApiError("effect in progress", code="EFFECT_APPLYING_IN_PROGRESS", status_code=409)
+                now = utc_now_iso()
+                if fields is None:
+                    conn.execute("DELETE FROM cash_flow WHERE record_id=? AND updated_at_utc=?",
+                                 (record_id, expected_updated_at_utc))
+                    after = None
+                else:
+                    resolved_source = str(before.get("source") or "").strip() or "manual"
+                    prepared = self._prepare_create_request(account=account, source=resolved_source, conn=conn, **{
+                        key: fields.get(key) for key in (
+                            "broker", "flow_date", "amount", "currency", "remark", "exchange_rate",
+                            "rate_date", "rate_source", "exchange_rate_evidence_type")})
+                    _, candidates = self._inspect_step_a_candidates(
+                        conn, account=account, flow_date_iso=prepared["flow_date"].isoformat(),
+                        currency=prepared["currency"], expected_dedup_key=prepared["expected_dedup_key"],
+                        client_request_id=None)
+                    self._evaluate_step_a_conflict(
+                        by_req_id=None, matched_rows=[r for r in candidates if r["record_id"] != record_id],
+                        expected_dedup_key=prepared["expected_dedup_key"],
+                        request_digest=prepared["request_digest"], client_request_id=None)
+                    changes = {
+                        "flow_date": prepared["flow_date"].isoformat(), "broker": prepared["canonical_broker"],
+                        "amount": canonical_decimal_text(prepared["amount"], field_name="amount"),
+                        "currency": prepared["currency"], "flow_type": prepared["flow_type"],
+                        "exchange_rate": canonical_holding_number(prepared["exchange_rate"]),
+                        "cny_amount": canonical_holding_number(prepared["cny_amount"]),
+                        "dedup_key": prepared["expected_dedup_key"], "remark": prepared["remark"],
+                        "updated_at_utc": now, "source": resolved_source,
+                        # An edited request must never replay as the original create payload.
+                        "request_digest": prepared["request_digest"],
+                    }
+                    conn.execute("UPDATE cash_flow SET " + ",".join(k+"=?" for k in changes)
+                                 + " WHERE record_id=? AND updated_at_utc=?",
+                                 (*changes.values(), record_id, expected_updated_at_utc))
+                    after = {**before, **changes}
+                record_audit_log_in_tx(conn, entity_type="cash_flow", record_id=record_id,
+                                       account=account, action="delete" if fields is None else "update",
+                                       actor=actor, before=before, after=after, reason=reason, created_at_utc=now)
+                write_seq = bump_write_seq(conn)
+            if fields is not None and prepared["currency"] != "CNY":
+                live = CompletedCashFlowFacts.require(self.storage.get_raw_cash_flows(record_id=record_id)[0])
+                if cash_flow_generated_fingerprint(live) != prepared["request_fingerprint"]:
+                    raise CashFlowApiError("row drifted", code="CASH_FLOW_ROW_DRIFTED", status_code=409)
+                ev = prepared["fx_evidence"]
+                op_store = self._get_operation_store()
+                evidence = dict(
+                    source_hash=prepared["request_fingerprint"],
+                    exchange_rate=canonical_holding_number(live.exchange_rate),
+                    exchange_rate_date=ev["exchange_rate_date"],
+                    exchange_rate_source=ev["exchange_rate_source"],
+                    exchange_rate_evidence_type=ev["exchange_rate_evidence_type"],
+                    cny_amount=canonical_holding_number(live.cny_amount))
+                previous_fx = op_store.latest_fx_confirmation(record_id)
+                arguments = dict(confirmation_id=uuid.uuid4().hex, record_id=record_id, **evidence,
+                                 confirmation={**CashFlowEffectService._operator_context(), "actor": actor})
+                if previous_fx and all(str(previous_fx.get(k)) == str(v) for k, v in evidence.items()):
+                    op_store.record_fx_confirmation_if_absent_or_matching(
+                        **arguments, row={"record_id": record_id, "flow_date": live.flow_date.isoformat(),
+                                          "generated_fingerprint": prepared["request_fingerprint"],
+                                          "exchange_rate": evidence["exchange_rate"], "cny_amount": evidence["cny_amount"]})
+                else:
+                    # Explicit edits re-sign changed facts/evidence; retain the old audit binding.
+                    op_store.record_fx_confirmation(**arguments)
+
+        try:
+            effect_svc.scan()
+            latest = effect_svc.store.get_latest_for_record(record_id, effect_kind="cash_flow")
+            discovered = (prior_effect is None or bool(latest and (latest.get("source") or {}).get("deleted"))) if fields is None else latest is not None
+        except Exception:
+            latest, discovered = None, False
+        return {"success": True, "status_code": 200 if discovered else 202,
+                "record_id": record_id, "deleted": fields is None, "cash_flow": after,
+                "write_seq": write_seq, "effect": latest,
+                "discovery_status": "discovered" if discovered else "pending_scan"}
+
+    def _assert_effect_account(self, effect_id, expected_account):
+        effect = self._get_effect_service().store.get_effect(effect_id)
+        if not effect or (expected_account is not None and (
+            effect.get("account") != expected_account or effect.get("effect_kind") != "cash_flow"
+        )):
+            raise CashFlowApiError("not found", code="EFFECT_NOT_FOUND", status_code=404)
+        self._require_active_account(effect["account"])
+
     # ========== Explicit FX Confirmation (POST /cash-flows/{record_id}/fx-confirm) ==========
 
     def confirm_fx(
@@ -1222,10 +1344,12 @@ class CashFlowApiService:
         self,
         effect_id: str,
         *,
+        expected_account: Optional[str] = None,
         external_action: Optional[str] = None,
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
+        self._assert_effect_account(effect_id, expected_account)
         effect_svc = self._get_effect_service()
         return effect_svc.preview(
             effect_id,
@@ -1241,11 +1365,13 @@ class CashFlowApiService:
         *,
         preview_hash: str,
         confirm: bool = False,
+        expected_account: Optional[str] = None,
         external_action: Optional[str] = None,
         historical_apply: bool = False,
         run_id: Optional[str] = None,
         futu_posting: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
+        self._assert_effect_account(effect_id, expected_account)
         if not confirm:
             raise CashFlowApiError(
                 "confirming a cash-flow effect requires explicit confirm=True",
