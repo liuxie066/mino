@@ -424,6 +424,16 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
                     })()
                 """)
 
+                assert await eval_js("""
+                    (() => {
+                        const eye = document.querySelector('#toggle-pw [data-icon="eye"]');
+                        const mask = eye.querySelector('mask');
+                        return eye.getBoundingClientRect().width === 16
+                            && eye.querySelector('g').getAttribute('mask') === 'url(#' + mask.id + ')'
+                            && getComputedStyle(mask.querySelector('.eye-mask-cut')).strokeDashoffset === '0px';
+                    })()
+                """)
+
                 # 2. Password show/hide toggle
                 toggled = await eval_js(
                     "(() => { const btn = document.getElementById('toggle-pw'); const inp = document.getElementById('password'); "
@@ -477,7 +487,8 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
                         const buttons = document.querySelectorAll('#account-menu-btn');
                         const aligned = [...buttons].every(b =>
                             b.getBoundingClientRect().top === buttons[0].getBoundingClientRect().top);
-                        const fits = document.documentElement.scrollWidth <= innerWidth;
+                        const fits = document.documentElement.scrollWidth <= innerWidth
+                            && user.scrollWidth > user.clientWidth && getComputedStyle(user).textOverflow === 'ellipsis';
                         user.textContent = original;
                         return aligned && fits;
                     })()
