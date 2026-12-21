@@ -12,12 +12,13 @@ from src.domain.holding_mutations import HoldingMutationConflictError
 router = APIRouter(prefix='/internal/web/v1', include_in_schema=False)
 
 
-def _call(request, operation, *, effect_operation=False):
+def _call(request, operation, *, effect_operation=False, holding_operation=False):
     try:
-        result = operation(request.app.state.portfolio_service.cash_flow_api_service())
+        service = request.app.state.portfolio_service
+        result = operation(service.manual_holding_service() if holding_operation else service.cash_flow_api_service())
         safe = {k: v for k, v in result.items() if k in {
             'success', 'status_code', 'record_id', 'replayed', 'deleted', 'cash_flow',
-            'discovery_status', 'preview_hash', 'mode', 'target_source', 'before', 'targets', 'target_rows'}}
+            'holding', 'after', 'write_seq', 'discovery_status', 'preview_hash', 'mode', 'target_source', 'before', 'targets', 'target_rows'}}
         if result.get('effect'):
             safe['latest_effect'] = {k: result['effect'].get(k) for k in ('effect_id', 'version', 'state', 'mode')}
         return JSONResponse(jsonable_encoder(safe), status_code=result.get('status_code', 200))
@@ -79,3 +80,23 @@ def preview(request: Request, account_id: str, effect_id: str, payload: dict):
 @router.post('/accounts/{account_id}/cash-flows/effects/{effect_id}/confirm')
 def confirm(request: Request, account_id: str, effect_id: str, payload: dict):
     return _call(request, lambda svc: {'success': True, **svc.confirm_effect(effect_id, expected_account=account_id, **payload)}, effect_operation=True)
+
+
+@router.post('/accounts/{account_id}/holdings')
+def holding_create(request: Request, account_id: str, payload: dict):
+    def operation(svc):
+        svc._reject_reserved_web_asset(payload.get('asset_id'))
+        return {**svc.create_holding(account_id=account_id, **payload, dry_run=False, confirm=True, actor=_actor(request)), 'status_code': 201}
+    return _call(request, operation, holding_operation=True)
+
+
+@router.patch('/accounts/{account_id}/holdings/{record_id}')
+def holding_update(request: Request, account_id: str, record_id: str, payload: dict):
+    return _call(request, lambda svc: svc.update_holding(record_id, expected_account=account_id,
+                 **payload, dry_run=False, confirm=True, actor=_actor(request)), holding_operation=True)
+
+
+@router.delete('/accounts/{account_id}/holdings/{record_id}')
+def holding_delete(request: Request, account_id: str, record_id: str, payload: dict):
+    return _call(request, lambda svc: svc.delete_holding(record_id, expected_account=account_id,
+                 **payload, actor=_actor(request)), holding_operation=True)

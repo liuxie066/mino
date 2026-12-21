@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 def test_workspace_static_contract():
     static_scan()
     html=(ROOT/'src/web/templates/index.html').read_text()
-    assert html.count('<th>')==29  # holdings 8 + cash 8 + history 13
+    assert html.count('<th>')==37  # holdings 8 + manual 8 + cash 8 + history 13
     assert '>CAGR<' not in html  # generated from the client registry
     js=(ROOT/'src/web/static/site.js').read_text()
     assert "['CAGR','cagr_pct'" in js
@@ -223,4 +223,94 @@ def test_cash_write_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
         await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
         await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
         assert all(value >= 5 for _, _, value in contrast_results), contrast_results
+    harness.run_chrome_flow(tmp_path/'chrome', flow, expected_network_statuses=(401, 503))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_manual_holding_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
+    from dataclasses import replace
+    import tests.test_web_login_ui as harness
+    from tests.test_web_write_integration import seed_manual_fixture
+    from src.web.auth import AuthStore
+    from src.web.app import create_app
+    env, client, _, _, processes = live_pair
+    seed_manual_fixture(env)
+    with env['storage'].connection_manager.write_transaction() as conn:
+        conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,asset_class,created_at_utc,updated_at_utc) VALUES ('legacy-region','lx','中金财富','OLD','旧区域','a_stock','1','CNY','manual',1,'A股','2026-07-25T08:00:00Z','2026-07-25T08:00:00Z')")
+        conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES ('unknown-broker','lx','其他','UNKNOWN','待核实券商','a_stock','1','CNY','manual',1,'2026-07-25T08:00:00Z','2026-07-25T08:00:00Z')")
+    def make_app(_tmp_path, *, port):
+        settings = replace(env['settings'], port=port)
+        auth = AuthStore(settings.auth_db_path, session_ttl_seconds=43200)
+        return settings, auth, create_app(settings, auth)
+    monkeypatch.setattr(harness, '_make_app', make_app)
+    output = Path(os.environ.get('PM_WEB_SCREENSHOT_DIR', str(tmp_path/'screenshots')))
+    output.mkdir(parents=True, exist_ok=True)
+    async def flow(send, evaluate, wait):
+        for label, width, height, mobile in [('desktop', 1440, 900, False), ('mobile', 390, 844, True)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
+            for theme in ('light', 'dark'):
+                async def shot(name):
+                    assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+                    data = await send('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': False})
+                    (output/f'{label}-{theme}-holding-{name}.png').write_bytes(base64.b64decode(data['data']))
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=holdings]').click();document.getElementById('holding-manual-tab').click()")
+                await wait("document.querySelector('#manual-holdings-table tbody').textContent.includes('富途股票')")
+                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('富途股票')).querySelectorAll('button').length") == 0
+                assert await evaluate("getComputedStyle(document.querySelector('.zero-toggle')).flexDirection") == 'row'
+                assert await evaluate("(()=>{const a=getComputedStyle(document.getElementById('holding-manual-tab')),b=getComputedStyle(document.getElementById('holding-snapshot-tab'));return a.backgroundColor!==b.backgroundColor && a.borderColor!==b.borderColor})()")
+                assert await evaluate("(()=>{const n=document.getElementById('holdings-update'),hidden=n.hidden;n.hidden=true;const gap=document.querySelector('#holding-manual-panel .toolbar').getBoundingClientRect().top-document.querySelector('.holding-mode-tabs').getBoundingClientRect().bottom;n.hidden=hidden;return gap>=8})()")
+                assert await evaluate("(()=>{const badge=document.querySelector('.readonly-badge'),s=getComputedStyle(badge);return s.backgroundColor!=='rgba(0, 0, 0, 0)' && s.backgroundColor!==getComputedStyle(badge.closest('.business-card')).backgroundColor && s.borderTopWidth==='1px'})()")
+                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).textContent.includes('券商待核实 · 只读')")
+                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).querySelectorAll('button').length") == 0
+                await shot('list')
+                if label == 'desktop' and theme == 'light':
+                    await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('旧区域')).querySelector('button').click()")
+                    assert await evaluate("document.getElementById('holding-asset-class').value") == 'A股'
+                    assert await evaluate("document.getElementById('holding-drawer-notice').textContent.includes('旧值')")
+                    await evaluate("document.getElementById('holding-quantity').value='2';document.getElementById('holding-form').requestSubmit()")
+                    await wait("!document.getElementById('holding-drawer').open")
+                    assert next(r for r in client.get('/api/accounts/lx/manual-holdings').json()['items'] if r['record_id'] == 'legacy-region')['asset_class'] == 'A股'
+                await evaluate("document.getElementById('holding-add-btn').click();document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-asset-id').value='UITEST';document.getElementById('holding-asset-name').value='UI手工测试';document.getElementById('holding-quantity').value='2'")
+                await evaluate("document.getElementById('holding-broker').value='（Ｆｕｔｕ）';document.getElementById('holding-broker').dispatchEvent(new Event('input'))")
+                assert not await evaluate("document.getElementById('holding-broker').checkValidity()")
+                await evaluate("document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-broker').dispatchEvent(new Event('input'));document.getElementById('holding-asset-type').value='option';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
+                assert not await evaluate("document.getElementById('holding-multiplier-field').hidden")
+                await evaluate("document.getElementById('holding-asset-type').value='cash';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
+                assert not await evaluate("document.getElementById('holding-cash-note').hidden")
+                await evaluate("document.getElementById('holding-asset-type').value='a_stock';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
+                assert await evaluate("Array.from(document.getElementById('holding-asset-class').options).map(o=>o.value)") == ['', '中国资产', '美国资产', '港股资产', '现金', '另类资产']
+                await evaluate("document.getElementById('holding-asset-class').value='中国资产'")
+                expected = 44 if mobile else 40
+                assert await evaluate("document.getElementById('holding-save').offsetHeight") == expected
+                assert await evaluate("document.getElementById('holding-add-btn').offsetHeight") == expected
+                await shot('create')
+                await evaluate("document.getElementById('holding-form').requestSubmit()")
+                await wait("!document.getElementById('holding-drawer').open && document.getElementById('manual-holdings-table').textContent.includes('UI手工测试')")
+                await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelector('button').click()")
+                assert await evaluate("document.getElementById('holding-asset-id').readOnly")
+                await evaluate("document.getElementById('holding-quantity').value='3';document.getElementById('holding-form').requestSubmit()")
+                await wait("!document.getElementById('holding-drawer').open")
+                assert await evaluate("!document.getElementById('holdings-update').hidden && !document.getElementById('overview-update').hidden")
+                await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelectorAll('button')[1].click()")
+                assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('数量设为 0')")
+                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected
+                contrast = await evaluate(r"""(()=>{const c=getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor.match(/\d+/g).slice(0,3).map(Number).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return 1.05/(.2126*c[0]+.7152*c[1]+.0722*c[2]+.05)})()""")
+                assert contrast >= 5
+                await shot('delete')
+                await evaluate("document.getElementById('cash-delete-submit').click()")
+                await wait("!document.getElementById('delete-confirm-dialog').open && !document.getElementById('manual-holdings-table').textContent.includes('UI手工测试')")
+        processes[0].terminate()
+        processes[0].join(5)
+        assert client.get('/api/accounts/lx/manual-holdings').status_code == 200
+        await evaluate("document.getElementById('holding-add-btn').click();document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-asset-id').value='DRAFT';document.getElementById('holding-asset-name').value='保留草稿';document.getElementById('holding-quantity').value='15';document.getElementById('holding-form').requestSubmit()")
+        await wait("document.getElementById('holding-drawer-notice').textContent.includes('暂不可用')")
+        assert await evaluate("document.getElementById('holding-quantity').value") == '15'
+        assert await evaluate("getComputedStyle(document.getElementById('holding-drawer-notice')).color===getComputedStyle(document.getElementById('cash-drawer-notice')).color")
+        await evaluate("document.getElementById('holding-drawer-notice').scrollIntoView({block:'center'})")
+        assert await evaluate("(()=>{const r=document.getElementById('holding-drawer-notice').getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight})()")
+        await shot('backend-offline')
+        await evaluate("document.querySelector('[data-close=holding-drawer]').click()")
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
     harness.run_chrome_flow(tmp_path/'chrome', flow, expected_network_statuses=(401, 503))

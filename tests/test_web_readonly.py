@@ -233,3 +233,94 @@ def test_r3_bad_effect_is_isolated_from_normal_pending_rows(tmp_path):
         assert good['operation_legs'] == [{'broker': 'broker_a', 'currency': 'CNY', 'delta': '100'}]
         assert rows['acct_primary1']['latest_effect'] == good and rows['acct_primary1']['can_confirm_effect']
         assert rows['acct_primary0']['latest_effect'] == bad and not rows['acct_primary0']['can_confirm_effect']
+
+
+def test_manual_holdings_bad_rows_readonly_and_writer_independent(tmp_path, monkeypatch):
+    from tests.test_web_write_proxy import logged_client
+    from src.web.write_client import WriteClient
+    from src.web.repository import WebRepository
+    from tests.test_web_login_ui import _make_app
+    settings, _, _ = _make_app(tmp_path)
+    client, _ = logged_client(tmp_path/'client')
+    # The repository exercises damaged primary rows without parsing them as models.
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES ('bad-manual','acct_primary','中金财富','BAD','坏数值','a_stock','NaN','CNY','manual',1,'bad','bad')")
+        db.execute("UPDATE holdings SET tag_json='broken' WHERE record_id='bad-manual'")
+    monkeypatch.setattr(WriteClient, 'request', lambda *a: (_ for _ in ()).throw(AssertionError('writer touched')))
+    for value in ('NaN', 'Infinity', 'bad', None):
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            if value is not None:
+                db.execute("UPDATE holdings SET quantity=? WHERE record_id='bad-manual'", (value,))
+        data = WebRepository(settings).read('manual_holdings', 'acct_primary')
+        row = next(r for r in data['items'] if r['record_id'] == 'bad-manual')
+        assert row['quantity'] is None and row['tag'] == [] and row['updated_at_bj'] is None
+    assert client.get('/api/accounts/acct_primary/manual-holdings').status_code == 200
+    # Repeated projection is strictly read-only.
+    before = hashlib.sha256(settings.sqlite_db_path.read_bytes()).hexdigest()
+    WebRepository(settings).read('manual_holdings', 'acct_primary', include_zero=True)
+    assert hashlib.sha256(settings.sqlite_db_path.read_bytes()).hexdigest() == before
+
+
+def test_r2_unknown_broker_is_readonly_and_success_envelope(tmp_path):
+    from tests.test_web_login_ui import _make_app
+    from src.web.repository import WebRepository
+    settings, _, _ = _make_app(tmp_path)
+    for broker in ('其他', '手动', 'unknown', '待确认'):
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute('UPDATE holdings SET broker=?, data_source=? WHERE account=?', (broker, 'manual', 'acct_primary'))
+        data = WebRepository(settings).read('manual_holdings', 'acct_primary')
+        assert data['success'] is True and data['items']
+        assert all(not row['editable_by_manual'] and row['readonly_reason'] == ('RESERVED_FUTU_ASSET' if row['asset_id'] == 'CNY-FUTU-PENDING' else 'INVALID_BROKER_IDENTITY') for row in data['items'])
+
+
+def test_r2_post_snapshot_account_time_boundaries(tmp_path):
+    from tests.test_web_login_ui import _make_app
+    from src.web.repository import WebRepository
+    settings, _, _ = _make_app(tmp_path)
+    reference = '2026-12-18T00:15:02.123456Z'
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("UPDATE nav_history SET details_json=? WHERE account=? AND date='2026-12-18'",
+                   (json.dumps({'finality': {'valuation_as_of': '2026-12-18T08:15:02.123456'}}), 'acct_primary'))
+        db.execute("UPDATE holdings SET updated_at_utc='2026-12-18T00:00:00Z' WHERE account='acct_primary'")
+    for manual, detected in [(reference, False), ('2026-12-18T08:15:02.123456+08:00', False),
+                             ('2026-12-18T00:15:02.123457Z', True), ('2026-12-18T00:15:02.123455Z', False),
+                             ('2026-12-18T08:15:02.123457', False), ('broken', False), (None, False)]:
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE accounts SET manual_snapshot_at_utc=? WHERE account_id='acct_primary'", (manual,))
+        for action in ('overview', 'holdings'):
+            post = WebRepository(settings).read(action, 'acct_primary')['post_snapshot_holdings_update']
+            assert post['detected'] is detected, (action, manual, post)
+            assert post['snapshot_reference_at_utc'] == reference
+            assert bool(post['message']) is detected
+
+
+def test_r2_post_snapshot_deleted_rows_bad_times_and_reference_fallback(tmp_path):
+    from tests.test_web_login_ui import _make_app
+    from src.web.repository import WebRepository
+    settings, _, _ = _make_app(tmp_path)
+    manual = '2026-12-18T00:15:02.123457Z'
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        history = {t: db.execute('SELECT * FROM '+t).fetchall() for t in ('holdings_snapshot', 'nav_history')}
+        db.execute("UPDATE accounts SET manual_snapshot_at_utc=? WHERE account_id='acct_primary'", (manual,))
+        db.execute("UPDATE holdings SET updated_at_utc='broken' WHERE account='acct_primary'")
+    repo = WebRepository(settings)
+    for action in ('overview', 'holdings'):
+        post = repo.read(action, 'acct_primary')['post_snapshot_holdings_update']
+        assert post['detected'] is True and post['latest_holdings_updated_at_utc'] == manual
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+    for action in ('overview', 'holdings'):
+        post = repo.read(action, 'acct_primary')['post_snapshot_holdings_update']
+        assert post['detected'] is True and post['latest_holdings_updated_at_utc'] == manual
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        for table, rows in history.items():
+            assert db.execute('SELECT * FROM '+table).fetchall() == rows
+        db.execute("UPDATE nav_history SET details_json='{}', source_updated_at='2026-12-18 10:00:00', updated_at_utc='2026-12-18T00:15:02.123457Z' WHERE account='acct_primary'")
+    for action in ('overview', 'holdings'):
+        post = repo.read(action, 'acct_primary')['post_snapshot_holdings_update']
+        assert not post['detected'] and post['snapshot_reference_at_utc'] == manual
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("UPDATE nav_history SET updated_at_utc='bad', source_updated_at='bad' WHERE account='acct_primary'")
+    for action in ('overview', 'holdings'):
+        post = repo.read(action, 'acct_primary')['post_snapshot_holdings_update']
+        assert not post['detected'] and post['snapshot_reference_at_utc'] is None

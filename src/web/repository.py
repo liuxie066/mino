@@ -8,6 +8,8 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
+from src.domain.broker_policy import BrokerPolicyError, evaluate_manual_holding_broker_policy
+from src.domain.holding_values import holding_broker_scope, holding_decimal, canonical_holding_number
 from src.domain.cash_flow_effect_inputs import effect_inputs, managed_futu_posting_terminal
 from src.domain.quality_artifact import EXACT_COST_POLICY_VERSION, read_quality_artifact
 from .schemas import BEIJING, beijing, decimal_value as dec, number, reason, timestamp, utc
@@ -122,6 +124,50 @@ class WebRepository:
             result[prefix + '_bj'] = beijing(result[prefix + '_utc'])
         return result
 
+    def _manual_holdings(self, c, account, include_zero=False):
+        meta = self._meta(c, account)
+        items = []
+        brokers = set()
+        for row in objects(c, 'SELECT * FROM holdings WHERE account=? ORDER BY broker,asset_id,record_id', (account,)):
+            scope = holding_broker_scope(row.get('broker'))
+            if scope == 'non_futu':
+                brokers.add(row['broker'])
+            qty = holding_decimal(row.get('quantity'))
+            if not include_zero and qty is not None and qty == 0:
+                continue
+            blocked = ('ACCOUNT_ARCHIVED' if meta['status'] != 'active' else
+                       'RESERVED_FUTU_ASSET' if str(row.get('asset_id') or '').strip().upper() == 'CNY-FUTU-PENDING' else
+                       None)
+            if blocked is None:
+                try:
+                    evaluate_manual_holding_broker_policy(
+                        raw_broker=row.get('broker'), manages_cash=False, existing_brokers=(),
+                        existing_row_data_source=row.get('data_source'))
+                except BrokerPolicyError as exc:
+                    blocked = ('FUTU_SYNC' if row.get('data_source') == 'futu_sync' else
+                               'FUTU_BROKER_SCOPE' if exc.code == 'AMBIGUOUS_FUTU_BROKER_ALIAS' else exc.code)
+            fields = 'record_id broker asset_id asset_name asset_type currency asset_class industry data_source snapshot_as_of row_version contract_multiplier'.split()
+            item = {key: row.get(key) for key in fields}
+            for key in ('quantity', 'avg_cost'):
+                value = holding_decimal(row.get(key))
+                item[key] = canonical_holding_number(value) if value is not None else None
+            try:
+                tags = json.loads(row.get('tag_json') or '[]')
+            except (ValueError, TypeError):
+                tags = []
+            item.update(tag=[v for v in tags if isinstance(v, str)] if isinstance(tags, list) else [],
+                        updated_at_utc=timestamp(row.get('updated_at_utc')),
+                        updated_at_bj=beijing(row.get('updated_at_utc')),
+                        editable_by_manual=blocked is None, readonly_reason=blocked)
+            items.append(item)
+        for row in objects(c, 'SELECT DISTINCT broker FROM cash_flow WHERE account=?', (account,)):
+            if holding_broker_scope(row['broker']) == 'non_futu':
+                brokers.add(row['broker'])
+        return {'success': True, 'account': account, 'account_status': meta['status'],
+                'manual_snapshot_at_bj': meta['manual_snapshot_at_bj'],
+                'online_sync_at_bj': meta['online_sync_at_bj'],
+                'known_non_futu_brokers': sorted(brokers), 'items': items}
+
     def _sync(self, c, account):
         meta = self._meta(c, account)
         return {key: value for key, value in meta.items() if key.startswith(('online_sync', 'manual_snapshot'))} | {
@@ -220,12 +266,13 @@ class WebRepository:
 
     def _post_update(self, c, account, reference):
         times = [utc(r['updated_at_utc']) for r in objects(c, 'SELECT updated_at_utc FROM holdings WHERE account=?', (account,))]
+        times.extend(utc(r['manual_snapshot_at_utc']) for r in objects(c, 'SELECT manual_snapshot_at_utc FROM accounts WHERE account_id=?', (account,)))
         latest = max((t for t in times if t), default=None)
         detected = bool(latest and utc(reference) and latest > utc(reference))
         return {'detected': detected, 'holdings_changed_after_snapshot': detected,
                 'latest_holdings_updated_at_utc': timestamp(latest), 'latest_holdings_updated_at_bj': beijing(latest),
                 'snapshot_reference_at_utc': timestamp(reference), 'snapshot_reference_at_bj': beijing(reference),
-                'message': '持仓已有更新，当前仍展示已保存的快照。' if detected else None}
+                'message': '持仓已在快照后更新；此处展示已保存的最新快照。' if detected else None}
 
     def _snapshots(self, c, account):
         counts = Counter(r['as_of'] for r in objects(c, 'SELECT as_of FROM holdings_snapshot WHERE account=?', (account,)))
