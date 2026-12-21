@@ -75,6 +75,14 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             assert await evaluate("document.getElementById('holdings-context').textContent.includes('08:10')")
             assert await evaluate("getComputedStyle(document.getElementById('holdings-table')).display")=='table'
             await screenshot('holdings')
+            assert await evaluate("""(() => {
+                const button = document.querySelector('.group-total button');
+                const row = button.closest('tr').nextElementSibling;
+                button.click();
+                const folded = row.hidden && button.getAttribute('aria-expanded') === 'false';
+                button.click();
+                return folded && !row.hidden && button.getAttribute('aria-expanded') === 'true';
+            })()""")
             await evaluate("document.getElementById('holdings-mode-btn').click()")
             await wait("document.getElementById('holdings-table').textContent.includes('现金及货基（合并）')")
             assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].filter(r=>!r.classList.contains('group-total')).every(r=>r.cells[4].textContent==='—')")
@@ -100,6 +108,21 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             await evaluate("document.getElementById('workspace-theme-toggle').click();document.getElementById('account-menu-btn').click();document.querySelector('[data-view=overview]').click()")
             if mobile:
                 assert await evaluate("[...document.querySelectorAll('a,button,select,input')].filter(e=>e.getClientRects().length && !e.closest('dialog')).every(e=>e.getBoundingClientRect().height>=44)")
+        for width in (390, 320):
+            await send('Emulation.setDeviceMetricsOverride', {'width':width,'height':568,'deviceScaleFactor':1,'mobile':True})
+            assert await evaluate("""(() => {
+                const nav = document.getElementById('workspace-nav');
+                const toggle = document.getElementById('nav-toggle');
+                const buttons = [...nav.querySelectorAll('button')];
+                const fits = buttons.length === 3 && buttons.every(b =>
+                    b.offsetTop === buttons[0].offsetTop && b.offsetHeight === 44 &&
+                    b.scrollWidth <= b.clientWidth && getComputedStyle(b).paddingLeft === '12px' &&
+                    !!b.querySelector('svg').getClientRects().length === (innerWidth === 390));
+                toggle.click();
+                const closed = !nav.getClientRects().length;
+                toggle.click();
+                return fits && closed && nav.getClientRects().length === 1;
+            })()""")
         await send('Emulation.setTouchEmulationEnabled',{'enabled':False})
         await send('Emulation.setDeviceMetricsOverride',{'width':820,'height':900,'deviceScaleFactor':1,'mobile':False})
     run_chrome_flow(tmp_path,flow)

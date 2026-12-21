@@ -1,24 +1,31 @@
 {% extends "base.html" %}
+{% import "icons.html" as icon %}
 {% block title %}Mino · 个人投资工作台{% endblock %}
 {% block page_id %}workspace{% endblock %}
 {% block body %}
+  <template id="workspace-icons">
+    {{ icon.overview() }}{{ icon.holdings() }}{{ icon.cashflows() }}
+    {{ icon.chevron_right() }}{{ icon.chevron_down() }}{{ icon.arrow_right() }}
+    {{ icon.sync_lock() }}{{ icon.alert() }}
+  </template>
   <div class="mino-workspace">
     <aside class="sidebar">
       <a class="brand-inline" href="/" aria-label="Mino 总览"><span class="brand-mark brand-mark-sm" aria-hidden="true"></span><span class="brand-wordmark">Mino</span></a>
+      <button type="button" id="nav-toggle" aria-label="组合管理" aria-controls="workspace-nav" aria-expanded="true">{{ icon.menu() }}</button>
       <nav id="workspace-nav" aria-label="组合管理"><p class="nav-label">组合管理</p></nav>
       <div class="account-settings">
-        <button class="btn-secondary" id="account-menu-btn" aria-expanded="false" aria-controls="account-menu">账号设置 · <span id="current-username">{{ account_user }}</span></button>
+        <button class="btn-secondary" id="account-menu-btn" aria-expanded="false" aria-controls="account-menu">{{ icon.settings() }}账号设置 · <span id="current-username">{{ account_user }}</span></button>
         <div id="account-menu" class="account-menu" hidden>
           <p>登录账号 · {{ account_user }}</p>
-          <button id="workspace-theme-toggle">深色模式</button>
-          <button id="open-password-btn">修改密码</button>
-          <button id="logout-btn">退出登录</button>
+          <button id="workspace-theme-toggle" class="mino-auto-theme">{{ icon.theme() }}<span>深色模式</span></button>
+          <button id="open-password-btn">{{ icon.sync_lock() }}修改密码</button>
+          <button id="logout-btn">退出登录{{ icon.arrow_right() }}</button>
         </div>
       </div>
     </aside>
     <main class="business-main">
       <header class="portfolio-context">
-        <div><label for="investment-account">投资账户</label><select id="investment-account" aria-label="投资账户"></select></div>
+        <div><label for="investment-account">投资账户</label><span class="icon-field"><select id="investment-account" aria-label="投资账户"></select>{{ icon.chevron_down() }}</span></div>
         <div class="context-times"><span id="snapshot-time">快照时间 —</span><span id="sync-time">富途最近同步 —</span></div>
         <button class="quality-badge" id="quality-btn" aria-expanded="false" aria-controls="quality-popover">质量待核实</button>
         <section id="quality-popover" class="quality-popover" aria-label="数据质量" hidden></section>
@@ -30,7 +37,7 @@
         <p id="overview-update" class="subtle-notice" role="status" hidden></p>
         <div id="kpi-grid" class="kpi-grid"></div>
         <section class="business-card chart-card">
-          <div class="section-head"><h2>组合走势</h2><button class="btn-secondary" id="history-btn">历史明细</button></div>
+          <div class="section-head"><h2>组合走势</h2><button class="btn-secondary" id="history-btn">历史明细{{ icon.chevron_right() }}</button></div>
           <div class="chart-controls"><div id="chart-metrics" class="segmented" aria-label="走势指标"></div><div id="chart-ranges" class="segmented" aria-label="走势区间"></div></div>
           <p id="chart-readout" class="muted" aria-live="polite">—</p>
           <svg id="nav-chart" viewBox="0 0 900 260" role="img" aria-label="投资账户历史走势"></svg>
@@ -43,46 +50,43 @@
         <div class="toolbar holding-mode-tabs" role="tablist" aria-label="持仓模式"><button type="button" id="holding-snapshot-tab" class="btn-secondary" role="tab" aria-selected="true">持仓快照</button><button type="button" id="holding-manual-tab" class="btn-secondary" role="tab" aria-selected="false">手工持仓维护</button></div>
         <p id="holdings-update" class="subtle-notice" hidden></p>
         <div id="holding-snapshot-panel">
-        <div class="toolbar"><label>快照日期 <select id="snapshot-select"></select></label><button class="btn-secondary" id="latest-snapshot-btn">回到最新</button><button class="btn-secondary" id="holdings-mode-btn" aria-pressed="false">合并视图</button><label>类别 <select id="category-filter"><option value="">全部类别</option><option value="equity">股票</option><option value="fund">基金</option><option value="option">期权</option><option value="cash_and_mmf">现金及货基</option><option value="pending_asset">在途资产</option><option value="other">其他</option></select></label><label>搜索 <input id="holdings-search" type="search" placeholder="名称或代码"></label></div>
+        <div class="toolbar"><label>快照日期 <span class="icon-field"><select id="snapshot-select"></select>{{ icon.calendar() }}</span></label><button class="btn-secondary" id="latest-snapshot-btn">回到最新</button><button class="btn-secondary" id="holdings-mode-btn" aria-pressed="false">合并视图</button><label>类别 <span class="icon-field"><select id="category-filter"><option value="">全部类别</option><option value="equity">股票</option><option value="fund">基金</option><option value="option">期权</option><option value="cash_and_mmf">现金及货基</option><option value="pending_asset">在途资产</option><option value="other">其他</option></select>{{ icon.chevron_down() }}</span></label><label>搜索 <span class="icon-field"><input id="holdings-search" type="search" placeholder="名称或代码">{{ icon.search() }}</span></label></div>
         <p id="holdings-context" class="muted"></p><p id="historical-notice" class="subtle-notice" hidden></p>
         <div class="business-card table-scroll"><table id="holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>资产区域</th><th>数量</th><th>单价 / 币种</th><th>平均成本</th><th>市值 CNY</th><th>占比</th></tr></thead><tbody></tbody></table></div>
         </div>
         <div id="holding-manual-panel" hidden>
-          <div class="toolbar"><button type="button" id="holding-add-btn" class="btn-secondary">+ 新增手工持仓</button><label class="zero-toggle"><input type="checkbox" id="holding-include-zero">显示清零持仓</label></div>
+          <div class="toolbar"><button type="button" id="holding-add-btn" class="btn-secondary">{{ icon.plus() }}新增手工持仓</button><label class="zero-toggle"><input type="checkbox" id="holding-include-zero">显示清零持仓</label></div>
           <p id="manual-holdings-context" class="muted"></p><p id="manual-holdings-notice" role="alert" hidden></p>
           <datalist id="manual-broker-options"></datalist>
           <div class="business-card table-scroll"><table id="manual-holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>类型</th><th>数量</th><th>平均成本 / 币种</th><th>区域 / 更新时间</th><th>来源 / 状态</th><th>操作</th></tr></thead><tbody></tbody></table></div>
         </div>
       </section>
       <section id="cash-view" aria-labelledby="cash-title" hidden>
-        <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <select id="cash-year"></select></label><label>类型 <select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select></label><div class="toolbar-actions"><button type="button" class="btn-secondary" id="cash-add-deposit-btn">+ 记入金</button><button type="button" class="btn-secondary" id="cash-add-withdraw-btn">+ 记出金</button></div></div>
+        <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <span class="icon-field"><select id="cash-year"></select>{{ icon.calendar() }}</span></label><label>类型 <span class="icon-field"><select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select>{{ icon.chevron_down() }}</span></label><div class="toolbar-actions"><button type="button" class="btn-secondary" id="cash-add-deposit-btn">{{ icon.plus() }}记入金</button><button type="button" class="btn-secondary" id="cash-add-withdraw-btn">{{ icon.plus() }}记出金</button></div></div>
         <div id="cash-pending" class="business-card" hidden></div><datalist id="cash-broker-options"></datalist>
         <p id="cash-summary" class="muted"></p><div class="business-card table-scroll"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>类型</th><th>金额 / 币种</th><th>汇率</th><th>折合 CNY</th><th>说明</th><th>操作</th></tr></thead><tbody></tbody></table></div>
       </section>
     </main>
   </div>
   <dialog id="history-dialog" class="history-drawer" aria-labelledby="history-title">
-    <div class="section-head"><button id="history-close" class="btn-secondary">返回</button><h2 id="history-title">历史净值明细</h2></div>
+    <div class="section-head"><button id="history-close" class="btn-secondary">{{ icon.back() }}返回</button><h2 id="history-title">历史净值明细</h2></div>
     <p class="muted">缺值以 — 展示；点击日期可查看当日持仓快照。</p>
     <div class="table-scroll"><table id="history-table"><thead><tr><th>日期</th><th>总资产</th><th>单位净值</th><th>份额</th><th>当日盈亏</th><th>现金流</th><th>本月收益率</th><th>本月盈亏</th><th>今年收益率</th><th>今年盈亏</th><th>股票占比</th><th>现金占比</th><th>确认状态</th></tr></thead><tbody></tbody></table></div>
-    <button class="btn-secondary" id="history-expand">展开全部</button>
+    <button class="btn-secondary" id="history-expand">{{ icon.more() }}展开全部</button>
   </dialog>
 
   <dialog id="password-dialog" class="modal-dialog" aria-labelledby="pw-dialog-title" aria-describedby="pw-dialog-description">
     <div class="modal-head">
       <h2 class="modal-title" id="pw-dialog-title">修改密码</h2>
       <button type="button" class="modal-close-btn" id="pw-close-btn" aria-label="关闭修改密码对话框">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <line x1="18" y1="6" x2="6" y2="18"></line>
-          <line x1="6" y1="6" x2="18" y2="18"></line>
-        </svg>
+        {{ icon.close() }}
       </button>
     </div>
 
     <p class="modal-sub" id="pw-dialog-description">修改密码后，所有设备都需要重新登录。</p>
 
     <div id="pw-notice" class="notice-box notice-error" role="alert" hidden>
-      <span class="notice-dot" aria-hidden="true"></span>
+      {{ icon.alert() }}
       <span id="pw-notice-text"></span>
     </div>
 
@@ -106,33 +110,33 @@
     </form>
   </dialog>
 <dialog id="holding-drawer" class="side-drawer"><form id="holding-form">
-<h2 id="holding-drawer-title">新增手工持仓</h2>
+<div class="modal-head"><h2 id="holding-drawer-title">新增手工持仓</h2><button type="button" class="modal-close-btn" data-close="holding-drawer" aria-label="关闭">{{ icon.close() }}</button></div>
 <label>券商<input id="holding-broker" list="manual-broker-options" required maxlength="128"></label>
 <label>代码<input id="holding-asset-id" required maxlength="128"></label>
 <label>名称<input id="holding-asset-name" required maxlength="256"></label>
-<label>资产类型<select id="holding-asset-type"><option value="a_stock">A股</option><option value="hk_stock">港股</option><option value="us_stock">美股</option><option value="fund">基金</option><option value="exchange_fund">场内基金</option><option value="otc_fund">场外基金</option><option value="cn_fund">中国基金</option><option value="us_fund">美国基金</option><option value="hk_fund">香港基金</option><option value="cash">现金</option><option value="mmf">货币基金</option><option value="crypto">加密资产</option><option value="bond">债券</option><option value="other">其他</option><option value="option">期权</option></select></label>
-<label>币种<select id="holding-currency"><option>CNY</option><option>USD</option><option>HKD</option></select></label>
+<label>资产类型<span class="icon-field"><select id="holding-asset-type"><option value="a_stock">A股</option><option value="hk_stock">港股</option><option value="us_stock">美股</option><option value="fund">基金</option><option value="exchange_fund">场内基金</option><option value="otc_fund">场外基金</option><option value="cn_fund">中国基金</option><option value="us_fund">美国基金</option><option value="hk_fund">香港基金</option><option value="cash">现金</option><option value="mmf">货币基金</option><option value="crypto">加密资产</option><option value="bond">债券</option><option value="other">其他</option><option value="option">期权</option></select>{{ icon.chevron_down() }}</span></label>
+<label>币种<span class="icon-field"><select id="holding-currency"><option>CNY</option><option>USD</option><option>HKD</option></select>{{ icon.chevron_down() }}</span></label>
 <label>数量（0 表示清仓）<input id="holding-quantity" inputmode="decimal" required></label>
 <label>平均成本（可选）<input id="holding-avg-cost" inputmode="decimal"></label>
 <label id="holding-multiplier-field" hidden>合约乘数<input id="holding-contract-multiplier" inputmode="numeric"></label>
-<label>资产区域（可选）<select id="holding-asset-class"><option value="">未设置</option><option>中国资产</option><option>美国资产</option><option>港股资产</option><option>现金</option><option>另类资产</option></select></label>
+<label>资产区域（可选）<span class="icon-field"><select id="holding-asset-class"><option value="">未设置</option><option>中国资产</option><option>美国资产</option><option>港股资产</option><option>现金</option><option>另类资产</option></select>{{ icon.chevron_down() }}</span></label>
 <label>备注 / 原因<input id="holding-reason" maxlength="2000"></label>
 <p id="holding-cash-note" class="drawer-effect-note" hidden>修改非富途现金持仓后，下次现金流扫描将提示确认新的现金基线。</p>
 <p id="holding-drawer-notice" role="alert" hidden></p>
 <div class="modal-actions"><button type="button" class="btn-secondary" data-close="holding-drawer">取消</button><button id="holding-save" type="submit" class="btn-primary btn-inline">保存</button></div>
 </form></dialog>
 <dialog id="cash-drawer" class="side-drawer"><form id="cash-form">
-<h2 id="cash-drawer-title">记入金</h2>
-<label>日期<input id="cash-date" type="date" required></label>
-<label>方向<select id="cash-direction"><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option></select></label>
+<div class="modal-head"><h2 id="cash-drawer-title">记入金</h2><button type="button" class="modal-close-btn" data-close="cash-drawer" aria-label="关闭">{{ icon.close() }}</button></div>
+<label>日期<span class="icon-field"><input id="cash-date" type="date" required>{{ icon.calendar() }}</span></label>
+<label>方向<span class="icon-field"><select id="cash-direction"><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option></select>{{ icon.chevron_down() }}</span></label>
 <label>券商<input id="cash-broker" list="cash-broker-options" required maxlength="128"></label>
-<label>币种<select id="cash-currency"><option>CNY</option><option>USD</option><option>HKD</option></select></label>
+<label>币种<span class="icon-field"><select id="cash-currency"><option>CNY</option><option>USD</option><option>HKD</option></select>{{ icon.chevron_down() }}</span></label>
 <label>金额<input id="cash-amount" inputmode="decimal" required></label>
-<div id="cash-fx-fields" hidden><label>汇率<input id="cash-rate" inputmode="decimal"></label><label>汇率来源<input id="cash-rate-source" maxlength="256"></label><label>证据类型<select id="cash-evidence"><option value="manual_supplement">人工补充</option><option value="provider">行情来源</option></select></label><p class="muted">汇率日期固定与资金日期一致</p></div>
+<div id="cash-fx-fields" hidden><label>汇率<input id="cash-rate" inputmode="decimal"></label><label>汇率来源<input id="cash-rate-source" maxlength="256"></label><label>证据类型<span class="icon-field"><select id="cash-evidence"><option value="manual_supplement">人工补充</option><option value="provider">行情来源</option></select>{{ icon.chevron_down() }}</span></label><p class="muted">汇率日期固定与资金日期一致</p></div>
 <label>备注<input id="cash-remark" maxlength="2000"></label><p id="cash-effect-note" class="drawer-effect-note"></p><p id="cash-drawer-notice" role="alert" hidden></p>
 <div class="modal-actions"><button type="button" class="btn-secondary" data-close="cash-drawer">取消</button><button id="cash-save" class="btn-primary btn-inline" type="submit">保存</button></div>
 </form></dialog>
-<dialog id="delete-confirm-dialog" class="modal-dialog"><h2 id="delete-confirm-title">删除现金流</h2><p id="cash-delete-summary"></p><p id="cash-delete-note"></p><p id="cash-delete-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button><button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button></div></dialog>
-<dialog id="effect-confirm-dialog" class="modal-dialog"><h2>确认现金影响</h2><p id="effect-summary"></p><label id="effect-action-label">现金余额处理<select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">按差额调整现金余额</option><option value="already_reflected">余额已包含此变动，仅确认核对</option></select></label>
+<dialog id="delete-confirm-dialog" class="modal-dialog"><div class="modal-head"><h2 id="delete-confirm-title">删除现金流</h2><button type="button" class="modal-close-btn" data-close="delete-confirm-dialog" aria-label="关闭">{{ icon.close() }}</button></div><p id="cash-delete-summary"></p><p id="cash-delete-note"></p><p id="cash-delete-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button><button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button></div></dialog>
+<dialog id="effect-confirm-dialog" class="modal-dialog"><div class="modal-head"><h2>确认现金影响</h2><button type="button" class="modal-close-btn" data-close="effect-confirm-dialog" aria-label="关闭">{{ icon.close() }}</button></div><p id="effect-summary"></p><label id="effect-action-label">现金余额处理<span class="icon-field"><select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">按差额调整现金余额</option><option value="already_reflected">余额已包含此变动，仅确认核对</option></select>{{ icon.chevron_down() }}</span></label>
 <div id="effect-posting-fields" hidden><label>富途凭证编号<input id="effect-reference"></label><label>到账时间（含时区）<input id="effect-posted-at" placeholder="2026-12-21T12:00:00+08:00"></label></div><p id="effect-record-note" hidden>本次仅确认核对记录，不改动现金余额。</p><div id="effect-preview-detail"></div><p id="effect-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="effect-confirm-dialog">取消</button><button id="effect-preview" type="button" class="btn-secondary">预览影响</button><button id="effect-confirm" type="button" class="btn-primary btn-inline" disabled>确认生效</button></div></dialog>
 {% endblock %}

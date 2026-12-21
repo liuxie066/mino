@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "icons.html" as icon %}
 {% block title %}登录 · Mino{% endblock %}
 {% block page_id %}login{% endblock %}
 {% block body %}
@@ -19,7 +20,7 @@
       <p class="login-sub">个人投资工作台</p>
 
       <div id="notice-area" class="notice-box notice-info" role="status" aria-live="polite" hidden>
-        <span class="notice-dot" aria-hidden="true"></span>
+        {{ icon.alert() }}
         <span id="notice-text"></span>
       </div>
 
@@ -35,11 +36,8 @@
           <label for="password">密码</label>
           <div class="input-wrap">
             <input class="input input-pw" id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required>
-            <button type="button" class="eye-btn" id="toggle-pw" aria-label="显示密码" aria-pressed="false" aria-controls="password">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"></path>
-                <circle cx="12" cy="12" r="3"></circle>
-              </svg>
+            <button type="button" class="eye-btn" id="toggle-pw" data-eye-toggle aria-label="显示密码" aria-pressed="false" aria-controls="password">
+              {{ icon.eye() }}
             </button>
           </div>
         </div>
