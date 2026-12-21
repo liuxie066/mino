@@ -8,6 +8,7 @@ from decimal import Decimal, localcontext
 import json
 import sqlite3
 
+from src.domain.cash_flow_effect_inputs import effect_inputs, managed_futu_posting_terminal
 from src.domain.quality_artifact import EXACT_COST_POLICY_VERSION, read_quality_artifact
 from .schemas import BEIJING, beijing, decimal_value as dec, number, reason, timestamp, utc
 
@@ -398,14 +399,35 @@ class WebRepository:
         rows = objects(c, 'SELECT * FROM cash_flow WHERE account=?', (account,))
         years = sorted({int(r['flow_date'][:4]) for r in rows}, reverse=True)
         effects = {}
+        active = c.execute("SELECT status FROM accounts WHERE account_id=?", (account,)).fetchone()[0] == "active"
         available = False
         try:
             with readonly(self.settings.effects_db_path) as effects_c:
-                for effect in objects(effects_c, "SELECT record_id,effect_id,state,mode,version FROM cash_flow_effects WHERE account=? AND effect_kind='cash_flow' ORDER BY version ASC", (account,)):
-                    effects[effect['record_id']] = {k: effect[k] for k in ('effect_id', 'state', 'mode')}
+                previous_by_record = {}
+                for effect in objects(effects_c, "SELECT * FROM cash_flow_effects WHERE account=? AND effect_kind='cash_flow' ORDER BY version ASC", (account,)):
+                    source = {}
+                    inputs = {'requires_external_action': False, 'requires_futu_posting': False, 'operation_legs': []}
+                    valid_inputs = False
+                    try:
+                        raw_source = json.loads(effect.get('source_json') or '{}')
+                        raw_confirmation = json.loads(effect.get('confirmation_json') or '{}')
+                        source = effect['source'] = raw_source if isinstance(raw_source, dict) else {}
+                        effect['confirmation'] = raw_confirmation if isinstance(raw_confirmation, dict) else {}
+                        if not isinstance(raw_source, dict) or not isinstance(raw_confirmation, dict):
+                            raise ValueError('invalid effect source or confirmation')
+                        inputs = effect_inputs(effect, previous_by_record.get(effect['record_id']))
+                        valid_inputs = True
+                    except (ValueError, TypeError):
+                        pass
+                    if valid_inputs and (effect['state'] == 'applied' or managed_futu_posting_terminal(effect)):
+                        previous_by_record[effect['record_id']] = effect
+                    effects[effect['record_id']] = {**{k: effect[k] for k in ('record_id', 'effect_id', 'state', 'mode')},
+                        'broker': source.get('broker'), 'currency': source.get('currency'),
+                        'flow_date': source.get('flow_date'), 'deleted': source.get('deleted', False),
+                        **inputs, 'can_confirm_effect': active and valid_inputs and effect['state'] in {'pending', 'blocked', 'previewed', 'stale'}}
                 available = True
-        except (sqlite3.Error, OSError):
-            pass
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            effects = {}
         items = []
         for row in sorted(rows, key=lambda r: (r['flow_date'], r['record_id']), reverse=True):
             pending = any(row[k] is None for k in ('flow_type', 'exchange_rate', 'cny_amount'))
@@ -415,7 +437,11 @@ class WebRepository:
                 continue
             item = {k: row[k] for k in ('record_id', 'flow_date', 'broker', 'currency', 'flow_type', 'source', 'remark')}
             item.update({k: number(row[k]) for k in ('amount', 'exchange_rate', 'cny_amount')})
-            item.update(is_pending_reconcile=pending, latest_effect=effects.get(row['record_id']))
+            eff = effects.get(row['record_id'])
+            blocked = 'ACCOUNT_ARCHIVED' if not active else ('EFFECT_APPLYING_IN_PROGRESS' if eff and eff['state'] in {'applying', 'compensation_pending'} else None)
+            item.update(is_pending_reconcile=pending, latest_effect=eff, updated_at_utc=row['updated_at_utc'],
+                        can_modify=blocked is None, modify_blocked_reason=blocked,
+                        can_confirm_effect=bool(eff and eff['can_confirm_effect']))
             item['metric_null_reasons'] = {k: reason('PENDING_RECONCILIATION') for k in ('exchange_rate', 'cny_amount') if item[k] is None}
             items.append(item)
         completed = [r for r in items if not r['is_pending_reconcile']]
@@ -425,6 +451,8 @@ class WebRepository:
                 'effects_available': available, 'summary_scope': 'filtered' if year or flow_type else 'all',
                 'summary': {'completed_count': len(completed), 'pending_reconcile_count': len(items)-len(completed),
                             'total_deposit_cny': number(deposit), 'total_withdraw_cny': number(withdraw), 'net_cny': number(deposit+withdraw)},
+                'known_brokers': sorted({r['broker'] for r in rows if r['broker']} | {r['broker'] for r in objects(c, 'SELECT broker FROM holdings WHERE account=?', (account,)) if r['broker']}),
+                'pending_effects': [e for e in effects.values() if e['state'] not in {'applied', 'record_only'} and not e['state'].startswith('superseded')],
                 'items': items}
 
     def _quality_summary(self, c, account):

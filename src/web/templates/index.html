@@ -45,8 +45,9 @@
         <div class="business-card table-scroll"><table id="holdings-table"><thead><tr><th>资产 / 代码</th><th>券商</th><th>资产区域</th><th>数量</th><th>单价 / 币种</th><th>平均成本</th><th>市值 CNY</th><th>占比</th></tr></thead><tbody></tbody></table></div>
       </section>
       <section id="cash-view" aria-labelledby="cash-title" hidden>
-        <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <select id="cash-year"></select></label><label>类型 <select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select></label></div>
-        <p id="cash-summary" class="muted"></p><div class="business-card table-scroll"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>类型</th><th>金额 / 币种</th><th>汇率</th><th>折合 CNY</th><th>说明</th></tr></thead><tbody></tbody></table></div>
+        <h1 id="cash-title">现金流</h1><div class="toolbar"><label>北京时间自然年 <select id="cash-year"></select></label><label>类型 <select id="cash-type"><option value="">全部类型</option><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option><option value="PENDING">待核实</option></select></label><div class="toolbar-actions"><button type="button" class="btn-secondary" id="cash-add-deposit-btn">+ 记入金</button><button type="button" class="btn-secondary" id="cash-add-withdraw-btn">+ 记出金</button></div></div>
+        <div id="cash-pending" class="business-card" hidden></div><datalist id="cash-broker-options"></datalist>
+        <p id="cash-summary" class="muted"></p><div class="business-card table-scroll"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>类型</th><th>金额 / 币种</th><th>汇率</th><th>折合 CNY</th><th>说明</th><th>操作</th></tr></thead><tbody></tbody></table></div>
       </section>
     </main>
   </div>
@@ -94,4 +95,18 @@
       </div>
     </form>
   </dialog>
+<dialog id="cash-drawer" class="side-drawer"><form id="cash-form">
+<h2 id="cash-drawer-title">记入金</h2>
+<label>日期<input id="cash-date" type="date" required></label>
+<label>方向<select id="cash-direction"><option value="DEPOSIT">入金</option><option value="WITHDRAW">出金</option></select></label>
+<label>券商<input id="cash-broker" list="cash-broker-options" required maxlength="128"></label>
+<label>币种<select id="cash-currency"><option>CNY</option><option>USD</option><option>HKD</option></select></label>
+<label>金额<input id="cash-amount" inputmode="decimal" required></label>
+<div id="cash-fx-fields" hidden><label>汇率<input id="cash-rate" inputmode="decimal"></label><label>汇率来源<input id="cash-rate-source" maxlength="256"></label><label>证据类型<select id="cash-evidence"><option value="manual_supplement">人工补充</option><option value="provider">行情来源</option></select></label><p class="muted">汇率日期固定与资金日期一致</p></div>
+<label>备注<input id="cash-remark" maxlength="2000"></label><p id="cash-effect-note" class="drawer-effect-note"></p><p id="cash-drawer-notice" role="alert" hidden></p>
+<div class="modal-actions"><button type="button" class="btn-secondary" data-close="cash-drawer">取消</button><button id="cash-save" class="btn-primary btn-inline" type="submit">保存</button></div>
+</form></dialog>
+<dialog id="delete-confirm-dialog" class="modal-dialog"><h2>删除现金流</h2><p id="cash-delete-summary"></p><p id="cash-delete-note"></p><p id="cash-delete-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button><button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button></div></dialog>
+<dialog id="effect-confirm-dialog" class="modal-dialog"><h2>确认现金影响</h2><p id="effect-summary"></p><label id="effect-action-label">现金余额处理<select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">按差额调整现金余额</option><option value="already_reflected">余额已包含此变动，仅确认核对</option></select></label>
+<div id="effect-posting-fields" hidden><label>富途凭证编号<input id="effect-reference"></label><label>到账时间（含时区）<input id="effect-posted-at" placeholder="2026-12-21T12:00:00+08:00"></label></div><p id="effect-record-note" hidden>本次仅确认核对记录，不改动现金余额。</p><div id="effect-preview-detail"></div><p id="effect-notice" role="alert" hidden></p><div class="modal-actions"><button type="button" class="btn-secondary" data-close="effect-confirm-dialog">取消</button><button id="effect-preview" type="button" class="btn-secondary">预览影响</button><button id="effect-confirm" type="button" class="btn-primary btn-inline" disabled>确认生效</button></div></dialog>
 {% endblock %}

@@ -13,8 +13,8 @@ from src.web.app import create_app
 from src.web.auth import AuthStore
 from src.web.repository import WebRepository, readonly
 from src.web.config import load_web_settings
-from test_web_security import _make_settings, PeerOverrideASGI, _post_json
-from web_data_support import seed_portfolio
+from tests.test_web_security import _make_settings, PeerOverrideASGI, _post_json
+from tests.web_data_support import seed_portfolio
 
 
 @pytest.fixture

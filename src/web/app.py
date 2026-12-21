@@ -28,6 +28,8 @@ from .auth import (
     valid_password,
 )
 from .config import WebSettings
+from .write_client import WriteClient, WriteError
+from .write_payload import prepare_payload
 from .repository import ReadError, WebRepository
 from datetime import date
 
@@ -463,6 +465,53 @@ def create_app(
         except ReadError as exc:
             return error_response(exc.status, exc.code,
                                   "数据暂不可用" if exc.status == 503 else "未找到请求的数据", request=request)
+
+    writer = WriteClient(settings.api_base_url, settings.port)
+
+    async def write_cash(request, account, operation, record_id=None, effect_id=None):
+        if account not in settings.visible_accounts:
+            return error_response(404, "ACCOUNT_NOT_FOUND", "未找到该账户", request=request)
+        raw = await request.body()
+        if len(raw) > MAX_POST_BODY_BYTES:
+            return error_response(413, "PAYLOAD_TOO_LARGE", "请求体过大", request=request)
+        try:
+            parsed = _parse_unique_json_object(raw)
+        except (ValueError, UnicodeDecodeError):
+            return error_response(400, "INVALID_REQUEST", "请提供有效且没有重复字段的 JSON", request=request)
+        try:
+            payload = prepare_payload(parsed, operation)
+        except (ValueError, TypeError) as exc:
+            return error_response(400 if str(exc) == "unknown keys" else 422, "INVALID_REQUEST", "请核对填写内容，请勿填写多余字段", request=request)
+        target = f"/internal/web/v1/accounts/{account}/cash-flows"
+        if record_id is not None:
+            target += "/" + record_id
+        if effect_id is not None:
+            target += f"/effects/{effect_id}/{operation}"
+        try:
+            status, result = await run_in_threadpool(writer.request, request.method, target, payload, request.state.account["username"])
+            return JSONResponse(result, status_code=status)
+        except WriteError as exc:
+            return error_response(exc.status, exc.code, exc.message, request=request)
+
+    @application.post("/api/accounts/{account}/cash-flows")
+    async def cash_create(request: Request, account: str):
+        return await write_cash(request, account, "create")
+
+    @application.patch("/api/accounts/{account}/cash-flows/{record_id}")
+    async def cash_update(request: Request, account: str, record_id: str):
+        return await write_cash(request, account, "update", record_id=record_id)
+
+    @application.delete("/api/accounts/{account}/cash-flows/{record_id}")
+    async def cash_delete(request: Request, account: str, record_id: str):
+        return await write_cash(request, account, "delete", record_id=record_id)
+
+    @application.post("/api/accounts/{account}/cash-flows/effects/{effect_id}/preview")
+    async def effect_preview(request: Request, account: str, effect_id: str):
+        return await write_cash(request, account, "preview", effect_id=effect_id)
+
+    @application.post("/api/accounts/{account}/cash-flows/effects/{effect_id}/confirm")
+    async def effect_confirm(request: Request, account: str, effect_id: str):
+        return await write_cash(request, account, "confirm", effect_id=effect_id)
 
     @application.get("/api/accounts")
     def accounts_read(request: Request) -> Response:

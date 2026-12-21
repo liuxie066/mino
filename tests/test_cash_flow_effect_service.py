@@ -1787,3 +1787,24 @@ def test_futu_posting_requires_cash_read_after_posting_and_records_without_write
     assert result["effect"]["state"] == "record_only"
     assert result["effect"]["confirmation"]["futu_posting"]["reference"] == "test-transfer"
     assert storage.get_holding_fresh("CNY-CASH", "lx", "富途").quantity == 100
+
+
+@pytest.mark.parametrize('amount', ['bad_amount', ' ', 'NaN', 'Infinity', '-Infinity'])
+def test_r3_invalid_effect_decimal_preserves_nav_blocker_fallback(tmp_path, monkeypatch, amount):
+    from src.domain.cash_flow_effect_inputs import cash_flow_operations
+
+    source = {'account': 'lx', 'broker': '某券商', 'currency': 'CNY', 'signed_amount': amount}
+    with pytest.raises(ValueError):
+        cash_flow_operations(source)
+    with pytest.raises(ValueError):
+        cash_flow_operations({**source, 'signed_amount': '100'}, source)
+    service = _service(tmp_path, monkeypatch, FakeStorage(flows=[_flow()], holdings=[_cash()]))
+    service.initialize_fingerprints()
+    effect = next(e for e in service.review(account='lx')['effects'] if e['effect_kind'] == 'cash_flow')
+    effect = {**effect, 'state': 'blocked', 'source': source, 'signed_amount': amount}
+    payload = service._nav_blocker_payload(effect, account='lx')
+    assert payload['state'] == 'blocked'
+    assert payload['operations'] == [{
+        'account': effect['account'], 'broker': effect.get('broker'), 'currency': effect.get('currency'),
+        'signed_amount': amount, 'flow_date': effect.get('flow_date'),
+    }]
