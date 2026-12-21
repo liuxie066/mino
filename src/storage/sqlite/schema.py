@@ -15,9 +15,9 @@ import re
 import sqlite3
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
-SCHEMA_TABLES = (
+V1_SCHEMA_TABLES = (
     "schema_migrations",
     "db_meta",
     "accounts",
@@ -30,6 +30,11 @@ SCHEMA_TABLES = (
     "transactions_archive",
     "holding_audit_log",
     "effect_apply_receipts",
+)
+
+SCHEMA_TABLES = (
+    *V1_SCHEMA_TABLES,
+    "batch_snapshot_operations",
 )
 
 # SQLite trim() only strips ASCII 0x20 by default; strip the full Unicode
@@ -653,3 +658,25 @@ ALTER TABLE holdings ADD COLUMN legacy_updated_at_raw_json TEXT;
 ALTER TABLE cash_flow ADD COLUMN source_updated_at_raw_json TEXT;
 ALTER TABLE nav_history ADD COLUMN source_updated_at_raw_json TEXT;
 """
+
+
+V3_SCHEMA_MIGRATION_DDL = f"""
+-- 11. 批量持仓快照幂等回执表（与 holdings/holding_audit_log/write_seq 同事务原子提交）
+CREATE TABLE IF NOT EXISTS batch_snapshot_operations (
+    account_id              TEXT NOT NULL REFERENCES accounts(account_id) ON DELETE RESTRICT,
+    client_operation_id     TEXT NOT NULL CHECK(length({_trim_ws('client_operation_id')}) BETWEEN 1 AND 128),
+    request_digest          TEXT NOT NULL CHECK(length(request_digest) = 64),
+    preview_hash            TEXT NOT NULL CHECK(length(preview_hash) = 64),
+    snapshot_id             TEXT NOT NULL UNIQUE CHECK(length({_trim_ws('snapshot_id')}) > 0),
+    broker                  TEXT NOT NULL CHECK(length({_trim_ws('broker')}) > 0),
+    snapshot_as_of          TEXT NOT NULL CHECK(length(snapshot_as_of) = 10),
+    zero_missing_in_broker  INTEGER NOT NULL CHECK(zero_missing_in_broker IN (0, 1)),
+    write_seq               INTEGER NOT NULL CHECK(write_seq >= 1),
+    receipt_json            TEXT NOT NULL CHECK(length({_trim_ws('receipt_json')}) > 0),
+    actor                   TEXT NOT NULL CHECK(length({_trim_ws('actor')}) > 0),
+    created_at_utc          TEXT NOT NULL CHECK(length({_trim_ws('created_at_utc')}) > 0),
+    PRIMARY KEY (account_id, client_operation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_batch_snapshot_ops_account_created
+    ON batch_snapshot_operations(account_id, created_at_utc DESC);
+""".strip()

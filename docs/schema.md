@@ -36,6 +36,16 @@ holding writes refresh both representations together. V1 databases remain
 readable and writable without implicit migration; explicit migration advances
 the schema metadata atomically without changing business rows or `write_seq`.
 
+SQLite schema v3 (`0003_batch_snapshot_operations`) adds the
+`batch_snapshot_operations` table (`PRIMARY KEY (account_id, client_operation_id)`
+plus `idx_batch_snapshot_ops_account_created`) in `portfolio.sqlite3` so manual
+batch-snapshot idempotency keys and operation receipts commit in the same
+`BEGIN IMMEDIATE` transaction as `holdings`, `holding_audit_log`,
+`accounts.manual_snapshot_at_utc`, and `db_meta.write_seq`. Existing v1/v2
+databases remain valid under read-only verification; requests supplying
+`client_operation_id` or querying batch-snapshot operation receipts fail closed
+with `503 SCHEMA_MIGRATION_REQUIRED` until migrated to v3.
+
 <!-- BEGIN GENERATED FEISHU CONTRACTS -->
 ## Generated Field Contracts
 
@@ -390,6 +400,7 @@ Core tables defined in `src/storage/sqlite/schema.py` (DDL v1):
 | `transactions_archive` | `record_id` (PK), `dedup_key` (UNIQUE), `UNIQUE(account, request_id)` | Optional read-only historical trade archive (never used by NAV) |
 | `holding_audit_log` | `audit_id` (PK AUTOINCREMENT) | Lightweight audit log for manual holding/cash-flow/account/group mutations |
 | `effect_apply_receipts` | `effect_id` (PK), partial unique `(futu_posting_account, futu_posting_reference)` | Written in the same SQLite transaction as CASH holding mutations; backs deterministic `recover` and prevents duplicate Futu posting reference claims |
+| `batch_snapshot_operations` | `(account_id, client_operation_id)` (PK), `snapshot_id` (UNIQUE) | Schema v3 table written in the same SQLite transaction as `batch_snapshot` commits; stores canonical 64-hex `request_digest`, `preview_hash`, `write_seq`, and full `receipt_json` for safe idempotent retries and account-scoped receipt lookup |
 
 Companion technical workflow databases under `${PM_DATA_DIR}`:
 - `cash_flow_effects.sqlite3`: Cash Flow effect versions, fingerprints, events, and effect receipts.

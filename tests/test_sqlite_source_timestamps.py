@@ -7,7 +7,7 @@ from src.storage.sqlite.schema import SCHEMA_VERSION
 
 
 def test_source_timestamp_types_and_milliseconds():
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     for value in (
         1765900000123,
         1765900000123.0,
@@ -63,17 +63,198 @@ def _create_v1(tmp_path):
     return manager
 
 
+def _create_v2(tmp_path):
+    from src.storage.sqlite.connection import SqliteConnectionManager
+    from src.storage.sqlite.migrations import MIGRATIONS, _split_ddl_statements
+
+    manager = SqliteConnectionManager(tmp_path / "portfolio.sqlite3", data_dir=tmp_path)
+    with manager.write_transaction() as conn:
+        for migration in MIGRATIONS[:2]:
+            for sql in _split_ddl_statements(migration.sql):
+                conn.execute(sql)
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?, ?, ?, ?, ?)",
+                (
+                    migration.version,
+                    migration.migration_id,
+                    migration.description,
+                    migration.checksum,
+                    "2026-12-17",
+                ),
+            )
+        for key, value in {
+            "schema_version": "2",
+            "write_seq": "42",
+            "database_id": "stable-v2",
+            "created_at_utc": "2026-12-17",
+        }.items():
+            conn.execute(
+                "INSERT INTO db_meta VALUES (?, ?, ?)", (key, value, "2026-12-17")
+            )
+    return manager
+
+
 def test_v1_readonly_upgrade_and_legacy_pending_fingerprint(tmp_path):
     from src.storage.sqlite.migrations import apply_migrations, verify_schema_readonly
 
     manager = _create_v1(tmp_path)
     assert verify_schema_readonly(manager.db_path)["schema_version"] == 1
     result = apply_migrations(manager)
-    assert result["applied_versions"] == [2]
+    assert result["applied_versions"] == [2, 3]
     assert result["write_seq"] == 42
     assert result["database_id"] == "stable"
-    assert verify_schema_readonly(manager.db_path)["schema_version"] == 2
+    assert verify_schema_readonly(manager.db_path)["schema_version"] == 3
     assert apply_migrations(manager)["applied_versions"] == []
+
+
+def test_v2_readonly_and_upgrade_to_v3_and_unmigrated_fail_closed(tmp_path):
+    from datetime import date
+    from src.app.cash_flow_effect_store import CashFlowEffectStore
+    from src.app.futu_sync_evidence import FutuSyncEvidenceStore
+    from src.app.manual_holding_service import ManualHoldingError, ManualHoldingService
+    from src.storage.sqlite.migrations import apply_migrations, verify_schema_readonly
+    from src.storage.sqlite.storage import SqliteStorage
+
+    manager = _create_v2(tmp_path)
+    verified_v2 = verify_schema_readonly(manager.db_path)
+    assert verified_v2["ok"] is True
+    assert verified_v2["schema_version"] == 2
+    assert verified_v2["write_seq"] == 42
+    assert verified_v2["database_id"] == "stable-v2"
+
+    # Unmigrated v2 DB must fail closed with 503 SCHEMA_MIGRATION_REQUIRED when client_operation_id
+    # or operation receipt lookup is requested (never an uncaught sqlite3.OperationalError / 500).
+    storage = SqliteStorage(db_path=manager.db_path, data_dir=tmp_path)
+    effects = CashFlowEffectStore.initialize(
+        cutover_date=date(2026, 12, 1), db_path=tmp_path / "cash_flow_effects.sqlite3"
+    )
+    service = ManualHoldingService(
+        storage=storage,
+        evidence_store=FutuSyncEvidenceStore(root=tmp_path / "futu_sync_receipts"),
+        effect_store=effects,
+    )
+    storage.accounts.create_account(account_id="test", display_name="Test")
+
+    items = [
+        {
+            "asset_id": "AAPL",
+            "asset_name": "Apple",
+            "asset_type": "us_stock",
+            "quantity": "10",
+            "currency": "USD",
+        }
+    ]
+    with pytest.raises(ManualHoldingError) as err_dry:
+        service.batch_snapshot(
+            account_id="test",
+            broker="IBKR",
+            items=items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op-v2-dry",
+            dry_run=True,
+        )
+    assert err_dry.value.code == "SCHEMA_MIGRATION_REQUIRED"
+    assert err_dry.value.status_code == 503
+
+    preview_no_op = service.batch_snapshot(
+        account_id="test",
+        broker="IBKR",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        dry_run=True,
+    )
+    with pytest.raises(ManualHoldingError) as err_confirm:
+        service.batch_snapshot(
+            account_id="test",
+            broker="IBKR",
+            items=items,
+            snapshot_as_of="2026-12-21",
+            client_operation_id="op-v2-confirm",
+            dry_run=False,
+            confirm=True,
+            preview_hash=preview_no_op["preview_hash"],
+        )
+    assert err_confirm.value.code == "SCHEMA_MIGRATION_REQUIRED"
+    assert err_confirm.value.status_code == 503
+
+    with pytest.raises(ManualHoldingError) as err_get:
+        service.get_batch_snapshot_operation(
+            account_id="test",
+            client_operation_id="op-v2-get",
+        )
+    assert err_get.value.code == "SCHEMA_MIGRATION_REQUIRED"
+    assert err_get.value.status_code == 503
+
+    # Unmigrated v2 DB without client_operation_id remains backwards-compatible for real confirm commits
+    applied_v2 = service.batch_snapshot(
+        account_id="test",
+        broker="IBKR",
+        items=items,
+        snapshot_as_of="2026-12-21",
+        dry_run=False,
+        confirm=True,
+        preview_hash=preview_no_op["preview_hash"],
+    )
+    assert applied_v2["applied"] is True
+    assert applied_v2["client_operation_id"] is None
+    assert applied_v2["created_count"] == 1
+    assert storage.get_holding("AAPL", "test", broker="IBKR").exact_quantity == Decimal("10")
+
+    # Migrate v2 -> v3 idempotently while preserving write_seq and database_id
+    seq_before_upgrade = storage.get_write_seq()
+    upgraded = apply_migrations(manager)
+    assert upgraded["applied_versions"] == [3]
+    assert upgraded["schema_version"] == 3
+    assert upgraded["write_seq"] == seq_before_upgrade
+    assert upgraded["database_id"] == "stable-v2"
+    assert verify_schema_readonly(manager.db_path)["schema_version"] == 3
+    assert apply_migrations(manager)["applied_versions"] == []
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_empty_v1_and_v2_cold_start_retry_preserves_schema_version_and_write_seq(
+    tmp_path, monkeypatch, version
+):
+    """F-01 regression: cold-start init retry on empty v1/v2 DBs uses version-aware business tables."""
+    from datetime import date
+    from src import config
+    from src.app.cash_flow_effect_store import CashFlowEffectStore
+    from src.app.operation_state_store import OperationStateStore
+    from src.storage.sqlite.backup import init_sqlite_storage
+    from src.storage.sqlite.migrations import verify_schema_readonly
+
+    data_dir = tmp_path / f"cold_v{version}"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    manager = _create_v1(data_dir) if version == 1 else _create_v2(data_dir)
+    with manager.write_transaction() as conn:
+        conn.execute("UPDATE db_meta SET value = '0' WHERE key = 'write_seq'")
+    CashFlowEffectStore.initialize(
+        cutover_date=date(2026, 12, 1),
+        db_path=data_dir / "cash_flow_effects.sqlite3",
+        data_dir=data_dir,
+    )
+    OperationStateStore(
+        db_path=data_dir / "pm_operation_state.sqlite3",
+        data_dir=data_dir,
+    )
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: "2026-12-01" if key == "cash_flow.effects.cutover_date" else default,
+    )
+
+    res = init_sqlite_storage(
+        cutover_date="2026-12-01",
+        data_dir=data_dir,
+        confirm=True,
+    )
+    assert res["success"] is True
+    assert res["portfolio_schema_version"] == version
+    assert res["portfolio_write_seq"] == 0
+    verified = verify_schema_readonly(manager.db_path)
+    assert verified["ok"] is True
+    assert verified["schema_version"] == version
+    assert verified["write_seq"] == 0
 
 
 def test_migration_refuses_missing_prefix_and_meta_drift(tmp_path):
