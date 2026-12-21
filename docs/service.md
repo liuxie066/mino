@@ -568,3 +568,27 @@ full operator context. Successfully deleting a never-discovered row requires no
 delete effect. Linux installation validates `PM_WEB_API_BASE_URL` from its target
 environment file; a YAML null value uses the default, while an explicitly empty
 environment override fails closed.
+
+### Mino 手工持仓维护
+
+持仓页默认展示封存快照；「手工持仓维护」展示实时主表，无实时估值。
+`GET /api/accounts/{account}/manual-holdings` 直接只读 SQLite，不依赖写入服务，
+仅接受可选 `include_zero=false|true`，默认隐藏数量为零的持仓。
+返回账户状态、手工/同步时间、非富途券商联想，以及每行的版本、来源与只读原因。
+富途数据源、全部富途券商别名、富途在途资产及归档账户均不可手工维护。
+
+同路径 `POST` 新增、`PATCH /{record_id}` 编辑、`DELETE /{record_id}` 删除，
+沿用会话、Origin、CSRF、JSON 与体积门禁及账户白名单，转发至隐藏的
+`/internal/web/v1/accounts/{account}/holdings` 单写者路由，不改变公开 OpenAPI。
+数值仅接受有限十进制字符串；编辑禁止更换代码，编辑和删除必须提交正整数
+`expected_row_version`，删除另需 `confirm: true`。跨账户记录统一视为不存在。
+正常清仓可编辑数量为 `"0"`；误录可物理删除，事务内留完整 `manual_delete`
+审计并更新账户手工时间及写序号，不改历史持仓快照或历史净值。
+维护成功会刷新实时持仓、总览和快照后的变动提示；写服务不可用时读取仍正常，
+表单保留输入并显示中文错误。非富途现金修改后，下一次扫描需确认新的现金基线。
+
+持仓维护的券商可编辑性直接复用共享券商策略；未知或占位券商显示「券商待核实 · 只读」。
+删除既有误录行不校验其与其他券商名称的拼写冲突，仍执行富途、账户与现金处理中保护。
+股票、基金、货基、债券、其他及加密资产数量不得为负；现金保留现有负余额规则，
+期权保留负整数卖方持仓。资产区域下拉限定为中国资产、美国资产、港股资产、现金、另类资产，
+或未设置；历史旧区域值编辑其他字段时保留，可主动选择有效值替换。

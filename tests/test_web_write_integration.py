@@ -45,7 +45,10 @@ def serve(role, settings, port):
             effect_store=store, effect_service=CashFlowEffectService(storage=storage, store=store, calendar=_OfflineCalendar(),
                 compensation=CompensationService(storage=storage, queue_file=settings.data_dir/'compensation_tasks.jsonl')),
             evidence_store=FutuSyncEvidenceStore(root=settings.data_dir/'futu_sync_receipts'))
-        app = service_app(service=SimpleNamespace(cash_flow_api_service=lambda: api), allow_remote=False)
+        from src.app.manual_holding_service import ManualHoldingService
+        manual = ManualHoldingService(storage=storage, effect_store=store,
+                                      evidence_store=FutuSyncEvidenceStore(root=settings.data_dir/'futu_sync_receipts'))
+        app = service_app(service=SimpleNamespace(cash_flow_api_service=lambda: api, manual_holding_service=lambda: manual), allow_remote=False)
     uvicorn.run(app, host='127.0.0.1', port=port, lifespan='off', proxy_headers=False, log_level='error')
 
 
@@ -199,3 +202,49 @@ def test_r2_real_effect_guard_error_codes(live_pair):
         conn.execute("UPDATE nav_history SET date='2026-07-24' WHERE account='lx'")
     result = client.post(endpoint+'/confirm', json={'external_action': 'apply_delta', 'preview_hash': preview['preview_hash'], 'confirm': True}, headers=headers)
     assert result.status_code == 409 and result.json()['error_code'] == 'PRECEDING_NAV_REQUIRED'
+
+
+def seed_manual_fixture(env):
+    with env['storage'].connection_manager.write_transaction() as conn:
+        conn.execute("INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES ('manual-snapshot','2026-07-25','lx','CNY-CASH','现金','中金财富','0','CNY','1','1','0','manual-snapshot','2026-07-25T08:00:00Z')")
+        conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES ('futu-row','lx','富途','FUTU','富途股票','us_stock','1','USD','futu_sync',1,'2026-07-25T08:00:00Z','2026-07-25T08:00:00Z')")
+
+
+def test_two_process_manual_holdings_closed_loop(live_pair):
+    env, client, upstream, headers, processes = live_pair
+    seed_manual_fixture(env)
+    base = '/api/accounts/lx/manual-holdings'
+    def write(method, url, payload, status=200):
+        response = client.request(method, url, json=payload, headers=headers)
+        assert response.status_code == status, response.text
+        return response.json()
+    with env['storage'].connection_manager.read_connection() as conn:
+        history = {t: [tuple(r) for r in conn.execute('SELECT * FROM '+t)] for t in ('nav_history', 'holdings_snapshot')}
+    assert client.get(base).json()['items'][0]['editable_by_manual'] is False
+    write('PATCH', base+'/futu-row', {'expected_row_version': 1, 'quantity': '2'}, 409)
+    write('DELETE', base+'/futu-row', {'expected_row_version': 1, 'confirm': True}, 409)
+    payload = dict(broker='中金财富', asset_id='ABC', asset_name='测试', asset_type='a_stock', quantity='2', currency='CNY')
+    write('POST', base, {**payload, 'quantity': '-1'}, 422)
+    created = write('POST', base, payload, 201)['holding']
+    url = base+'/'+created['record_id']
+    write('PATCH', url, {'quantity': '-1', 'expected_row_version': 1}, 422)
+    write('PATCH', url, {'quantity': '3', 'expected_row_version': 1})
+    write('PATCH', url, {'quantity': '4', 'expected_row_version': 1}, 409)
+    write('PATCH', url, {'quantity': '0', 'expected_row_version': 2})
+    assert len(client.get(base).json()['items']) == 1
+    assert len(client.get(base+'?include_zero=true').json()['items']) == 2
+    write('DELETE', url, {'confirm': True, 'expected_row_version': 3, 'reason': '误录'})
+    for resource in ('overview', 'holdings'):
+        assert client.get('/api/accounts/lx/'+resource).json()['post_snapshot_holdings_update']['detected'] is True
+    with env['storage'].connection_manager.read_connection() as conn:
+        assert conn.execute("SELECT count(*) FROM holding_audit_log WHERE action='manual_delete' AND actor='mino_web:user'").fetchone()[0] == 1
+        for table, rows in history.items():
+            assert [tuple(r) for r in conn.execute('SELECT * FROM '+table)] == rows
+    lease = upstream.post('/internal/backup-quiesce/acquire', json={'ttl_seconds': 30, 'reason': 'offline test'})
+    assert lease.status_code == 200
+    assert write('POST', base, payload, 503)['error_code'] == 'WRITE_BACKEND_QUIESCING'
+    assert client.get(base).status_code == 200
+    processes[0].terminate()
+    processes[0].join(5)
+    assert client.get(base).status_code == 200
+    assert write('POST', base, payload, 503)['error_code'] == 'WRITE_BACKEND_UNAVAILABLE'

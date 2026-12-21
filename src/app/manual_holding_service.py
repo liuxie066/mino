@@ -358,6 +358,11 @@ def _validate_holding_numbers(
 ) -> tuple[str, Optional[str], Optional[int]]:
     cash_like = is_cash_like_holding(asset_id, asset_type)
     qty_dec = validate_holding_quantity(quantity, is_cash_like=cash_like, field_name="quantity")
+    if qty_dec < 0 and asset_type not in {AssetType.CASH.value, AssetType.OPTION.value}:
+        raise ManualHoldingError(
+            "negative quantity requires cash or option", code="INVALID_HOLDING_PAYLOAD",
+            status_code=422, details={"field": "quantity"},
+        )
     qty_text = canonical_decimal_text(qty_dec, field_name="quantity")
     avg_text: Optional[str] = None
     if avg_cost is not None and not (isinstance(avg_cost, str) and not avg_cost.strip()):
@@ -571,7 +576,7 @@ class ManualHoldingService:
                     },
                 )
 
-    def _require_active_account(self, account_id: str) -> dict[str, Any]:
+    def _require_active_account(self, account_id: str, *, conn=None) -> dict[str, Any]:
         cleaned = str(account_id or "").strip()
         if not cleaned:
             raise ManualHoldingError(
@@ -579,7 +584,8 @@ class ManualHoldingService:
                 code="INVALID_HOLDING_PAYLOAD",
                 status_code=422,
             )
-        row = self.storage.accounts.get_account(cleaned)
+        row = (conn.execute("SELECT * FROM accounts WHERE account_id = ?", (cleaned,)).fetchone()
+               if conn is not None else self.storage.accounts.get_account(cleaned))
         if row is None:
             raise ManualHoldingError(
                 f"account not found: {cleaned}",
@@ -930,6 +936,7 @@ class ManualHoldingService:
         record_id: str,
         *,
         expected_row_version: int,
+        expected_account: str | None = None,
         quantity: Any = _UNSET,
         avg_cost: Any = _UNSET,
         contract_multiplier: Any = _UNSET,
@@ -963,13 +970,15 @@ class ManualHoldingService:
 
         cleaned_id = str(record_id or "").strip()
         before = self.storage.holdings.get_holding_decimal_row(cleaned_id) if cleaned_id else None
-        if before is None:
+        if before is None or (expected_account is not None and before["account"] != expected_account):
             raise ManualHoldingError(
                 f"holding not found: {record_id!r}",
                 code="HOLDING_NOT_FOUND",
                 status_code=404,
                 details={"record_id": record_id},
             )
+        if expected_account is not None:
+            self._reject_reserved_web_asset(before["asset_id"])
         account_id = before["account"]
         self._require_active_account(account_id)
         if int(before["row_version"]) != expected_row_version:
@@ -1099,12 +1108,15 @@ class ManualHoldingService:
                     "SELECT * FROM holdings WHERE record_id = ?",
                     (cleaned_id,),
                 ).fetchone()
-                if live_row is None:
+                if live_row is None or (expected_account is not None and live_row["account"] != expected_account):
                     raise ManualHoldingError(
                         f"holding not found: {cleaned_id}",
                         code="HOLDING_NOT_FOUND",
                         status_code=404,
                     )
+                self._require_active_account(account_id, conn=conn)
+                if expected_account is not None:
+                    self._reject_reserved_web_asset(live_row["asset_id"])
                 live_before = _row_to_decimal_dict(live_row)
                 if int(live_before["row_version"]) != expected_row_version:
                     raise ManualHoldingError(
@@ -1199,6 +1211,54 @@ class ManualHoldingService:
             "after": after,
             "write_seq": write_seq,
         }
+
+    @staticmethod
+    def _reject_reserved_web_asset(asset_id):
+        if str(asset_id or "").strip().upper() == FUTU_PENDING_ASSET_ID:
+            raise ManualHoldingError("reserved Futu asset", code="RESERVED_FUTU_ASSET", status_code=422)
+
+    def delete_holding(
+        self, record_id: str, *, expected_row_version: int,
+        expected_account: str, confirm: bool = False,
+        actor: str = "manual_api", reason: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_sqlite_storage()
+        if confirm is not True:
+            raise ManualHoldingError("explicit confirmation required", code="CONFIRMATION_REQUIRED", status_code=400)
+        if (type(expected_row_version) is not int or expected_row_version < 1
+                or not isinstance(expected_account, str) or not expected_account.strip()):
+            raise ManualHoldingError("invalid version or account", code="INVALID_HOLDING_PAYLOAD", status_code=422)
+        with ExitStack() as stack:
+            stack.enter_context(host_quiesce_shared(data_dir=self._quiesce_data_dir()))
+            stack.enter_context(process_lock(account_lock_key(expected_account), data_dir=self._quiesce_data_dir()))
+            stack.enter_context(process_lock(holding_record_lock_key(record_id), data_dir=self._quiesce_data_dir()))
+            with self.storage.connection_manager.write_transaction() as conn:
+                row = conn.execute("SELECT * FROM holdings WHERE record_id = ?", (record_id,)).fetchone()
+                if row is None or row["account"] != expected_account:
+                    raise ManualHoldingError("holding not found", code="HOLDING_NOT_FOUND", status_code=404)
+                self._require_active_account(expected_account, conn=conn)
+                if row["row_version"] != expected_row_version:
+                    raise ManualHoldingError("holding changed", code="HOLDING_VERSION_CONFLICT", status_code=409)
+                self._reject_reserved_web_asset(row["asset_id"])
+                before = _serialize_holding_row(_row_to_decimal_dict(row))
+                evaluate_manual_holding_broker_policy(
+                    raw_broker=before["broker"], existing_row_data_source=before["data_source"],
+                    manages_cash=bool(self.evidence_store.manages_cash(expected_account)),
+                    existing_brokers=(),
+                )
+                self._assert_no_applying_cash_effect([(expected_account, before["broker"], before["asset_id"])])
+                cursor = conn.execute("DELETE FROM holdings WHERE record_id = ? AND row_version = ?",
+                                      (record_id, expected_row_version))
+                if cursor.rowcount != 1:
+                    raise ManualHoldingError("holding changed", code="HOLDING_VERSION_CONFLICT", status_code=409)
+                now = utc_now_iso()
+                conn.execute("UPDATE accounts SET manual_snapshot_at_utc = ?, updated_at_utc = ? WHERE account_id = ?",
+                             (now, now, expected_account))
+                record_audit_log_in_tx(conn, entity_type="holding", record_id=record_id,
+                                       account=expected_account, action="manual_delete", actor=actor,
+                                       before=before, after=None, reason=reason, created_at_utc=now)
+                write_seq = bump_write_seq(conn)
+        return {"success": True, "deleted": True, "record_id": record_id, "write_seq": write_seq}
 
     # ========== Batch Snapshot Atomic Replace / Diff ==========
 

@@ -113,3 +113,58 @@ def test_r2_generic_invalid_request_mapping_is_reachable():
     from src.web.write_client import mapped_error
     assert mapped_error(422, 'INVALID_REQUEST').message == '请核对填写内容与确认选项'
     assert mapped_error(422, 'INVALID_FX_EVIDENCE').message != mapped_error(422, 'INVALID_REQUEST').message
+
+
+def test_manual_gateway_admission(tmp_path, monkeypatch):
+    calls = []
+    def forward(*args):
+        calls.append(args)
+        raise WriteError()
+    monkeypatch.setattr(WriteClient, 'request', forward)
+    client, headers = logged_client(tmp_path)
+    base = '/api/accounts/acct_primary/manual-holdings'
+    assert client.get(base).status_code == 200
+    for query in ('include_zero=1', 'include_zero=True', 'x=true', 'include_zero=true&include_zero=false'):
+        assert client.get(base+'?'+query).status_code == 400
+    payload = dict(broker='中金财富', asset_id='ABC', asset_name='ABC', asset_type='a_stock', quantity='2', currency='CNY')
+    assert client.post('/api/accounts/acct_hidden/manual-holdings', json=payload, headers=headers).status_code == 404
+    for qty in (1, 1.2, True, 'NaN', 'Infinity', '1e3', '01', ''):
+        assert client.post(base, json={**payload, 'quantity': qty}, headers=headers).status_code == 422
+    response = client.post(base, json={**payload, 'asset_id': ' cny-futu-pending '}, headers=headers)
+    assert response.status_code == 422 and response.json()['error_code'] == 'RESERVED_FUTU_ASSET'
+    assert client.patch(base+'/id', json={'asset_id': 'X', 'expected_row_version': 1}, headers=headers).status_code == 400
+    for version in (True, '1', 0, -1):
+        assert client.request('DELETE', base+'/id', json={'confirm': True, 'expected_row_version': version}, headers=headers).status_code == 422
+    for patch in ({'Origin': 'http://127.0.0.2:8767'}, {'X-CSRF-Token': ''}, {'Content-Type': 'text/plain'}):
+        assert client.post(base, json=payload, headers={**headers, **patch}).status_code in (400, 403, 415)
+    assert client.post(base, content='{"quantity":"1","quantity":"2"}', headers=headers).status_code == 400
+    assert client.post(base, content='x'*65537, headers=headers).status_code == 413
+    assert calls == []
+    assert client.post(base, json=payload, headers=headers).status_code == 503
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize('code,status,target', [
+    ('HOLDING_ALREADY_EXISTS', 409, 'HOLDING_ALREADY_EXISTS'),
+    ('HOLDING_VERSION_CONFLICT', 409, 'VERSION_CONFLICT'),
+    ('FUTU_MANAGED_HOLDING_READONLY', 409, 'FUTU_HOLDING_READONLY'),
+    ('AMBIGUOUS_FUTU_BROKER_ALIAS', 409, 'FUTU_HOLDING_READONLY'),
+    ('AMBIGUOUS_BROKER_NAME', 409, 'BROKER_NAME_CONFLICT'),
+    ('RESERVED_FUTU_ASSET', 422, 'RESERVED_FUTU_ASSET'),
+    ('EFFECT_APPLYING_IN_PROGRESS', 409, 'EFFECT_IN_PROGRESS'),
+    ('ACCOUNT_ARCHIVED', 409, 'ACCOUNT_ARCHIVED'),
+    ('ACCOUNT_NOT_FOUND', 404, 'ACCOUNT_NOT_FOUND'),
+    ('HOLDING_NOT_FOUND', 404, 'RECORD_NOT_FOUND'),
+])
+def test_manual_error_mapping(code, status, target):
+    from src.web.write_client import mapped_error
+    result = mapped_error(status, code)
+    assert result.status == status and result.code == target
+
+
+@pytest.mark.parametrize('code', ['INVALID_HOLDING_PAYLOAD', 'INVALID_BROKER_IDENTITY', 'NUMERIC_PRECISION_EXCEEDED', 'CASH_PRECISION_EXCEEDED', 'INVALID_REQUEST'])
+def test_r2_holding_validation_errors_have_holding_guidance(code):
+    from src.web.write_client import mapped_error
+    error = mapped_error(422, code, holding=True)
+    assert error.status == 422 and '持仓' in error.message and '数量' in error.message
+    assert '汇率证据' not in error.message

@@ -29,7 +29,7 @@ from .auth import (
 )
 from .config import WebSettings
 from .write_client import WriteClient, WriteError
-from .write_payload import prepare_payload
+from .write_payload import prepare_payload, prepare_holding_payload
 from .repository import ReadError, WebRepository
 from datetime import date
 
@@ -468,7 +468,7 @@ def create_app(
 
     writer = WriteClient(settings.api_base_url, settings.port)
 
-    async def write_cash(request, account, operation, record_id=None, effect_id=None):
+    async def write_cash(request, account, operation, record_id=None, effect_id=None, holding=False):
         if account not in settings.visible_accounts:
             return error_response(404, "ACCOUNT_NOT_FOUND", "未找到该账户", request=request)
         raw = await request.body()
@@ -479,10 +479,14 @@ def create_app(
         except (ValueError, UnicodeDecodeError):
             return error_response(400, "INVALID_REQUEST", "请提供有效且没有重复字段的 JSON", request=request)
         try:
-            payload = prepare_payload(parsed, operation)
+            payload = (prepare_holding_payload if holding else prepare_payload)(parsed, operation)
+            if holding and str(payload.get("asset_id", "")).strip().upper() == "CNY-FUTU-PENDING":
+                raise WriteError(422, "RESERVED_FUTU_ASSET", "富途在途资产为只读，无法手工维护")
+        except WriteError as exc:
+            return error_response(exc.status, exc.code, exc.message, request=request)
         except (ValueError, TypeError) as exc:
             return error_response(400 if str(exc) == "unknown keys" else 422, "INVALID_REQUEST", "请核对填写内容，请勿填写多余字段", request=request)
-        target = f"/internal/web/v1/accounts/{account}/cash-flows"
+        target = f"/internal/web/v1/accounts/{account}/" + ("holdings" if holding else "cash-flows")
         if record_id is not None:
             target += "/" + record_id
         if effect_id is not None:
@@ -513,6 +517,18 @@ def create_app(
     async def effect_confirm(request: Request, account: str, effect_id: str):
         return await write_cash(request, account, "confirm", effect_id=effect_id)
 
+    @application.post("/api/accounts/{account}/manual-holdings")
+    async def holding_create(request: Request, account: str):
+        return await write_cash(request, account, "create", holding=True)
+
+    @application.patch("/api/accounts/{account}/manual-holdings/{record_id}")
+    async def holding_update(request: Request, account: str, record_id: str):
+        return await write_cash(request, account, "update", record_id=record_id, holding=True)
+
+    @application.delete("/api/accounts/{account}/manual-holdings/{record_id}")
+    async def holding_delete(request: Request, account: str, record_id: str):
+        return await write_cash(request, account, "delete", record_id=record_id, holding=True)
+
     @application.get("/api/accounts")
     def accounts_read(request: Request) -> Response:
         return read_business(request, "accounts")
@@ -522,7 +538,7 @@ def create_app(
         # Visibility is checked before parameter validation to avoid enumeration.
         if account not in settings.visible_accounts:
             return error_response(404, "ACCOUNT_NOT_FOUND", "未找到请求的数据", request=request)
-        actions = {"overview", "nav-history", "snapshots", "holdings", "cash-flows", "quality"}
+        actions = {"overview", "nav-history", "snapshots", "holdings", "cash-flows", "quality", "manual-holdings"}
         if resource not in actions:
             return error_response(404, "NOT_FOUND", "未找到请求的数据", request=request)
         query = request.query_params
@@ -539,6 +555,10 @@ def create_app(
                 if date.fromisoformat(day).isoformat() != day:
                     raise ValueError
                 params = {"as_of": day}
+            if resource == "manual-holdings":
+                if set(query) - {"include_zero"} or len(query.getlist("include_zero")) > 1 or query.get("include_zero", "false") not in {"true", "false"}:
+                    raise ValueError
+                params = {"include_zero": query.get("include_zero") == "true"}
             if resource == "cash-flows":
                 if "year" in query:
                     year = query["year"]
