@@ -275,7 +275,9 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       if (!themeBtn) {
         return;
       }
-      themeBtn.textContent = getActiveTheme() === 'dark' ? '浅色模式' : '深色模式';
+      var dark = getActiveTheme() === 'dark';
+      themeBtn.dataset.themeIcon = dark ? 'sun' : 'moon';
+      themeBtn.querySelector('span').textContent = dark ? '浅色模式' : '深色模式';
       themeBtn.setAttribute('aria-label', '切换到' + themeBtn.textContent);
     }
 
@@ -291,6 +293,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
         syncThemeBtn();
       });
       syncThemeBtn();
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeBtn);
     }
 
     function setPwNotice(message) {
@@ -452,7 +455,15 @@ document.addEventListener('DOMContentLoaded', function () {
   function svg(tag, attrs) { const el = document.createElementNS('http://www.w3.org/2000/svg', tag); Object.entries(attrs).forEach(([k,v]) => el.setAttribute(k, String(v))); return el; }
   function fmt(value, digits=2) { if (value === null || value === undefined || value === '') return '—'; return Number(value).toLocaleString('zh-CN', { maximumFractionDigits: digits, minimumFractionDigits: digits }); }
   function percent(value, ratio=true) { return value === null || value === undefined ? '—' : fmt(Number(value)*(ratio ? 100 : 1))+'%'; }
-  function showNotice(id, text) { $(id).textContent = text || ''; $(id).hidden = !text; }
+  function icon(name) {
+    return $('workspace-icons').content.querySelector('[data-icon="' + name + '"]').cloneNode(true);
+  }
+  function showNotice(id, text) {
+    const notice = $(id);
+    notice.textContent = text || '';
+    if (text) notice.prepend(icon('alert'));
+    notice.hidden = !text;
+  }
   async function api(path, generation=state.generation) {
     const response = await fetch(path, { credentials: 'same-origin' });
     if (generation !== state.generation) return null;
@@ -469,10 +480,25 @@ document.addEventListener('DOMContentLoaded', function () {
     document.querySelectorAll('#workspace-nav button').forEach(b => { if (b.dataset.view === view) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current'); });
   }
   registry.filter(g => g.enabled).forEach(g => g.views.forEach(([view,label]) => {
-    const b = node('button',label); b.type='button'; b.dataset.view=view; b.addEventListener('click',()=>setView(view)); $('workspace-nav').append(b);
+    const b = node('button',label,'mino-nav-settle');
+    b.prepend(icon(view === 'cash' ? 'cashflows' : view));
+    b.type='button'; b.dataset.view=view; b.addEventListener('click',()=>setView(view)); $('workspace-nav').append(b);
   }));
+  const navToggle = $('nav-toggle');
+  navToggle.addEventListener('click', () => {
+    navToggle.setAttribute('aria-expanded', String(navToggle.getAttribute('aria-expanded') !== 'true'));
+  });
+  $('password-dialog').addEventListener('close', () => $('account-menu-btn').focus());
   $('account-menu-btn').addEventListener('click', () => { const open = $('account-menu').hidden; $('account-menu').hidden=!open; $('account-menu-btn').setAttribute('aria-expanded',String(open)); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { $('account-menu').hidden=true; $('quality-popover').hidden=true; $('account-menu-btn').setAttribute('aria-expanded','false'); $('quality-btn').setAttribute('aria-expanded','false'); } });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    for (const [panel, trigger] of [['account-menu','account-menu-btn'], ['quality-popover','quality-btn']]) {
+      if ($(panel).hidden) continue;
+      $(panel).hidden = true;
+      $(trigger).setAttribute('aria-expanded','false');
+      $(trigger).focus();
+    }
+  });
   document.addEventListener('click', e => { if (!e.target.closest('.account-settings')) { $('account-menu').hidden=true; $('account-menu-btn').setAttribute('aria-expanded','false'); } if (!e.target.closest('.portfolio-context')) { $('quality-popover').hidden=true; $('quality-btn').setAttribute('aria-expanded','false'); } });
   function renderRefresh(sync) {
     const refresh = sync.futu_refresh || {};
@@ -534,7 +560,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const body=$('history-table').tBodies[0]; body.replaceChildren();
     for(const r of state.history.slice(0,state.expanded ? undefined : 30)) {
       const tr=node('tr'); const td=cell(tr,'');
-      if(r.has_holdings_snapshot) { const b=node('button',r.date,'date-link-btn'); b.type='button'; b.title='查看该日快照'; b.addEventListener('click',guarded(async()=> { state.asOf=r.date; $('snapshot-select').value=r.date; await loadHoldings(); $('history-dialog').close(); setView('holdings'); }));td.append(b); } else td.textContent=r.date;
+      if(r.has_holdings_snapshot) { const b=node('button',r.date,'date-link-btn'); b.type='button'; b.title='查看该日快照'; b.append(icon('arrow-right')); b.addEventListener('click',guarded(async()=> { state.asOf=r.date; $('snapshot-select').value=r.date; await loadHoldings(); $('history-dialog').close(); setView('holdings'); }));td.append(b); } else td.textContent=r.date;
       for(const key of ['total_value','nav','shares','pnl','cash_flow','mtd_nav_change','mtd_pnl','ytd_nav_change','ytd_pnl','stock_weight','cash_weight']) cell(tr,key.includes('change')||key.includes('weight')?percent(r[key]):fmt(r[key],key==='nav'?6:2),(r.metric_null_reasons[key] || {}).label);
       cell(tr,r.finality_status==='final'?'已确认':'待核实'); body.append(tr);
     }
@@ -557,9 +583,22 @@ document.addEventListener('DOMContentLoaded', function () {
     const order=['equity','fund','option','cash_and_mmf','pending_asset','other','historical_unknown'];
     for(const cat of order) {
       const group=rows.filter(r=>(['cash','mmf'].includes(r.normalized_category)?'cash_and_mmf':r.normalized_category)===cat); if(!group.length) continue;
-      const heading=node('tr',undefined,'group-total'); const total=decimalSum(group.map(r=>r.market_value_cny)); const td=cell(heading,(labels[cat]||cat)+' · 小计 '+(total===null?'—（含未估值资产）':total)+' CNY'); td.colSpan=8; body.append(heading);
+      const heading=node('tr',undefined,'group-total'); const total=decimalSum(group.map(r=>r.market_value_cny)); const td=cell(heading,(labels[cat]||cat)+' · 小计 '+(total===null?'—（含未估值资产）':total)+' CNY'); td.colSpan=8;
+      const fold = node('button', td.textContent);
+      fold.type = 'button';
+      fold.prepend(icon('chevron-down'));
+      fold.setAttribute('aria-expanded', 'true');
+      const members = [];
+      fold.addEventListener('click', () => {
+        const collapsed = fold.getAttribute('aria-expanded') === 'true';
+        fold.dataset.collapsed = String(collapsed);
+        fold.setAttribute('aria-expanded', String(!collapsed));
+        for (const member of members) member.hidden = collapsed;
+      });
+      td.replaceChildren(fold);
+      body.append(heading);
       for(const r of group) {
-        const tr=node('tr');const name=cell(tr,r.asset_name || r.asset_id);name.append(node('span',r.asset_id,'asset-secondary'));
+        const tr=node('tr');members.push(tr);const name=cell(tr,r.asset_name || r.asset_id);name.append(node('span',r.asset_id,'asset-secondary'));
         cell(tr,r.broker || (r.brokers || []).join(' / '));cell(tr,r.asset_class || '—');cell(tr,r.quantity_applicable?fmt(r.quantity,4):'—');cell(tr,r.price === null || r.price === undefined ? '—' : fmt(r.price,4)+(r.currency ? ' '+r.currency : ''));cell(tr,fmt(r.avg_cost,4));cell(tr,fmt(r.market_value_cny),r.market_value_cny===null?'尚未估值':undefined);cell(tr,percent(r.weight));body.append(tr);
       }
     }
@@ -598,6 +637,7 @@ document.addEventListener('DOMContentLoaded', function () {
       const tr=node('tr');cell(tr,(r.asset_name||'—')+' / '+r.asset_id);cell(tr,r.broker);cell(tr,Array.from($('holding-asset-type').options).find(o=>o.value===r.asset_type)?.textContent||'—');cell(tr,r.quantity??'待核实');cell(tr,(r.avg_cost??'—')+' / '+r.currency);cell(tr,(r.asset_class||'—')+' / '+(r.updated_at_bj||'—'));
       const readonlyLabels={ACCOUNT_ARCHIVED:'账户归档 · 只读',RESERVED_FUTU_ASSET:'富途在途 · 只读',FUTU_SYNC:'富途同步 · 只读',FUTU_BROKER_SCOPE:'富途同步 · 只读',INVALID_BROKER_IDENTITY:'券商待核实 · 只读'};
       const status=cell(tr,'');status.append(node('span',r.editable_by_manual?'手工维护':readonlyLabels[r.readonly_reason]||'持仓待核实 · 只读','readonly-badge'));
+      if (!r.editable_by_manual) status.firstChild.prepend(icon('sync-lock'));
       const actions=cell(tr,'');if(r.editable_by_manual){const group=node('div',undefined,'cash-row-actions');group.append(cashButton('编辑',()=>openHolding(r)),cashButton('删除',()=>openHoldingDelete(r),false,'btn-danger-ghost'));actions.append(group);}else actions.textContent='—';body.append(tr);
     }
   }
@@ -718,7 +758,11 @@ document.addEventListener('DOMContentLoaded', function () {
     invalidatePreview();const payload=effectPayload();const result=await cashWrite('cash-flows/effects/'+encodeURIComponent(cashEffect.effect_id)+'/preview','POST',payload);
     cashPreview={payload,hash:result.preview_hash};
     const detail=$('effect-preview-detail');detail.append(node('p',result.mode==='record_only'||result.target_source==='futu_posting_record_only'?'仅登记核对，不改动现金余额':'请核对以下现金余额变化后确认'));
-    for(const row of result.target_rows||[]) detail.append(node('p',(row.target?.broker||cashEffect.broker)+' · '+(row.target?.currency||'')+'：当前 '+(row.before?.quantity||'0')+' → 确认后 '+row.target_quantity+'（流水差额 '+row.delta+'）'));
+    for(const row of result.target_rows||[]) {
+      const line = node('p',(row.target?.broker||cashEffect.broker)+' · '+(row.target?.currency||'')+'：当前 '+(row.before?.quantity||'0'));
+      line.append(icon('arrow-right'), '确认后 '+row.target_quantity+'（流水差额 '+row.delta+'）');
+      detail.append(line);
+    }
     if(!(result.target_rows||[]).length && result.before) detail.append(node('p','当前余额：'+result.before.quantity));
     $('effect-confirm').disabled=false;
   }));
@@ -747,10 +791,18 @@ document.addEventListener('DOMContentLoaded', function () {
     $('cash-summary').textContent='入金 '+fmt(data.summary.total_deposit_cny)+' · 出金 '+fmt(data.summary.total_withdraw_cny)+' · 净流入 '+fmt(data.summary.net_cny)+' CNY · 待核实 '+data.summary.pending_reconcile_count+' 笔';
     $('cash-broker-options').replaceChildren(...(data.known_brokers||[]).map(v=>{const o=node('option');o.value=v;return o;}));
     const pending=$('cash-pending');pending.replaceChildren();pending.hidden=!(data.pending_effects||[]).length;
-    if(!pending.hidden) pending.append(node('h2','待核对现金影响'));
+    if (!pending.hidden) {
+      const heading = node('h2','待核对现金影响');
+      heading.prepend(icon('alert'));
+      pending.append(heading);
+    }
     for(const e of data.pending_effects||[]) {const row=node('p',(e.deleted?'删除核对 · ':'')+(e.broker||'')+' · '+(e.flow_date||''));row.append(cashButton(e.can_confirm_effect?'预览并确认':'等待处理',()=>openEffect(e),!e.can_confirm_effect));pending.append(row);}
     const body=$('cash-table').tBodies[0];body.replaceChildren();
-    for(const r of data.items) {const tr=node('tr');cell(tr,r.flow_date);cell(tr,r.broker);cell(tr,r.flow_type==='DEPOSIT'?'入金':r.flow_type==='WITHDRAW'?'出金':'待核实');cell(tr,fmt(r.amount)+' '+r.currency);cell(tr,fmt(r.exchange_rate,4));cell(tr,fmt(r.cny_amount));const td=cell(tr,r.remark || '—');if(r.is_pending_reconcile || (r.latest_effect && !['applied','record_only'].includes(r.latest_effect.state)))td.append(node('span',' 待核实','effect-badge'));
+    for(const r of data.items) {const tr=node('tr');cell(tr,r.flow_date);cell(tr,r.broker);cell(tr,r.flow_type==='DEPOSIT'?'入金':r.flow_type==='WITHDRAW'?'出金':'待核实');cell(tr,fmt(r.amount)+' '+r.currency);cell(tr,fmt(r.exchange_rate,4));cell(tr,fmt(r.cny_amount));const td=cell(tr,r.remark || '—');if(r.is_pending_reconcile || (r.latest_effect && !['applied','record_only'].includes(r.latest_effect.state))){
+        const badge = node('span',' 待核实','effect-badge');
+        badge.prepend(icon('alert'));
+        td.append(badge);
+      }
       const actions=cell(tr,'');const group=node('div',undefined,'cash-row-actions');
       group.append(cashButton('编辑',()=>openCash('',r),!r.can_modify),cashButton('删除',()=>openDelete(r),!r.can_modify,'btn-danger-ghost'));
       if(!r.can_modify) for(const b of group.children) b.title=r.modify_blocked_reason==='ACCOUNT_ARCHIVED'?'该账户已归档':'现金影响正在处理中，请稍后重试';
@@ -779,7 +831,9 @@ document.addEventListener('DOMContentLoaded', function () {
     const data=await api(path('overview'),generation);if(!data)return;
     renderKpis(data);quality=data.quality_summary;
     showNotice('overview-update',(data.post_snapshot_holdings_update || {}).detected ? data.post_snapshot_holdings_update.message : '');
-    $('snapshot-time').textContent='快照时间 '+(data.snapshot_context.valuation_as_of_bj||'—');$('sync-time').textContent='富途最近同步 '+(data.sync_status.online_sync_at_bj||'—（暂无同步记录）');$('quality-btn').textContent=qualityLabels[quality.overall_status] || '质量待核实';renderRefresh(data.sync_status);
+    $('snapshot-time').textContent='快照时间 '+(data.snapshot_context.valuation_as_of_bj||'—');$('sync-time').textContent='富途最近同步 '+(data.sync_status.online_sync_at_bj||'—（暂无同步记录）');$('quality-btn').textContent=qualityLabels[quality.overall_status] || '质量待核实';
+    if (quality.overall_status !== 'trusted') $('quality-btn').prepend(icon('alert'));
+    renderRefresh(data.sync_status);
     allocation('category-allocation',(data.allocation_breakdown||{}).by_category||[]);allocation('broker-allocation',(data.allocation_breakdown||{}).by_broker||[],true);
     const snapshots=await api(path('snapshots'),generation);if(!snapshots)return;
     $('snapshot-select').replaceChildren(...snapshots.snapshots.map(r=> {const opt=node('option',r.as_of);opt.value=r.as_of;return opt;}));

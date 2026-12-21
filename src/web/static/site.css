@@ -132,14 +132,9 @@
   border: 1px solid rgba(178, 94, 9, 0.26);
 }
 
-.notice-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: currentColor;
-  margin-top: 6px;
-  flex-shrink: 0;
-}
+.notice-box .mino-ico { margin-top: 1px; }
+.notice-info .mino-ico { display: none; }
+:is(.eye-btn, .modal-close-btn) { padding: 0; }
 
 /* Shared Form Controls */
 .field {
@@ -644,13 +639,15 @@
 .sidebar { background: var(--surface); border-right: 1px solid var(--border); padding: 28px 16px 20px; display: flex; flex-direction: column; gap: 48px; }
 .sidebar .brand-inline { padding-left: 12px; color: var(--text); text-decoration: none; }
 .nav-label { font-size: 12px; color: var(--muted); padding: 0 12px 8px; }
-#workspace-nav button { display: block; width: 100%; text-align: left; border: 0; background: transparent; color: var(--text-2); padding: 0 12px; margin: 4px 0; }
+#workspace-nav button { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; width: 100%; text-align: left; border: 0; background: transparent; color: var(--text-2); padding: 0 12px; margin: 4px 0; }
 #workspace-nav button[aria-current="page"] { background: var(--accent-soft); color: var(--accent); }
-.account-settings { margin-top: auto; position: relative; }
-.account-settings > button { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.account-settings { min-width: 0; margin-top: auto; position: relative; }
+.account-settings > button { display: flex; align-items: center; gap: 4px; width: 100%; }
+#current-username { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#nav-toggle { display: none; }
 .account-menu { position: absolute; bottom: 48px; left: 0; width: 230px; padding: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-pop); z-index: 5; }
 .account-menu p { padding: 8px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-.account-menu button { width: 100%; border: 0; text-align: left; background: transparent; color: var(--text); padding: 0 8px; }
+.account-menu button { display: flex; align-items: center; gap: 6px; width: 100%; border: 0; text-align: left; background: transparent; color: var(--text); padding: 0 8px; }
 .business-main { min-width: 0; overflow-y: auto; padding: 28px 36px 48px; }
 .business-main h1 { font-size: 24px; font-weight: 600; margin: 30px 0 20px; }
 .business-main h2, .history-drawer h2 { font-size: 16px; font-weight: 600; margin: 0; }
@@ -718,11 +715,13 @@ th:first-child, td:first-child { text-align: left; }
 @media (max-width: 1000px) { .business-main { padding: 24px; } .mino-workspace { grid-template-columns: 190px minmax(0, 1fr); } .portfolio-context { flex-wrap: wrap; gap: 12px; } }
 @media (max-width: 700px) {
   .mino-workspace { display: block; height: auto; min-height: 100dvh; }
-  .sidebar { position: relative; padding: 16px; gap: 12px; border-right: 0; border-bottom: 1px solid var(--border); }
-  #workspace-nav { display: flex; gap: 8px; }
+  .sidebar { display: grid; grid-template-columns: auto 44px minmax(0, 1fr); align-items: center; padding: 16px; gap: 12px 6px; border-right: 0; border-bottom: 1px solid var(--border); }
+  #nav-toggle { display: grid; place-items: center; border: 0; background: transparent; color: var(--text-2); }
+  #nav-toggle[aria-expanded="false"] + #workspace-nav { display: none; }
+  #workspace-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-column: 1 / -1; gap: 8px; }
   .nav-label { display: none; }
-  #workspace-nav button { text-align: center; }
-  .account-settings { position: absolute; right: 12px; top: 12px; max-width: 180px; }
+  #workspace-nav button { justify-content: center; }
+  .account-settings { grid-area: 1 / 3; justify-self: end; max-width: 100%; }
   .account-menu { bottom: auto; top: 50px; left: auto; right: 0; }
   .business-main { padding: 20px 16px 36px; overflow: visible; }
   .context-times { width: 100%; order: 3; }
@@ -739,6 +738,10 @@ th:first-child, td:first-child { text-align: left; }
   .segmented button { padding: 0 10px; }
   .history-drawer { width: 100vw; padding: 16px; }
   #nav-chart { height: 200px; }
+}
+/* Three 12px-padded columns need 366px for 20px + 6px + four 14px characters. */
+@media (max-width: 365px) {
+  #workspace-nav .mino-ico { display: none; }
 }
 @media (max-width: 700px), (pointer: coarse) {
   .sidebar .brand-inline { min-height: 44px; width: fit-content; }
@@ -789,3 +792,24 @@ th:first-child, td:first-child { text-align: left; }
 
 .holding-mode-tabs { margin-bottom: 12px; }
 .holding-mode-tabs [role="tab"][aria-selected="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+/* Scheme B controls keep native inputs, pickers and focus targets. */
+:is(.btn-secondary, .quality-badge, .date-link-btn):has(> .mino-ico),
+.group-total button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap; }
+#account-menu-btn { justify-content: flex-start; gap: 4px; }
+.group-total td { padding-block: 4px; }
+.group-total button { background: transparent; color: inherit; border: 0; padding-inline: 0 12px; }
+.icon-field { display: inline-grid; position: relative; min-width: 0; max-width: 100%; vertical-align: middle; }
+.icon-field .mino-ico { position: absolute; top: 50%; translate: 0 -50%; right: 12px; color: var(--muted); pointer-events: none; }
+.icon-field select { appearance: none; }
+.business-main .icon-field select,
+:is(#holding-form, #cash-form, #effect-confirm-dialog) .icon-field select { padding-right: 36px; }
+.icon-field select:open + .mino-ico .fold-chev { transform: rotate(180deg); }
+.icon-field [data-icon="search"] { left: 12px; }
+.business-main .icon-field input[type="search"] { padding-left: 36px; }
+#cash-date::-webkit-calendar-picker-indicator { opacity: 0; }
+.icon-field:focus-within .mino-ico { color: var(--accent); }
+:is(.subtle-notice, p[role="alert"], .readonly-badge, #cash-pending h2) > .mino-ico { margin-right: 6px; vertical-align: -3px; }
+#effect-preview-detail .mino-ico { margin-inline: 4px; }
+.modal-head h2 { margin: 0; }
+.modal-close-btn { flex-shrink: 0; }

@@ -1,0 +1,238 @@
+/* ============================================================================
+ * Mino Icon System — Scheme B (Geometric Duotone, B4 Logo DNA)
+ * Production-ready, zero-dependency stylesheet for Web & Phase 2
+ *
+ * Conventions:
+ * - All 18 icons share viewBox="0 0 24 24", round linecap & linejoin
+ * - Sizes: .mino-ico-20 (20px, stroke 1.75), .mino-ico-16 (16px, stroke 1.6),
+ *          .mino-ico-14 (14px, stroke 1.6)
+ * - Closed-container icons receive B4-derived soft duotone fill (.ico-fill /
+ *   .ico-fill-hi / .ico-fill-header) when active, focused, or warning.
+ * - Open-stroke directional/control icons remain crisp pure lines (no box-in-box).
+ * - Damped motion: 180ms cubic-bezier(0.2, 0.8, 0.2, 1), auto-degrades to
+ *   0.01ms under prefers-reduced-motion: reduce.
+ * ============================================================================ */
+
+:root {
+  --mino-ico-color: currentColor;
+  --mino-ico-brand: #1456EE;
+  --mino-ico-fill: rgba(103, 152, 255, 0.22);
+  --mino-ico-fill-hi: rgba(103, 152, 255, 0.56);
+  --mino-ico-fill-soft: rgba(103, 152, 255, 0.16);
+  --mino-ico-warn: #B45309;
+  --mino-ico-warn-fill: rgba(245, 158, 11, 0.20);
+  --mino-ico-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --mino-ico-dur: 180ms;
+}
+
+:root[data-theme="dark"],
+.theme-dark {
+  --mino-ico-brand: #6EA0FF;
+  --mino-ico-fill: rgba(103, 152, 255, 0.30);
+  --mino-ico-fill-hi: rgba(103, 152, 255, 0.62);
+  --mino-ico-fill-soft: rgba(103, 152, 255, 0.22);
+  --mino-ico-warn: #FBBF24;
+  --mino-ico-warn-fill: rgba(251, 191, 36, 0.24);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --mino-ico-brand: #6EA0FF;
+    --mino-ico-fill: rgba(103, 152, 255, 0.30);
+    --mino-ico-fill-hi: rgba(103, 152, 255, 0.62);
+    --mino-ico-fill-soft: rgba(103, 152, 255, 0.22);
+    --mino-ico-warn: #FBBF24;
+    --mino-ico-warn-fill: rgba(251, 191, 36, 0.24);
+  }
+}
+
+/* Monochrome / Neutral High-Contrast Adaptation (e.g., Wireframe Specs) */
+.mino-icons-neutral {
+  --mino-ico-brand: #111111;
+  --mino-ico-fill: rgba(17, 17, 17, 0.13);
+  --mino-ico-fill-hi: rgba(17, 17, 17, 0.34);
+  --mino-ico-fill-soft: rgba(17, 17, 17, 0.10);
+  --mino-ico-warn: #111111;
+  --mino-ico-warn-fill: rgba(17, 17, 17, 0.14);
+}
+
+/* Base SVG Geometry */
+.mino-ico {
+  display: inline-block;
+  flex: 0 0 auto;
+  vertical-align: middle;
+  overflow: visible;
+  stroke: var(--mino-ico-color);
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition:
+    transform var(--mino-ico-dur) var(--mino-ico-ease),
+    opacity var(--mino-ico-dur) var(--mino-ico-ease),
+    color var(--mino-ico-dur) var(--mino-ico-ease);
+}
+.mino-ico * {
+  transition:
+    transform var(--mino-ico-dur) var(--mino-ico-ease),
+    opacity var(--mino-ico-dur) var(--mino-ico-ease),
+    fill var(--mino-ico-dur) var(--mino-ico-ease),
+    stroke-dashoffset var(--mino-ico-dur) var(--mino-ico-ease),
+    color var(--mino-ico-dur) var(--mino-ico-ease);
+}
+
+.mino-ico-20 { width: 20px; height: 20px; stroke-width: 1.75; }
+.mino-ico-16 { width: 16px; height: 16px; stroke-width: 1.6; }
+.mino-ico-14 { width: 14px; height: 14px; stroke-width: 1.6; }
+
+/* Semantic Sub-Layers */
+.mino-ico .ico-fill,
+.mino-ico .ico-fill-hi,
+.mino-ico .ico-fill-header {
+  stroke: none;
+  fill: transparent;
+  opacity: 0;
+}
+.mino-ico .ico-dot {
+  stroke: none;
+  fill: currentColor;
+}
+
+/* Closed-Container Duotone Activation (Active / Expanded / Focused) */
+:is(.is-active, .is-open, [aria-current="page"], [aria-expanded="true"], [data-active="true"]) > .mino-ico .ico-fill,
+:is(.is-active, .is-open, [aria-current="page"], [aria-expanded="true"], [data-active="true"]) > .mino-ico .ico-fill-header,
+:is(.is-active, .is-open, [aria-current="page"], [aria-expanded="true"], [data-active="true"]) .mino-ico .ico-fill,
+:is(.is-active, .is-open, [aria-current="page"], [aria-expanded="true"], [data-active="true"]) .mino-ico .ico-fill-header,
+:focus-within > .mino-ico[data-focus-fill] .ico-fill,
+:focus-within > .mino-ico[data-focus-fill] .ico-fill-header {
+  fill: var(--mino-ico-fill);
+  opacity: 1;
+}
+
+/* Overview B4 Top-Right Quadrant Highlight */
+:is(.is-active, [aria-current="page"], [data-active="true"]) .mino-ico[data-icon="overview"] .ico-fill {
+  fill: var(--mino-ico-fill-soft);
+  opacity: 1;
+}
+:is(.is-active, [aria-current="page"], [data-active="true"]) .mino-ico[data-icon="overview"] .ico-fill-hi {
+  fill: var(--mino-ico-fill-hi);
+  opacity: 1;
+}
+
+/* Independent Risk Alert — Always Prominent, Never Muted */
+.mino-ico[data-icon="alert"] {
+  color: var(--mino-ico-warn);
+}
+.mino-ico[data-icon="alert"] .ico-fill {
+  fill: var(--mino-ico-warn-fill);
+  opacity: 1;
+}
+
+/* Sync/Lock Subtle Hover Fill */
+:is(button, a, .sync-pill):hover .mino-ico[data-icon="sync-lock"] .ico-fill {
+  fill: var(--mino-ico-fill-soft);
+  opacity: 1;
+}
+
+/* Transform Origins */
+.mino-ico .menu-top    { transform-origin: 12px 6.5px; }
+.mino-ico .menu-mid    { transform-origin: 12px 12px; }
+.mino-ico .menu-bot    { transform-origin: 12px 17.5px; }
+.mino-ico .gear-body   { transform-origin: 12px 12px; }
+.mino-ico .fold-chev   { transform-origin: 12px 12px; }
+.mino-ico .close-x     { transform-origin: 12px 12px; }
+.mino-ico .plus-cross  { transform-origin: 12px 12px; }
+.mino-ico .sun-group   { transform-origin: 12px 12px; }
+.mino-ico .moon-group  { transform-origin: 12px 12px; }
+
+/* 1. Nav Active Micro-Scale Settle */
+@keyframes mino-ico-settle {
+  0%   { transform: scale(0.92); }
+  65%  { transform: scale(1.04); }
+  100% { transform: scale(1); }
+}
+.mino-nav-settle:is(.is-active, [aria-current="page"]) .mino-ico {
+  animation: mino-ico-settle var(--mino-ico-dur) var(--mino-ico-ease);
+}
+
+/* 2. Settings Gear 45deg Rotation */
+:is(.is-active, .is-expanded, [aria-expanded="true"]) .mino-ico .gear-body {
+  transform: rotate(45deg);
+}
+
+/* 3. Mobile Menu ≡ <-> × Smooth Morph */
+:is(.is-open, [aria-expanded="true"]) .mino-ico .menu-top {
+  transform: translateY(5.5px) rotate(45deg);
+}
+:is(.is-open, [aria-expanded="true"]) .mino-ico .menu-mid {
+  transform: scaleX(0.15);
+  opacity: 0;
+}
+:is(.is-open, [aria-expanded="true"]) .mino-ico .menu-bot {
+  transform: translateY(-5.5px) rotate(-45deg);
+}
+
+/* 4. Collapsible Group Fold (-90deg) & Dropdown Flip (180deg) */
+:is(.is-collapsed, [data-collapsed="true"]) .mino-ico .fold-chev {
+  transform: rotate(-90deg);
+}
+:is(.is-dropdown-open, details[open] > summary) .mino-ico .fold-chev {
+  transform: rotate(180deg);
+}
+
+/* 5. Directional Hover Nudge (±2.5px) */
+:is(button, a):hover .mino-ico[data-icon="arrow-right"],
+:is(button, a):hover .mino-ico[data-icon="chevron-right"] {
+  transform: translateX(2.5px);
+}
+:is(button, a):hover .mino-ico[data-icon="back"] {
+  transform: translateX(-2.5px);
+}
+
+/* 6. Close × & Plus + Subtle Quarter-Turn on Hover */
+:is(button, a):hover .mino-ico .close-x,
+:is(button, a):hover .mino-ico .plus-cross {
+  transform: rotate(90deg);
+}
+
+/* 7. Password Eye / Eye-Off Real SVG <mask> Slash Draw-Out */
+.mino-ico .eye-slash {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  opacity: 0;
+}
+.mino-ico .eye-mask-cut {
+  stroke: #000000;
+  stroke-width: 3.6;
+  stroke-linecap: round;
+  stroke-dasharray: 24;
+  stroke-dashoffset: 24;
+  opacity: 0;
+}
+:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle]) .mino-ico .eye-slash,
+:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle]) .mino-ico .eye-mask-cut {
+  stroke-dashoffset: 0;
+  opacity: 1;
+}
+
+/* 8. Sun / Moon Theme Cross-Rotate */
+.mino-ico[data-icon="theme"] .sun-group  { opacity: 0; transform: rotate(-45deg) scale(0.55); }
+.mino-ico[data-icon="theme"] .moon-group { opacity: 1; transform: rotate(0deg) scale(1); }
+:is(.is-sun, [data-theme-icon="sun"], :root[data-theme="dark"] .mino-auto-theme) .mino-ico[data-icon="theme"] .sun-group {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+:is(.is-sun, [data-theme-icon="sun"], :root[data-theme="dark"] .mino-auto-theme) .mino-ico[data-icon="theme"] .moon-group {
+  opacity: 0;
+  transform: rotate(45deg) scale(0.55);
+}
+
+/* Accessibility: Automatic Reduced Motion Degrade */
+@media (prefers-reduced-motion: reduce) {
+  .mino-ico,
+  .mino-ico *,
+  .mino-nav-settle:is(.is-active, [aria-current="page"]) .mino-ico {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
