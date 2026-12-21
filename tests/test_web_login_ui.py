@@ -59,7 +59,7 @@ def _make_app(tmp_path: Path, *, port: int = 8767):
         default_account="acct_primary",
         rate_limit=RateLimitConfig(),
     )
-    from web_data_support import seed_portfolio
+    from tests.web_data_support import seed_portfolio
     seed_portfolio(settings)
     auth = AuthStore.initialize(settings.auth_db_path, "initial-pw-123", username="user")
     return settings, auth, create_app(settings, auth)
@@ -235,7 +235,7 @@ def test_headless_chrome_e2e_video_login_password_change_and_zero_csp_errors(tmp
     run_chrome_flow(tmp_path)
 
 
-def run_chrome_flow(tmp_path: Path, workspace_flow=None):
+def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_statuses=(401,)):
     import websockets
 
     web_port = _find_free_port()
@@ -333,7 +333,7 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None):
                             if entry.get("level") == "error":
                                 # Ignore expected HTTP 401/403 network status logs when testing wrong password
                                 text = str(entry.get("text", ""))
-                                if "status of 401" not in text:
+                                if not any(f"status of {status}" in text for status in expected_network_statuses):
                                     console_errors.append(text)
 
                 async def eval_js(expr: str):
@@ -395,7 +395,7 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None):
 
                 async def check_button_sizes(selector: str, expected: list[int]):
                     sizes = await eval_js(f"""
-                        [...document.querySelectorAll('{selector}')].map(button => {{
+                        [...document.querySelectorAll('{selector}')].filter(button => button.getClientRects().length).map(button => {{
                             const style = getComputedStyle(button);
                             return [button.offsetHeight, parseInt(style.borderRadius), parseInt(style.paddingLeft)];
                         }})

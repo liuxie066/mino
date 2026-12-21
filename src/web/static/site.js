@@ -576,6 +576,103 @@ document.addEventListener('DOMContentLoaded', function () {
   $('latest-snapshot-btn').addEventListener('click',guarded(async()=> {state.asOf='';$('snapshot-select').selectedIndex=0;await loadHoldings();}));
   $('holdings-mode-btn').addEventListener('click',()=> {state.merged=!state.merged;$('holdings-mode-btn').textContent=state.merged?'明细视图':'合并视图';$('holdings-mode-btn').setAttribute('aria-pressed',String(state.merged));renderHoldings();});
   $('category-filter').addEventListener('change',renderHoldings);$('holdings-search').addEventListener('input',renderHoldings);
+  let cashEditing=null, cashDeleting=null, cashEffect=null, cashPreview=null, cashRequestId=null, cashAccount='';
+  const createNote='保存后仅登记外部出入金流水并留存审计记录，不会自动重算历史净值，也不会直接修改对应券商的现金余额。如属生效期内的流水，将生成待确认项，需确认后才会同步现金余额或放行后续净值记录。';
+  const editNote='修改流水（含备注）会生成新的待确认状态，不会自动重算历史净值，也不会立即改动现金余额；在完成确认前会暂停该账户后续正式净值写入。';
+  function cashFx() { $('cash-fx-fields').hidden=$('cash-currency').value==='CNY'; }
+  function cashNote() { $('cash-effect-note').textContent=(cashEditing?editNote:createNote)+($('cash-broker').value==='富途'?'富途现金余额由富途同步更新，登记现金流不会直接增减富途现金持仓。':''); }
+  function openCash(direction,row=null) {
+    cashAccount=state.account;cashEditing=row;cashRequestId=crypto.randomUUID?crypto.randomUUID():Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');$('cash-form').reset();
+    $('cash-drawer-title').textContent=row?'编辑现金流':direction==='DEPOSIT'?'记入金':'记出金';
+    $('cash-date').value=row?row.flow_date:new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+    $('cash-direction').value=row?(String(row.amount).startsWith('-')?'WITHDRAW':'DEPOSIT'):direction;
+    for(const [id,key] of [['broker','broker'],['currency','currency'],['rate','exchange_rate'],['remark','remark']]) if(row) $('cash-'+id).value=row[key]||'';
+    $('cash-amount').value=row?String(row.amount).replace(/^-/,''):'';
+    showNotice('cash-drawer-notice','');cashFx();cashNote();$('cash-drawer').showModal();
+  }
+  $('cash-add-deposit-btn').addEventListener('click',()=>openCash('DEPOSIT'));
+  $('cash-add-withdraw-btn').addEventListener('click',()=>openCash('WITHDRAW'));
+  $('cash-currency').addEventListener('change',cashFx);$('cash-broker').addEventListener('input',cashNote);
+  document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
+  async function cashWrite(resource,method,payload) {
+    if(cashAccount!==state.account) throw new Error('账户已切换，请关闭后重新打开表单');
+    let response;
+    try { response=await fetch(path(resource),{method,credentials:'same-origin',headers:{'Content-Type':'application/json','X-CSRF-Token':document.querySelector('meta[name="csrf-token"]').content},body:JSON.stringify(payload)}); }
+    catch(_err) {throw new Error('写入服务暂不可用，请稍后重试（只读页面不受影响）');}
+    let data;
+    try {data=await response.json();} catch(_err) {throw new Error('写入服务暂不可用，请稍后重试（只读页面不受影响）');}
+    if(!data || typeof data!=='object' || Array.isArray(data)) throw new Error('写入服务暂不可用，请稍后重试（只读页面不受影响）');
+    if(response.status===401) {location.assign('/login?login=expired');throw new Error('请先登录');}
+    if(!response.ok || data.success===false) throw new Error(data.message||'保存未完成，请重新核对');
+    return data;
+  }
+  async function cashBusy(button,notice,action) {
+    button.disabled=true;button.setAttribute('aria-busy','true');showNotice(notice,'');
+    try { await action(); } catch(err) {showNotice(notice,err.message);}
+    finally {button.disabled=false;button.removeAttribute('aria-busy');}
+  }
+  $('cash-form').addEventListener('submit',event=>{event.preventDefault();cashBusy($('cash-save'),'cash-drawer-notice',async()=>{
+    const foreign=$('cash-currency').value!=='CNY';
+    const payload={flow_date:$('cash-date').value,broker:$('cash-broker').value,direction:$('cash-direction').value,amount:$('cash-amount').value,currency:$('cash-currency').value,remark:$('cash-remark').value,
+      exchange_rate:foreign?$('cash-rate').value:null,rate_source:foreign?$('cash-rate-source').value:null,exchange_rate_evidence_type:foreign?$('cash-evidence').value:null};
+    if(cashEditing) payload.expected_updated_at_utc=cashEditing.updated_at_utc;else payload.client_request_id=cashRequestId;
+    const result=await cashWrite('cash-flows'+(cashEditing?'/'+encodeURIComponent(cashEditing.record_id):''),cashEditing?'PATCH':'POST',payload);
+    $('cash-drawer').close();cashRequestId=null;await loadCash();
+    if(result.discovery_status==='pending_scan') showNotice('business-notice','已保存，待系统扫描后请在现金流页确认核对。');
+  });});
+  function openDelete(row) {
+    cashAccount=state.account;cashDeleting=row;$('cash-delete-summary').textContent=row.flow_date+' · '+row.broker+' · '+row.amount+' '+row.currency;
+    const prefix='删除后将永久移除这条现金流记录（保留操作审计日志）。此操作不会自动重算历史净值，';
+    $('cash-delete-note').textContent=prefix+(row.broker==='富途'?'也不会改动富途现金持仓；系统会生成待确认项，确认闭环前将暂停后续正式净值写入。':row.latest_effect?.state==='applied' && row.latest_effect?.mode==='apply'?'也不会立即回滚该券商的现金余额；系统会生成一条待确认的删除核对项，需人工确认是否冲销现金余额，确认前将暂停后续正式净值写入。':'也不会改动任何现金余额；如已生成待确认项，仍需完成一次删除确认闭环。');
+    showNotice('cash-delete-notice','');$('delete-confirm-dialog').showModal();
+  }
+  $('cash-delete-submit').addEventListener('click',()=>cashBusy($('cash-delete-submit'),'cash-delete-notice',async()=>{
+    const result=await cashWrite('cash-flows/'+encodeURIComponent(cashDeleting.record_id),'DELETE',{expected_updated_at_utc:cashDeleting.updated_at_utc,confirm:true});
+    $('delete-confirm-dialog').close();await loadCash();
+    if(result.discovery_status==='pending_scan') showNotice('business-notice','已删除台账，待系统扫描后请完成删除核对。');
+  }));
+  function invalidatePreview(){cashPreview=null;$('effect-confirm').disabled=true;$('effect-preview-detail').replaceChildren();}
+  function openEffect(effect) {
+    cashAccount=state.account;cashEffect=effect;invalidatePreview();
+    $('effect-summary').textContent=(effect.deleted?'删除核对 · ':'')+(effect.operation_legs||[]).map(leg=>leg.broker+' '+leg.currency+' '+leg.delta).join('；');
+    $('effect-action-label').hidden=!effect.requires_external_action;
+    $('effect-record-note').hidden=effect.requires_external_action;
+    $('effect-posting-fields').hidden=!effect.requires_futu_posting;
+    $('effect-action').value='';$('effect-reference').value='';$('effect-posted-at').value='';showNotice('effect-notice','');$('effect-confirm-dialog').showModal();
+  }
+  for(const id of ['effect-action','effect-reference','effect-posted-at']) $(id).addEventListener('input',invalidatePreview);
+  function effectPayload() {
+    const payload={};
+    if(cashEffect.requires_futu_posting) payload.futu_posting={reference:$('effect-reference').value,posted_at:$('effect-posted-at').value};
+    if(cashEffect.requires_external_action) {
+      if(!$('effect-action').value) throw new Error('请先选择是否按差额调整现金余额');
+      payload.external_action=$('effect-action').value;
+    }
+    return payload;
+  }
+  $('effect-preview').addEventListener('click',()=>cashBusy($('effect-preview'),'effect-notice',async()=>{
+    invalidatePreview();const payload=effectPayload();const result=await cashWrite('cash-flows/effects/'+encodeURIComponent(cashEffect.effect_id)+'/preview','POST',payload);
+    cashPreview={payload,hash:result.preview_hash};
+    const detail=$('effect-preview-detail');detail.append(node('p',result.mode==='record_only'||result.target_source==='futu_posting_record_only'?'仅登记核对，不改动现金余额':'请核对以下现金余额变化后确认'));
+    for(const row of result.target_rows||[]) detail.append(node('p',(row.target?.broker||cashEffect.broker)+' · '+(row.target?.currency||'')+'：当前 '+(row.before?.quantity||'0')+' → 确认后 '+row.target_quantity+'（流水差额 '+row.delta+'）'));
+    if(!(result.target_rows||[]).length && result.before) detail.append(node('p','当前余额：'+result.before.quantity));
+    $('effect-confirm').disabled=false;
+  }));
+  $('effect-confirm').addEventListener('click',()=>cashBusy($('effect-confirm'),'effect-notice',async()=>{
+    if(!cashPreview) throw new Error('请先预览');
+    await cashWrite('cash-flows/effects/'+encodeURIComponent(cashEffect.effect_id)+'/confirm','POST',{...cashPreview.payload,preview_hash:cashPreview.hash,confirm:true});
+    invalidatePreview();$('effect-confirm-dialog').close();
+    await Promise.all([loadCash(),loadHoldings(),refreshOverviewStatus()]);
+  }));
+  function cashButton(label,action,disabled=false,cls='btn-secondary') {const b=node('button',label,cls);b.type='button';b.disabled=disabled;b.addEventListener('click',action);return b;}
+  async function refreshOverviewStatus() {
+    const data=await api(path('overview'));if(!data)return;
+    const update=data.post_snapshot_holdings_update || {};
+    showNotice('overview-update',update.detected?update.message:'');
+    renderKpis(data);renderRefresh(data.sync_status);
+    $('snapshot-time').textContent='快照时间 '+(data.snapshot_context.valuation_as_of_bj||'—');
+    $('sync-time').textContent='富途最近同步 '+(data.sync_status.online_sync_at_bj||'—（暂无同步记录）');
+  }
   async function loadCash() {
     const year=$('cash-year').value, type=$('cash-type').value;
     const query = new URLSearchParams(); if(year) query.set('year',year); if(type) query.set('flow_type',type);
@@ -584,9 +681,18 @@ document.addEventListener('DOMContentLoaded', function () {
     const allOption=node('option','全部年份');allOption.value='';
     $('cash-year').replaceChildren(allOption,...allYears.map(y=> {const o=node('option',String(y));o.value=String(y);return o;}));$('cash-year').value=year;
     $('cash-summary').textContent='入金 '+fmt(data.summary.total_deposit_cny)+' · 出金 '+fmt(data.summary.total_withdraw_cny)+' · 净流入 '+fmt(data.summary.net_cny)+' CNY · 待核实 '+data.summary.pending_reconcile_count+' 笔';
+    $('cash-broker-options').replaceChildren(...(data.known_brokers||[]).map(v=>{const o=node('option');o.value=v;return o;}));
+    const pending=$('cash-pending');pending.replaceChildren();pending.hidden=!(data.pending_effects||[]).length;
+    if(!pending.hidden) pending.append(node('h2','待核对现金影响'));
+    for(const e of data.pending_effects||[]) {const row=node('p',(e.deleted?'删除核对 · ':'')+(e.broker||'')+' · '+(e.flow_date||''));row.append(cashButton(e.can_confirm_effect?'预览并确认':'等待处理',()=>openEffect(e),!e.can_confirm_effect));pending.append(row);}
     const body=$('cash-table').tBodies[0];body.replaceChildren();
-    for(const r of data.items) {const tr=node('tr');cell(tr,r.flow_date);cell(tr,r.broker);cell(tr,r.flow_type==='DEPOSIT'?'入金':r.flow_type==='WITHDRAW'?'出金':'待核实');cell(tr,fmt(r.amount)+' '+r.currency);cell(tr,fmt(r.exchange_rate,4));cell(tr,fmt(r.cny_amount));const td=cell(tr,r.remark || '—');if(r.is_pending_reconcile || (r.latest_effect && !['applied','completed','recorded'].includes(r.latest_effect.state)))td.append(node('span',' 待核实','effect-badge'));body.append(tr);}
-    if(!data.items.length) {const tr=node('tr');const td=cell(tr,'本年暂无匹配的现金流');td.colSpan=7;body.append(tr);}
+    for(const r of data.items) {const tr=node('tr');cell(tr,r.flow_date);cell(tr,r.broker);cell(tr,r.flow_type==='DEPOSIT'?'入金':r.flow_type==='WITHDRAW'?'出金':'待核实');cell(tr,fmt(r.amount)+' '+r.currency);cell(tr,fmt(r.exchange_rate,4));cell(tr,fmt(r.cny_amount));const td=cell(tr,r.remark || '—');if(r.is_pending_reconcile || (r.latest_effect && !['applied','record_only'].includes(r.latest_effect.state)))td.append(node('span',' 待核实','effect-badge'));
+      const actions=cell(tr,'');const group=node('div',undefined,'cash-row-actions');
+      group.append(cashButton('编辑',()=>openCash('',r),!r.can_modify),cashButton('删除',()=>openDelete(r),!r.can_modify,'btn-danger-ghost'));
+      if(!r.can_modify) for(const b of group.children) b.title=r.modify_blocked_reason==='ACCOUNT_ARCHIVED'?'该账户已归档':'现金影响正在处理中，请稍后重试';
+      if(r.can_confirm_effect) group.append(cashButton('确认生效',()=>openEffect(r.latest_effect)));
+      actions.append(group);body.append(tr);}
+    if(!data.items.length) {const tr=node('tr');const td=cell(tr,'本年暂无匹配的现金流');td.colSpan=8;body.append(tr);}
   }
   $('cash-year').addEventListener('change',guarded(loadCash));$('cash-type').addEventListener('change',guarded(loadCash));
   let quality = null;

@@ -1,0 +1,93 @@
+"""Bounded, loopback-only single-writer transport; never expose upstream diagnostics."""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import re
+from urllib.parse import urlsplit
+
+
+def validate_api_base_url(value: str, web_port: int) -> str:
+    try:
+        if not isinstance(value, str) or '%' in value or any(c.isspace() for c in value):
+            raise ValueError
+        url = urlsplit(value)
+        if (url.scheme != 'http' or not value.startswith('http://') or url.username is not None
+                or url.password is not None or url.path or url.query or url.fragment
+                or '?' in value or '#' in value or url.port is None
+                or not 1 <= url.port <= 65535 or url.port == web_port
+                or not ipaddress.ip_address(url.hostname).is_loopback):
+            raise ValueError
+        return value
+    except (ValueError, TypeError):
+        raise ValueError('web.api_base_url 必须为不同端口的数值回环 HTTP 地址') from None
+
+
+class WriteError(Exception):
+    def __init__(self, status=503, code='WRITE_BACKEND_UNAVAILABLE', message='写入服务暂不可用，请稍后重试（只读页面不受影响）'):
+        self.status, self.code, self.message = status, code, message
+        super().__init__(message)
+
+
+def mapped_error(status, code):
+    groups = [
+        ({'EFFECT_PREVIEW_STALE', 'HOLDING_MUTATION_CONFLICT'}, 409, 'EFFECT_PREVIEW_STALE', '预览依据已变化，请刷新后重新预览'),
+        ({'PRECEDING_NAV_REQUIRED'}, 409, 'PRECEDING_NAV_REQUIRED', '缺少前一日正式净值，请先补齐后再确认'),
+        ({'NEGATIVE_CASH_BALANCE'}, 422, 'NEGATIVE_CASH_BALANCE', '现金余额不足，确认后的余额不能为负'),
+        ({'INVALID_EFFECT_INPUT'}, 422, 'INVALID_EFFECT_INPUT', '请核对现金处理方式、富途凭证与到账时间'),
+        ({'SERVICE_BACKUP_QUIESCING'}, 503, 'WRITE_BACKEND_QUIESCING', '系统正在执行数据备份，请稍后再试'),
+        ({'UNSUPPORTED_STORAGE_BACKEND'}, 503, 'WRITE_BACKEND_UNAVAILABLE', '当前存储后端暂不支持写入操作'),
+        ({'ACCOUNT_ARCHIVED'}, 409, 'ACCOUNT_ARCHIVED', '该账户已归档，无法写入'),
+        ({'CASH_FLOW_DEDUP_CONFLICT', 'CASH_FLOW_PENDING_DUPLICATE', 'CASH_FLOW_STALE_DEDUP_CONFLICT'}, 409, 'CASH_FLOW_DUPLICATE', '同日期、同券商、同币种、同金额的现金流已存在或待核实'),
+        ({'CASH_FLOW_REQUEST_ID_CONFLICT', 'CASH_FLOW_IDENTITY_CONFLICT'}, 409, 'IDEMPOTENCY_CONFLICT', '重复提交标识冲突，请刷新后重试'),
+        ({'CASH_FLOW_VERSION_CONFLICT', 'HOLDING_VERSION_CONFLICT'}, 409, 'VERSION_CONFLICT', '该记录已被其他操作更新，请刷新后重试'),
+        ({'EFFECT_APPLYING_IN_PROGRESS'}, 409, 'EFFECT_IN_PROGRESS', '该记录关联的现金变动正在处理中，暂不可修改或删除'),
+        ({'FUTU_MANAGED_HOLDING_READONLY', 'AMBIGUOUS_FUTU_BROKER_ALIAS'}, 409, 'FUTU_HOLDING_READONLY', '富途同步持仓为只读，无法手工修改或删除'),
+        ({'AMBIGUOUS_BROKER_NAME'}, 409, 'BROKER_NAME_CONFLICT', '券商名称存在拼写或空格冲突，请使用统一名称'),
+        ({'HOLDING_ALREADY_EXISTS'}, 409, 'HOLDING_ALREADY_EXISTS', '该券商下已存在相同代码的持仓，请直接编辑原记录'),
+        ({'CASH_FLOW_NOT_FOUND', 'HOLDING_NOT_FOUND', 'EFFECT_NOT_FOUND'}, 404, 'RECORD_NOT_FOUND', '未找到对应的记录，可能已被删除'),
+    ]
+    for codes, target_status, target, message in groups:
+        if code in codes:
+            return WriteError(target_status, target, message)
+    if status == 422 and isinstance(code, str) and ((code.startswith('INVALID_') and code != 'INVALID_REQUEST') or code in {'NUMERIC_PRECISION_EXCEEDED', 'CASH_PRECISION_EXCEEDED', 'NON_CANONICAL_FUTU_BROKER', 'RESERVED_FUTU_ASSET'}):
+        return WriteError(422, code, '填写内容不符合要求，请核对日期、金额、券商及汇率证据')
+    if status == 409:
+        return WriteError(409, 'EFFECT_REVIEW_REQUIRED', '记录状态或核对依据已变化，请刷新后重新预览')
+    if status in (400, 422):
+        return WriteError(422, 'INVALID_REQUEST', '请核对填写内容与确认选项')
+    return WriteError()
+
+
+class WriteClient:
+    def __init__(self, api_base_url, web_port):
+        self.url = urlsplit(validate_api_base_url(api_base_url, web_port))
+
+    def request(self, method, path, payload, username):
+        # http.client connects directly: no environment proxies, DNS or redirect following.
+        if not re.fullmatch(r'/internal/web/v1/accounts/[a-z0-9_-]+/cash-flows(?:/[A-Za-z0-9_.:-]+|/effects/[A-Za-z0-9_.:-]+/(?:preview|confirm))?', path):
+            raise WriteError(422, 'INVALID_REQUEST', '请求参数格式不正确')
+        actor = 'mino_web:' + re.sub(r'[^A-Za-z0-9_.@-]', '_', username)[:64]
+        connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=3)
+        try:
+            connection.connect()
+            connection.sock.settimeout(15)
+            connection.request(method, path, json.dumps(payload), {'Content-Type': 'application/json', 'X-Mino-Actor': actor})
+            response = connection.getresponse()
+            raw = response.read(1048577)
+            if len(raw) > 1048576:
+                raise WriteError()
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise WriteError()
+            if not 200 <= response.status < 300 or data.get('success') is False:
+                raise mapped_error(response.status, data.get('error_code') or data.get('code'))
+            # Remove optional internal discovery diagnostics even on successful writes.
+            return response.status, {k: v for k, v in data.items() if k not in {'discovery_error', 'error', 'message'}}
+        except WriteError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException):
+            raise WriteError() from None
+        finally:
+            connection.close()
