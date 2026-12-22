@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.42 - 2026-12-22
+
+- Use `mino` as the single CLI for accounts, holdings, cash flows, valuation, performance, snapshots, sync and administration. Preview legacy data migration before switching installations.
+- Review holdings by broker and track cash-flow outcomes in the responsive Mino Web workspace. Manage manual holdings and cash flows with previews and confirmation while keeping Futu-synced holdings read-only.
+- Retry missing historical exchange rates during SQLite cash-flow scans, keep evidence per account and block affected NAV calculations until outstanding items are resolved.
+- Safely retry Lynx batch snapshots with client operation IDs and retrieve account-scoped receipts. Normalize manual holding identifiers and flag conflicts with legacy records.
+- Download `mino-0.2.42.tar.gz` and `SHA256SUMS` from `liuxie066/mino`. Use the installer from this release for the new archive layout. Existing portfolio-management installations require a separate migration.
+
 ## 0.2.41 - 2026-12-20
 
 - Require LX and SY for SQLite cutover parity and rehearsal while retaining HB history in integrity checks and recovery sets.
