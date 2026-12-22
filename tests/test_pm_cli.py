@@ -1772,10 +1772,13 @@ def test_mino_config_init_previews_creates_once_and_reads_back():
     from src import config
 
     with TemporaryDirectory() as tmp:
-        config_file = Path(tmp) / "config.yaml"
+        config_file = Path(tmp) / ".mino" / "config.yaml"
         patch = MonkeyPatch()
         try:
-            patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
+            patch.setenv("HOME", tmp)
+            patch.delenv(config.CONFIG_FILE_ENV, raising=False)
+            patch.setattr(config, "_CONFIG_FILE", config._DEFAULT_CONFIG_FILE_AT_IMPORT)
+            assert config.get_config_file() == config_file
             config.reload_config()
             for argv, expected_status, expected_code in (
                 (["admin", "config", "init"], "preview", 0),
@@ -1788,7 +1791,7 @@ def test_mino_config_init_previews_creates_once_and_reads_back():
                 _, payload = _parse_mino_envelope(stdout.getvalue())
                 assert payload["status"] == expected_status
                 if expected_status != "created":
-                    assert not config_file.exists()
+                    assert not config_file.parent.exists()
             assert config_file.read_bytes() == (admin_ops.REPO_ROOT / "config.example.yaml").read_bytes()
             assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
             assert config.get("account") == "demo"
@@ -1802,6 +1805,25 @@ def test_mino_config_init_previews_creates_once_and_reads_back():
         finally:
             patch.undo()
             config.reload_config()
+
+
+def test_mino_config_init_parent_file_is_write_failed(tmp_path, monkeypatch):
+    from src import config
+
+    parent = tmp_path / "blocked"
+    parent.write_text("keep", encoding="utf-8")
+    monkeypatch.setenv(config.CONFIG_FILE_ENV, str(parent / "config.yaml"))
+    try:
+        config.reload_config()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            assert mino.main(["admin", "config", "init", "--apply", "--confirm", "--json"]) == 1
+        _, payload = _parse_mino_envelope(stdout.getvalue())
+        assert payload["status"] == "write_failed"
+        assert parent.read_text(encoding="utf-8") == "keep"
+    finally:
+        monkeypatch.undo()
+        config.reload_config()
 
 
 def test_mino_config_inspect_never_discloses_feishu_secret_with_show_secrets():
