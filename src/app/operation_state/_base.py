@@ -15,6 +15,7 @@ from src.time_utils import bj_now_naive
 
 from ._schema import (
     CASH_FLOW_EVENT_SCHEMA_VERSION,
+    FUTU_LISTENER_SCHEMA_VERSION,
     HOLDINGS_WORKFLOW_SCHEMA_VERSION,
     SCHEMA_VERSION,
     initialize_schema,
@@ -168,6 +169,11 @@ class OperationStateBase:
                         "unsupported holdings workflow schema version: "
                         f"{feature_row[0] if feature_row else None}"
                     )
+                listener_row = conn.execute(
+                    "SELECT value FROM operation_meta WHERE key = 'futu_deal_listener_schema_version'"
+                ).fetchone()
+                if not listener_row or listener_row[0] != FUTU_LISTENER_SCHEMA_VERSION:
+                    raise RuntimeError("unsupported futu deal listener schema version")
                 cash_flow_event_row = conn.execute(
                     "SELECT value FROM operation_meta WHERE key = ?",
                     ("cash_flow_event_schema_version",),

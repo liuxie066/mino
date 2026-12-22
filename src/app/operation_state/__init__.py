@@ -9,6 +9,7 @@ from ._holding_event_mixin import HoldingEventMixin
 from ._cash_flow_event_mixin import CashFlowEventMixin
 from ._operation_receipt_mixin import OperationReceiptMixin
 from ._futu_refresh_mixin import FutuRefreshMixin
+from ._futu_listener_mixin import FutuListenerMixin
 from ._holding_monitor_mixin import HoldingMonitorMixin
 
 
@@ -22,6 +23,7 @@ class OperationStateStore(
     CashFlowEventMixin,
     OperationReceiptMixin,
     FutuRefreshMixin,
+    FutuListenerMixin,
     MmfTransitMixin,
     HoldingMonitorMixin,
 ):

@@ -119,3 +119,5 @@ python3 -m pytest tests -q
 git diff --check
 python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 ```
+
+- [本机富途成交监听](futu-deal-listener.md)：默认关闭、观察、单源交接与恢复。

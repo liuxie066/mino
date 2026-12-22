@@ -25,6 +25,8 @@ def insert_operation_receipt_tx(
         "futu_refresh_quantity_changed",
         "non_futu_holdings_changed",
         "cash_flow_reconcile_attention_required",
+        "futu_listener_fault",
+        "futu_listener_recovered",
         "holding_case_discovered",
         "holding_case_closed",
         "holding_case_attention_required",

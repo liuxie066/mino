@@ -393,7 +393,12 @@ class FutuOpenApiBalanceProvider:
             account_row = self._fetch_accinfo_row(futu_sdk, trade_ctx)
             position_rows = self._fetch_position_rows(futu_sdk, trade_ctx)
             if position_rows:
-                quote_ctx = futu_sdk.OpenQuoteContext(host=self.host, port=self.port)
+                from .futu_listener_sdk import LISTENER_QUERY, bounded_context_class
+                quote_cls = (bounded_context_class(futu_sdk, futu_sdk.OpenQuoteContext)
+                             if LISTENER_QUERY.get() else futu_sdk.OpenQuoteContext)
+                quote_ctx = quote_cls(host=self.host, port=self.port)
+                if LISTENER_QUERY.get() and quote_ctx.listener_connect_result != futu_sdk.RET_OK:
+                    raise RuntimeError("listener quote connection unavailable")
                 security_types = self._fetch_security_types(futu_sdk, quote_ctx, position_rows)
                 multiplier_by_code = self._fetch_option_multipliers(
                     futu_sdk, quote_ctx,
@@ -652,6 +657,13 @@ class FutuOpenApiBalanceProvider:
         trd_market = self._enum_value(futu_sdk, "TrdMarket", self.trd_market)
         if trd_market is not None:
             kwargs["filter_trdmarket"] = trd_market
+        from .futu_listener_sdk import LISTENER_QUERY, bounded_context_class
+        if LISTENER_QUERY.get():
+            context = bounded_context_class(futu_sdk)(**kwargs)
+            if context.listener_connect_result != futu_sdk.RET_OK:
+                context.close()
+                raise RuntimeError("listener full-sync connection unavailable")
+            return context
         return futu_sdk.OpenSecTradeContext(**kwargs)
 
     def _accinfo_kwargs(self, futu_sdk: Any) -> dict[str, Any]:
