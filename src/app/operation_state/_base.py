@@ -24,6 +24,21 @@ _RETRY_MINUTES = (1, 5, 15, 60)
 _CLAIM_LEASE_MINUTES = 5
 
 
+class LegacyMigrationRequiredError(RuntimeError):
+    """Raised when a Mino operation DB path is absent while a legacy pm_operation_state DB exists."""
+
+    code = "LEGACY_MIGRATION_REQUIRED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: Optional[dict[str, object]] = None,
+    ) -> None:
+        self.details = dict(details or {})
+        super().__init__(f"{self.code}: {message}")
+
+
 class OperationStateBase:
     def __init__(
         self,
@@ -33,7 +48,8 @@ class OperationStateBase:
         read_only: bool = False,
         data_dir: Optional[str | Path] = None,
     ):
-        self.db_path = self.resolve_db_path(db_path)
+        self.db_path = self.resolve_db_path(db_path, data_dir=data_dir)
+        self.assert_no_unmigrated_legacy_db(self.db_path)
         self.now_factory = now_factory or bj_now_naive
         self.read_only = read_only
         self._explicit_data_dir = Path(data_dir).expanduser() if data_dir is not None else None
@@ -44,36 +60,48 @@ class OperationStateBase:
         self._validate()
         self.db_path.chmod(0o600)
 
+    @staticmethod
+    def assert_no_unmigrated_legacy_db(db_path: Path) -> None:
+        if (
+            db_path.name == "mino_operation_state.sqlite3"
+            and not db_path.exists()
+            and (db_path.parent / "pm_operation_state.sqlite3").exists()
+        ):
+            raise LegacyMigrationRequiredError(
+                f"found legacy pm_operation_state.sqlite3 in {db_path.parent} "
+                "while mino_operation_state.sqlite3 is absent; run `mino admin migrate-legacy --preview`",
+                details={
+                    "expected_db_path": str(db_path),
+                    "legacy_db_path": str(db_path.parent / "pm_operation_state.sqlite3"),
+                    "recommended_command": "mino admin migrate-legacy --preview",
+                },
+            )
+
     @classmethod
-    def resolve_db_path(cls, db_path: Optional[str | Path] = None) -> Path:
-        return cls.resolve_db_path_read_only(db_path)
+    def resolve_db_path(cls, db_path=None, *, data_dir=None) -> Path:
+        return cls.resolve_db_path_read_only(db_path, data_dir=data_dir)
 
     @staticmethod
-    def resolve_db_path_read_only(db_path: Optional[str | Path] = None) -> Path:
-        """Resolve the operation DB path without creating its parent directory."""
-
+    def resolve_db_path_read_only(db_path=None, *, data_dir=None) -> Path:
+        """Resolve the shared path without creating directories or opening databases."""
+        root = Path(__file__).resolve().parents[3]
         if db_path:
             path = Path(db_path).expanduser()
-            if path.is_absolute():
-                return path
-            configured = config.get("data.dir")
-            data_dir = (
-                Path(str(configured)).expanduser()
-                if configured
-                else Path(__file__).resolve().parents[3] / ".data"
-            )
-            if not data_dir.is_absolute():
-                data_dir = Path(__file__).resolve().parents[3] / data_dir
-            return data_dir / path
-        configured = config.get("data.dir")
-        data_dir = (
-            Path(str(configured)).expanduser()
-            if configured
-            else Path(__file__).resolve().parents[3] / ".data"
-        )
-        if not data_dir.is_absolute():
-            data_dir = Path(__file__).resolve().parents[3] / data_dir
-        return data_dir / "pm_operation_state.sqlite3"
+            if not path.is_absolute():
+                base = Path(data_dir).expanduser() if data_dir is not None else config.peek_data_dir()
+                path = base / path
+        else:
+            env_path, _ = config._read_key_env("operation_state.db_path")
+            if env_path:
+                path = Path(env_path).expanduser()
+            else:
+                base = Path(data_dir).expanduser() if data_dir is not None else config.peek_data_dir()
+                path = base / "mino_operation_state.sqlite3"
+        if not path.is_absolute():
+            path = root / path
+        if path.is_dir():
+            raise ValueError(f"operation state db_path must be a file path, not a directory: {path}")
+        return path
 
     def _quiesce_data_dir(self) -> Path:
         return resolve_quiesce_data_dir(self.db_path.parent, data_dir=self._explicit_data_dir)

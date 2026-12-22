@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DOCTOR_JSON="$("$ROOT/pm" config doctor --require-secure-feishu --json)"
+DOCTOR_JSON="$("$ROOT/mino" admin config doctor --require-secure-feishu --json)"
 if [[ -n "$DOCTOR_JSON" ]]; then
   printf '%s\n' "$DOCTOR_JSON"
 fi
@@ -18,8 +18,10 @@ try:
     payload = json.loads(raw) if raw else {}
 except ValueError:
     payload = {}
+if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+    payload = payload["data"]
 print(payload.get("storage_backend", "feishu") if isinstance(payload, dict) else "feishu")
 ' <<<"$DOCTOR_JSON")"
 if [[ "$BACKEND" == "feishu" ]]; then
-  "$ROOT/pm" events status --json
+  "$ROOT/mino" admin audit events status --json
 fi

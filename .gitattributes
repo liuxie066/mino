@@ -14,8 +14,8 @@
 /scripts/migrate_feishu_to_sqlite.py -export-ignore
 /scripts/migrate_schema.py -export-ignore
 /scripts/nav_history_repair.py -export-ignore
-/scripts/pm.py -export-ignore
-/scripts/portfolio_scheduled_job.sh -export-ignore
+/scripts/mino.py -export-ignore
+/scripts/mino_scheduled_job.sh -export-ignore
 /scripts/publish_daily_report.py -export-ignore
 /scripts/serve.py -export-ignore
 /scripts/serve_web.py -export-ignore
@@ -55,6 +55,6 @@
 /SKILL.md -export-ignore
 /VERSION -export-ignore
 /config.example.yaml -export-ignore
-/pm -export-ignore
+/mino -export-ignore
 /requirements.txt -export-ignore
 /skill_api.py -export-ignore

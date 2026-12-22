@@ -670,7 +670,7 @@ def test_r2_complete_old_artifact_has_consistent_checks_blocks_and_incident(tmp_
     assert artifact_store.path.read_bytes()==before
     from src.service.application import PortfolioService
     from src.service.http import create_app
-    from test_service_http import _client
+    from tests.test_service_http import _client
     facade=PortfolioService.__new__(PortfolioService)
     facade._quality_service=service
     assert facade.quality_status()==view

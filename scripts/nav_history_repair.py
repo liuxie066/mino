@@ -24,7 +24,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     backfill = sub.add_parser("backfill", help="recompute/backfill nav_history derived fields")
-    backfill.add_argument("--account", default="lx")
+    backfill.add_argument("--account", default=None, help="Account to backfill (required unless configured in 'account')")
     backfill.add_argument("--input", help="Input JSON from audit/recompute output")
     backfill.add_argument("--from", dest="d_from", help="YYYY-MM-DD (required if --input absent)")
     backfill.add_argument("--to", dest="d_to", help="YYYY-MM-DD (required if --input absent)")

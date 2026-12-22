@@ -6,12 +6,12 @@ from src.app.account_service import normalize_accounts
 
 
 def nav_accounts() -> list[str]:
-    raw = config.get('nav.accounts', ['lx', 'sy'])
-    if not isinstance(raw, (str, list, tuple)):
-        raise ValueError('nav.accounts must be a non-empty account list')
-    accounts = normalize_accounts(raw)
-    if not accounts:
-        raise ValueError('nav.accounts must be a non-empty account list')
+    accounts, err = config.parse_explicit_nav_accounts(config.get('nav.accounts'))
+    if err is not None or not accounts:
+        raise ValueError(
+            'nav.accounts must be explicitly configured as a non-empty account list '
+            '(legacy implicit defaults are no longer assumed)'
+        )
     return accounts
 
 

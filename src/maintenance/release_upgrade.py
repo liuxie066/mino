@@ -21,8 +21,9 @@ from uuid import uuid4
 
 from src.maintenance import service_units as units
 
-RECEIPT = ".pm-prepared-release.json"
-SCHEMA = "pm_prepared_release.v1"
+RECEIPT = ".mino-prepared-release.json"
+LEGACY_RECEIPT = ".pm-prepared-release.json"
+SCHEMA = "mino_prepared_release.v1"
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 BUSY = {"active", "activating", "deactivating", "reloading"}
 _PROC_ROOT = Path("/proc")
@@ -84,9 +85,9 @@ def _verify_files(root, payload):
     files = payload.get("files")
     if not isinstance(files, dict) or not files or len(files) > 5000:
         raise ValueError("release file manifest is invalid")
-    required = {"VERSION", "pm", "scripts/serve.py", "scripts/pm.py", "requirements.txt", "src/service/http.py"}
+    required = {"VERSION", "mino", "scripts/serve.py", "scripts/mino.py", "requirements.txt", "src/service/http.py"}
     if not required <= files.keys():
-        raise ValueError("release lacks required PM entry points")
+        raise ValueError("release lacks required Mino entry points")
     for name, expected in files.items():
         path = Path(name)
         if path.is_absolute() or ".." in path.parts or str(path) != name or name.startswith(".venv/"):
@@ -125,6 +126,10 @@ def _verify_source_tree(root, files):
 
 
 def _prepared(root):
+    if (root / LEGACY_RECEIPT).exists() or (root / LEGACY_RECEIPT).is_symlink():
+        raise ValueError(
+            "legacy .pm-prepared-release.json detected; prepare a Mino release and migrate via `mino admin migrate-legacy`"
+        )
     path = root / RECEIPT
     if path.is_symlink() or path.stat().st_size > 2 * 1024 * 1024:
         raise ValueError("invalid preparation receipt")
@@ -163,8 +168,8 @@ def _check_entrypoint(unit, result):
     if unit in (*units.SERVICES, *units.OPTIONAL_SERVICES):
         root = result.get("WorkingDirectory", "")
         script = ("scripts/serve_web.py" if unit == units.WEB_SERVICE_NAME else
-                  "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/pm.py")
-        # The installed listener uses the pm launcher, which execs Python.
+                  "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/mino.py")
+        # The installed listener uses the mino launcher, which execs Python.
         # Bind the actual running entry rather than requiring a different unit.
         pid = result.get("MainPID", "0")
         result["StableEntrypoint"] = False
@@ -173,6 +178,21 @@ def _check_entrypoint(unit, result):
                 raw = source.read(65537)
             expected = [str(Path(root) / ".venv/bin/python").encode(), str(Path(root) / script).encode()]
             result["StableEntrypoint"] = len(raw) <= 65536 and raw.endswith(b"\0") and raw.split(b"\0")[:2] == expected
+
+
+def _ensure_no_active_legacy_units():
+    """Fail closed if any legacy portfolio-*.service/.timer unit is active/busy."""
+    for legacy_unit in units.LEGACY_ALL_UNITS:
+        try:
+            raw = _run(["systemctl", "show", legacy_unit, "--property=LoadState,ActiveState"])
+        except RuntimeError:
+            continue
+        parsed = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        if parsed.get("ActiveState") in BUSY:
+            raise ValueError(
+                f"active legacy systemd unit {legacy_unit} detected; "
+                "stop and disable legacy portfolio-* units and run `mino admin migrate-legacy` first"
+            )
 
 
 def _show_optional(unit):
@@ -220,17 +240,40 @@ def _instance_binding(current_link, config_dir, runtime_dir, states=None):
             raw = source.read(65537)
         if len(raw) > 65536:
             raise ValueError("PM environment observation limit")
-        wanted = {b"PORTFOLIO_CONFIG_FILE", b"PM_DATA_DIR", b"PM_REPORTS_DIR"}
+        wanted = {
+            b"MINO_CONFIG_FILE", b"MINO_DATA_DIR", b"MINO_REPORTS_DIR",
+            b"PORTFOLIO_CONFIG_FILE", b"PM_DATA_DIR", b"PM_REPORTS_DIR",
+        }
         values = {key.decode(): value.decode() for row in raw.split(b"\0")
                   for key, sep, value in [row.partition(b"=")] if sep and key in wanted}
-        expected = {"PORTFOLIO_CONFIG_FILE": config_dir / "config.yaml",
-                    "PM_DATA_DIR": runtime_dir / ".data", "PM_REPORTS_DIR": runtime_dir / "reports"}
+        config_val = values.get("MINO_CONFIG_FILE") or values.get("PORTFOLIO_CONFIG_FILE")
+        data_val = values.get("MINO_DATA_DIR") or values.get("PM_DATA_DIR")
+        reports_val = values.get("MINO_REPORTS_DIR") or values.get("PM_REPORTS_DIR")
+        expected_config = config_dir / "config.yaml"
+        expected_data_candidates = (runtime_dir / "data", runtime_dir / ".data")
+        expected_reports = runtime_dir / "reports"
         releases = current_link.resolve(strict=True).parent
-        if any(path.resolve(strict=True).is_relative_to(releases) for path in expected.values()):
+        if any(
+            path.resolve(strict=True).is_relative_to(releases)
+            for path in (expected_config, expected_reports)
+        ):
             raise ValueError("effective configuration/data/reports must be outside the entire releases root")
-        if any(not values.get(key) or Path(values[key]).resolve(strict=True) != path.resolve(strict=True)
-               for key, path in expected.items()):
-            raise ValueError("configuration/runtime parameters do not match the running PM instance")
+        if not config_val or Path(config_val).resolve(strict=True) != expected_config.resolve(strict=True):
+            raise ValueError("configuration/runtime parameters do not match the running Mino instance")
+        if not reports_val or Path(reports_val).resolve(strict=True) != expected_reports.resolve(strict=True):
+            raise ValueError("configuration/runtime parameters do not match the running Mino instance")
+        if not data_val:
+            raise ValueError("configuration/runtime parameters do not match the running Mino instance")
+        resolved_data_val = Path(data_val).resolve(strict=True)
+        if resolved_data_val.is_relative_to(releases):
+            raise ValueError("effective configuration/data/reports must be outside the entire releases root")
+        existing_data_targets = {
+            candidate.resolve(strict=True)
+            for candidate in expected_data_candidates
+            if candidate.exists()
+        }
+        if resolved_data_val not in existing_data_targets:
+            raise ValueError("configuration/runtime parameters do not match the running Mino instance")
 
 
 def _references(roots):
@@ -328,6 +371,7 @@ def _snapshot(current_link, release_dir, config_dir, runtime_dir):
             or _version(release_dir) <= _version(previous) or release_dir.name != (release_dir / "VERSION").read_text().strip()):
         raise ValueError("target must be a newer prepared direct release sibling")
     prepared = _prepared(release_dir)
+    _ensure_no_active_legacy_units()
     states = {unit: _show(unit) for unit in (*units.TIMERS, *units.SERVICES, *units.JOBS)}
     for unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS, *units.OPTIONAL_SERVICES):
         states[unit] = _show_optional(unit)
@@ -573,7 +617,7 @@ def activate_release(*, current_link, release_dir, config_dir, runtime_dir, appl
 
 
 def cli(argv):
-    parser = argparse.ArgumentParser(prog="pm service upgrade")
+    parser = argparse.ArgumentParser(prog="mino admin service upgrade")
     for flag in ("current-link", "release-dir", "config-dir", "runtime-dir"):
         parser.add_argument("--" + flag, required=True)
     parser.add_argument("--apply", action="store_true")

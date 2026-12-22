@@ -18,13 +18,23 @@ from tests.test_om_v1_dual_backend_parity import _FrozenPriceFetcher
 from tests.test_portfolio_scheduled_job import _run
 
 
+@pytest.fixture(autouse=True)
+def _explicit_lx_sy_nav_scope(nav_scope_config):
+    """Explicitly configure legacy [lx, sy] scope for this module's scoped-cutover tests."""
+    nav_scope_config(['lx', 'sy'])
+
+
 def test_scheduled_normal_and_resume_are_two_accounts(tmp_path):
     for mode in ('morning', 'morning-resume'):
         directory = tmp_path / mode
         directory.mkdir()
-        result, calls, _ = _run(directory, mode)
+        result, calls, _ = _run(
+            directory,
+            mode,
+            env_update={'MOCK_NAV_ACCOUNTS': 'lx,sy', 'MOCK_FUTU_ACCOUNTS': 'lx,sy'},
+        )
         assert result.returncode == 0
-        assert calls[-1] == 'daily-job --accounts lx,sy --write --confirm --json --no-service|port=unset'
+        assert calls[-1] == 'admin job daily-job --accounts lx,sy --write --confirm --json --no-service|port=unset'
 
 
 def test_daily_explicit_hb_is_rejected_before_calendar_or_storage():
@@ -62,14 +72,14 @@ def test_two_account_full_parity_rounds_restore_keep_hb(tmp_path, monkeypatch):
         if round_number == 3:
             bundle = tmp_path / 'bundle'
             backup_consistent_recovery(out_dir=bundle, data_dir=data, db_path=path,
-                effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3')
+                effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3')
             data = tmp_path / 'empty-restored'
             assert not data.exists()
             restore_consistent_recovery(from_dir=bundle, target_data_dir=data, verify_only=False, confirm=True)
             path = data / 'portfolio.sqlite3'
         result = migration.run_parity_check(sqlite_path=path, feishu_storage=storage,
             as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=calendar, now_utc=NOW,
-            data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+            data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
             existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16')
         assert result['ok'], json.dumps(result, default=str)
         assert result['l2']['accounts'] == ['lx', 'sy']
@@ -113,6 +123,17 @@ def test_configured_custom_scope_and_empty_configuration(monkeypatch):
     monkeypatch.setattr(config, 'get', lambda key, default=None: [] if key == 'nav.accounts' else original(key, default))
     with pytest.raises(ValueError, match='non-empty'):
         resolve_nav_accounts()
+    # Unconfigured (None) must fail closed and never guess legacy private accounts.
+    monkeypatch.setattr(config, 'get', lambda key, default=None: None if key == 'nav.accounts' else original(key, default))
+    with pytest.raises(ValueError, match='explicitly configured'):
+        nav_accounts()
+    with pytest.raises(ValueError, match='explicitly configured'):
+        resolve_nav_accounts()
+    # Non-list / invalid element types must also fail closed.
+    for bad in (123, {'a': 1}, [True], [None]):
+        monkeypatch.setattr(config, 'get', lambda key, default=None, _bad=bad: _bad if key == 'nav.accounts' else original(key, default))
+        with pytest.raises(ValueError, match='explicitly configured'):
+            nav_accounts()
 
 
 def test_service_and_http_reject_hb_without_receipt_or_job(monkeypatch):
@@ -143,7 +164,15 @@ def test_default_and_explicit_daily_selection_keep_hb_history(tmp_path, monkeypa
 
 @pytest.mark.parametrize('account', ['lx', 'sy'])
 def test_either_futu_sync_failure_blocks_whole_scheduled_group(tmp_path, account):
-    result, calls, _ = _run(tmp_path, 'morning', env_update={'FAIL_ACCOUNT': account})
+    result, calls, _ = _run(
+        tmp_path,
+        'morning',
+        env_update={
+            'MOCK_NAV_ACCOUNTS': 'lx,sy',
+            'MOCK_FUTU_ACCOUNTS': 'lx,sy',
+            'FAIL_ACCOUNT': account,
+        },
+    )
     assert result.returncode == 1
     assert len(calls) == 2
     assert 'daily-job' not in ''.join(calls)
@@ -183,7 +212,7 @@ def test_foreign_fx_checks_read_only_configured_accounts(tmp_path, monkeypatch):
 
     monkeypatch.setattr(storage, 'get_raw_cash_flows', raw)
     result = migration._evaluate_foreign_fx_confirmations_detailed(storage,
-        OperationStateStore(data / 'pm_operation_state.sqlite3'), ['lx', 'sy'])
+        OperationStateStore(data / 'mino_operation_state.sqlite3'), ['lx', 'sy'])
     assert read_accounts == ['lx', 'sy']
     assert result['source_foreign_count'] == result['valid_count'] == 1
     assert set(result['evaluations']) == {'cf_lx_02'}
@@ -193,7 +222,7 @@ def test_partial_business_shadow_cannot_authorize_full_storage_cutover(tmp_path,
     data, path, storage, calendar = seed_options(tmp_path, monkeypatch)
     shadow_path = tmp_path / 'scoped-shadow.sqlite3'
     result = migration.run_shadow_workflow_parity(feishu_storage=storage, sqlite_path=path,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         calendar=calendar, out_sqlite_shadow_effects_path=shadow_path)
     assert result['ok']
     assert result['accounts'] == ['lx', 'sy']
@@ -203,12 +232,12 @@ def test_partial_business_shadow_cannot_authorize_full_storage_cutover(tmp_path,
 
 
 def test_cli_parity_defaults_and_explicit_hb_rejection(tmp_path, monkeypatch, capsys):
-    from scripts import pm, migrate_feishu_to_sqlite as standalone
+    from scripts import mino, migrate_feishu_to_sqlite as standalone
     # Invalid account selection must fail before attempting to resolve credentials / databases.
-    for entry in (pm.main, standalone.main):
+    for entry in (mino.main, standalone.main):
         arguments = ['parity-check', '--sqlite', str(tmp_path / 'absent.sqlite3'), '--accounts', 'lx,hb', '--json']
-        if entry is pm.main:
-            arguments.insert(0, 'storage')
+        if entry is mino.main:
+            arguments = ['admin', 'storage', *arguments]
         assert entry(arguments) != 0
         assert 'nav.accounts' in capsys.readouterr().out
     assert standalone._parse_csv_accounts(None) is None
@@ -220,7 +249,7 @@ def test_single_account_diagnostic_is_not_complete_business_parity(tmp_path, mon
     monkeypatch.setattr(evidence, '_fetch_opend_daily_closes', CountingCloses(limit=60))
     result = migration.run_parity_check(sqlite_path=path, feishu_storage=storage, accounts=['lx'],
         as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=calendar, now_utc=NOW,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16')
     assert result['ok']
     assert result['mode'] == 'partial_diagnostic'
@@ -240,7 +269,7 @@ def test_selected_account_real_difference_still_fails_strict_http_and_nav(tmp_pa
     monkeypatch.setattr(evidence, '_fetch_opend_daily_closes', CountingCloses(limit=60))
     result = migration.verify_l2_parity(sqlite_path=path, feishu_storage=storage, accounts=['lx', 'sy'],
         as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=calendar, now_utc=NOW,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16')
     assert not result['ok']
     assert result['route_diffs']
@@ -248,7 +277,7 @@ def test_selected_account_real_difference_still_fails_strict_http_and_nav(tmp_pa
 
 
 def test_both_cli_default_entries_run_real_scoped_parity(tmp_path, monkeypatch, capsys):
-    from scripts import pm, migrate_feishu_to_sqlite as standalone
+    from scripts import mino, migrate_feishu_to_sqlite as standalone
     data, path, storage, calendar = seed_options(tmp_path, monkeypatch)
     original = migration.run_parity_check
     counter = CountingCloses(limit=10000)
@@ -260,15 +289,16 @@ def test_both_cli_default_entries_run_real_scoped_parity(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(migration, 'run_parity_check', offline)
     monkeypatch.setattr(standalone, 'run_parity_check', offline)
-    for entry in (pm.main, standalone.main):
+    for entry in (mino.main, standalone.main):
         arguments = ['parity-check', '--sqlite', str(path), '--data-dir', str(data),
                      '--effects-db', str(data / 'cash_flow_effects.sqlite3'),
-                     '--operation-db', str(data / 'pm_operation_state.sqlite3'),
+                     '--operation-db', str(data / 'mino_operation_state.sqlite3'),
                      '--existing-nav-date', '2026-01-15', '--nav-date', '2026-01-16', '--as-of-month', '2026-01', '--json']
-        if entry is pm.main:
-            arguments.insert(0, 'storage')
+        if entry is mino.main:
+            arguments = ['admin', 'storage', *arguments]
         assert entry(arguments) == 0
-        result = json.loads(capsys.readouterr().out)
+        raw_out = json.loads(capsys.readouterr().out)
+        result = raw_out['data'] if entry is mino.main else raw_out
         assert result['coverage']['complete_cutover_parity'] is True
         assert result['accounts'] == result['shadow']['accounts'] == result['l2']['accounts'] == ['lx', 'sy']
         assert result['l2']['verified_case_count'] == 25
@@ -287,18 +317,19 @@ def test_static_l1_retains_hb_and_does_not_require_business_config(tmp_path, mon
 
 
 def test_daily_cli_rejects_hb_as_json_before_service_access(monkeypatch, capsys):
-    from scripts import pm
-    monkeypatch.setattr(pm, '_service_or_fallback', lambda *a, **kw: pytest.fail('must refuse scope before service'))
-    assert pm.main(['daily-job', '--accounts', 'lx,hb', '--write', '--confirm', '--json']) == 1
+    from scripts import mino
+    from src.cli import admin_ops
+    monkeypatch.setattr(admin_ops, '_service_or_fallback', lambda *a, **kw: pytest.fail('must refuse scope before service'))
+    assert mino.main(['admin', 'job', 'daily-job', '--accounts', 'lx,hb', '--write', '--confirm', '--json']) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result['error_code'] == 'NAV_ACCOUNT_SCOPE_REJECTED'
-    assert 'nav.accounts' in result['error']
+    assert result['error']['code'] == 'NAV_ACCOUNT_SCOPE_REJECTED'
+    assert 'nav.accounts' in result['error']['message']
 
 
 def _export_shadow(tmp_path, data, path, storage, calendar, name):
     output = tmp_path / (name + '.sqlite3')
     result = migration.run_shadow_workflow_parity(feishu_storage=storage, sqlite_path=path,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         calendar=calendar, out_sqlite_shadow_effects_path=output)
     return result, output
 
@@ -442,7 +473,7 @@ def test_equal_invalid_two_backend_metrics_do_not_pass_gate(tmp_path, monkeypatc
     monkeypatch.setattr(DailyNavJobService, 'run', inject)
     result = migration.run_parity_check(sqlite_path=path, feishu_storage=storage,
         as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=calendar, now_utc=NOW,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16')
     assert result['ok'] is valid
     assert bool(result['l2']['nav_diffs']) is not valid

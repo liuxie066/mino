@@ -77,7 +77,7 @@ def test_install_linux_plan_uses_yaml_config_and_durable_receipt_timer(tmp_path)
     assert payload["success"] is True
     assert payload["dry_run"] is True
     assert payload["paths"]["config_file"].endswith("/etc/config.yaml")
-    assert payload["paths"]["env_file"].endswith("/etc/portfolio-management.env")
+    assert payload["paths"]["env_file"].endswith("/etc/mino.env")
     assert payload["paths"]["launcher"].endswith("/bin/pm")
     assert payload["systemd"]["morning"] == {
         "timer": install_linux.TIMER_NAME,
@@ -154,18 +154,27 @@ def test_install_linux_rendered_config_points_runtime_dirs(tmp_path):
     rendered = install_linux.render_config_yaml(paths)
     payload = yaml.safe_load(rendered)
 
+    assert payload["account"] == ""
+    assert payload["nav"] == {
+        "accounts": [],
+        "disable_runtime_validation": False,
+    }
     assert payload["data"]["dir"] == str(tmp_path / "state")
+    assert payload["report"]["account_label"] == ""
     assert payload["report"]["reports_dir"] == str(tmp_path / "reports")
+    assert payload["futu"] == {"profiles": {}}
     assert payload["feishu"]["agent"] == {
         "app_id": "",
         "open_id": "",
     }
     assert payload["feishu"]["listener"] == {"app_id": ""}
     assert "app_secret" not in rendered
+    assert "lx" not in rendered
+    assert "sy" not in payload["futu"]["profiles"]
     assert payload["quality"] == {
         "read_token": "",
-        "instance_id": "portfolio-management-prod",
-        "accounts": ["lx", "sy"],
+        "instance_id": "mino-prod",
+        "accounts": [],
         "onboarded": False,
     }
 
@@ -194,7 +203,7 @@ def test_install_linux_apply_writes_files_without_overwriting_existing_config(tm
     assert paths.config_file.read_text(encoding="utf-8") == existing
     assert paths.env_file.exists()
     assert (tmp_path / "bin" / "pm").exists()
-    assert "PORTFOLIO_CONFIG_FILE" in (tmp_path / "bin" / "pm").read_text(encoding="utf-8")
+    assert "MINO_CONFIG_FILE" in (tmp_path / "bin" / "pm").read_text(encoding="utf-8")
     for unit_name in (
         install_linux.SERVICE_NAME,
         install_linux.TIMER_NAME,
@@ -356,14 +365,14 @@ def test_combined_event_listener_docs_preserve_fx_and_holding_effect_boundaries(
     schema = (docs / "schema.md").read_text()
     deploy = (docs / "deploy-linux.md").read_text()
 
-    assert "pm events status --json" in listener
-    assert "pm events subscribe --confirm --json" in listener
+    assert "mino admin audit events status --json" in listener
+    assert "mino admin audit events subscribe --confirm --json" in listener
     assert "Base document is the\n  subscription boundary" in listener
     assert "never confirms or applies the separate\n  CASH holding effect" in listener
     assert "no rate is guessed" in cash_flow
     assert "manual exact-record reconcile command" in cash_flow
     assert "existing local\n  FX confirmation still matches exactly" in schema
-    assert "pm events listen --confirm --json" in deploy
+    assert "mino admin audit events listen --confirm --json" in deploy
 
 
 def test_dual_feishu_app_docs_preserve_secret_and_authorization_boundaries():
@@ -378,13 +387,13 @@ def test_dual_feishu_app_docs_preserve_secret_and_authorization_boundaries():
     assert "feishu.agent.app_id" in deploy
     assert "feishu.agent.open_id" in deploy
     assert "feishu.listener.app_id" in deploy
-    assert "pm-feishu-agent-app-secret" in readme
-    assert "pm-feishu-listener-app-secret" in readme
+    assert "mino-feishu-agent-app-secret" in readme
+    assert "mino-feishu-listener-app-secret" in readme
     assert "app_secret:" not in example
     assert "App Secret 都不写入 YAML" in readme
     assert "不配置第三个 event-only 应用" in deploy
     assert "不读取、推断、复制或提升" in deploy
-    assert "portfolio-feishu-preflight.service" in deploy
+    assert "mino-feishu-preflight.service" in deploy
     assert "不请求飞书、不订阅、不连接 listener、不发送消息" in deploy
     assert "互相独立的授权边界" in deploy
     assert "单独授权后清理明文 shadow" in deploy
@@ -404,11 +413,11 @@ def test_dual_feishu_app_docs_preserve_secret_and_authorization_boundaries():
     subscription = listener.split("## Separately confirmed subscription", 1)[1]
     subscription = subscription.split("## Separately confirmed service activation", 1)[0]
     assert "systemd-run --wait --pipe --collect" in subscription
-    assert "LoadCredentialEncrypted=pm-feishu-listener-app-secret" in subscription
-    assert "pm-feishu-agent-app-secret" not in subscription
+    assert "LoadCredentialEncrypted=mino-feishu-listener-app-secret" in subscription
+    assert "mino-feishu-agent-app-secret" not in subscription
     assert (
         "CREDENTIALS_DIRECTORY=/run/credentials/"
-        "portfolio-feishu-subscribe-once.service"
+        "mino-feishu-subscribe-once.service"
     ) in subscription
     assert "file_type=bitable" in subscription
     assert "outbound `event_type` is\nomitted" in subscription
@@ -420,7 +429,7 @@ def test_install_linux_api_service_is_loopback_only_and_long_running(tmp_path):
 
     assert "Type=simple" in unit
     assert (
-        "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{install_linux.API_SERVICE_NAME} "
         f"{paths.python_bin} {paths.app_dir / 'scripts' / 'serve.py'} "
         "--host 127.0.0.1 --port 8765"
@@ -444,10 +453,10 @@ def test_install_linux_quality_units_are_read_only_scoped_and_every_15_minutes(t
 
     assert "Type=oneshot" in service
     assert (
-        "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{install_linux.QUALITY_SERVICE_NAME} "
         f"/usr/bin/flock -n {install_linux.QUALITY_LOCK_FILE} "
-        f"{paths.launcher_path} quality refresh --json"
+        f"{paths.launcher_path} admin job quality-refresh --json"
     ) in service
     assert "RuntimeMaxSec=300" in service
     assert "OnBootSec=5min" in timer
@@ -469,10 +478,10 @@ def test_install_linux_receipt_units_retry_durable_outbox_every_five_minutes(tmp
     )
 
     assert (
-        "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{install_linux.RECEIPT_SERVICE_NAME} "
         f"/usr/bin/flock -n {install_linux.RECEIPT_LOCK_FILE} "
-        f"{paths.launcher_path} receipts dispatch --limit 100 --confirm --json"
+        f"{paths.launcher_path} admin audit receipts dispatch --limit 100 --confirm --json"
     ) in service
     assert "RuntimeMaxSec=60" in service
     assert "OnUnitActiveSec=5min" in timer
@@ -539,9 +548,9 @@ def test_install_linux_service_units_have_exact_feishu_credential_grants(tmp_pat
             if line.startswith("LoadCredentialEncrypted=")
         }
         assert grants == expected[unit_name]
-        assert unit.count("Environment=PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1") == 1
+        assert unit.count("Environment=MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1") == 1
         assert unit.count(
-            "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+            "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
             f"CREDENTIALS_DIRECTORY=/run/credentials/{expected_units[unit_name]} "
         ) == 1
         assert "App Secret" not in unit
@@ -563,15 +572,15 @@ def test_install_linux_preflight_is_disabled_local_and_nonmutating(tmp_path):
         if line.startswith("LoadCredentialEncrypted=")
     }
     assert (
-        "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{install_linux.FEISHU_PREFLIGHT_SERVICE_NAME} "
-        f"{paths.launcher_path} config doctor "
+        f"{paths.launcher_path} admin config doctor "
         "--require-secure-feishu --json"
     ) in unit
     assert (
-        "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{install_linux.FEISHU_PREFLIGHT_SERVICE_NAME} "
-        f"{paths.launcher_path} events status --json"
+        f"{paths.launcher_path} admin audit events status --json"
     ) in unit
     assert "events subscribe" not in unit
     assert "events listen" not in unit
@@ -634,7 +643,7 @@ def test_secure_feishu_exec_overrides_conflicting_shared_env_for_every_unit(
         ]
         assert exec_lines
         expected_prefix = (
-            "ExecStart=/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+            "ExecStart=/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
             f"CREDENTIALS_DIRECTORY=/run/credentials/{unit_name} "
         )
         assert all(line.startswith(expected_prefix) for line in exec_lines)
@@ -1019,7 +1028,7 @@ def test_install_linux_root_apply_assigns_runtime_dirs_to_service_user(
     paths = install_linux.build_paths(_args(tmp_path))
     paths.data_dir.mkdir(parents=True)
     paths.reports_dir.mkdir(parents=True)
-    operation_db = paths.data_dir / "pm_operation_state.sqlite3"
+    operation_db = paths.data_dir / "mino_operation_state.sqlite3"
     operation_db.write_text("", encoding="utf-8")
     commands = []
     monkeypatch.setattr(install_linux.os, "geteuid", lambda: 0)
@@ -1229,10 +1238,10 @@ def test_install_linux_service_units_use_versioned_wrapper_and_shared_lock(tmp_p
     morning = install_linux.render_service_unit(paths, run_user="portfolio", mode="morning")
     evening = install_linux.render_service_unit(paths, run_user="portfolio", mode="evening")
 
-    assert f"Environment=PORTFOLIO_PM_BIN={tmp_path / 'bin' / 'pm'}" in morning
+    assert f"Environment=MINO_BIN={tmp_path / 'bin' / 'pm'}" in morning
     assert "PORTFOLIO_FUTU_SY_ENV_FILE" not in morning
-    assert f"{install_linux.SCHEDULE_LOCK_FILE} {tmp_path / 'app' / 'scripts' / 'portfolio_scheduled_job.sh'} morning" in morning
-    assert f"{install_linux.SCHEDULE_LOCK_FILE} {tmp_path / 'app' / 'scripts' / 'portfolio_scheduled_job.sh'} evening" in evening
+    assert f"{install_linux.SCHEDULE_LOCK_FILE} {tmp_path / 'app' / 'scripts' / 'mino_scheduled_job.sh'} morning" in morning
+    assert f"{install_linux.SCHEDULE_LOCK_FILE} {tmp_path / 'app' / 'scripts' / 'mino_scheduled_job.sh'} evening" in evening
     assert "--sync-futu-cash-mmf" not in morning
     assert "--sync-futu-cash-mmf" not in evening
 
@@ -1250,9 +1259,9 @@ def test_install_linux_timer_units_are_persistent_and_target_correct_services(tm
     )
 
     assert "OnCalendar=Mon..Sat *-*-* 08:10:00 Asia/Shanghai" in morning
-    assert "Unit=portfolio-nav-daily.service" in morning
+    assert "Unit=mino-nav-daily.service" in morning
     assert "OnCalendar=Mon..Fri *-*-* 17:10:00 Asia/Shanghai" in evening
-    assert "Unit=portfolio-futu-evening.service" in evening
+    assert "Unit=mino-futu-evening.service" in evening
     assert "Persistent=true" in morning
     assert "Persistent=true" in evening
 
@@ -1265,18 +1274,17 @@ def test_install_shell_help_is_available():
         text=True,
     )
 
-    assert "portfolio-management installer" in result.stdout
+    assert "Mino installer" in result.stdout
     assert "--enable-timer" in result.stdout
     assert "--enable-api-service" in result.stdout
     assert "--enable-quality-timer" in result.stdout
     assert "--enable-holdings-event-listener" in result.stdout
     assert "receipt timers" in result.stdout
     assert "--sync-futu-cash-mmf" not in result.stdout
-    assert "feishu.agent/feishu.listener" in result.stdout
-    assert "pm-feishu-agent-app-secret" in result.stdout
-    assert "pm-feishu-listener-app-secret" in result.stdout
-    assert "installer never imports, copies from the source" in result.stdout
-    assert "creates,\ndecrypts, or prints secret values" in result.stdout
+    assert "mino admin migrate-legacy --preview" in result.stdout
+    assert "mino-feishu-agent-app-secret" in result.stdout
+    assert "mino-feishu-listener-app-secret" in result.stdout
+    assert "the installer never copies, decrypts, or prints secrets." in result.stdout
 
 
 def test_install_linux_direct_entrypoint_imports_runtime_contract_outside_repo_cwd(
@@ -1294,14 +1302,14 @@ def test_install_linux_direct_entrypoint_imports_runtime_contract_outside_repo_c
         text=True,
     )
 
-    assert "Install portfolio-management Linux systemd assets" in result.stdout
+    assert "Install Mino Linux systemd assets" in result.stdout
     assert install_linux.AGENT_APP_SECRET_CREDENTIAL == (
-        "pm-feishu-agent-app-secret"
+        "mino-feishu-agent-app-secret"
     )
     assert install_linux.LISTENER_APP_SECRET_CREDENTIAL == (
-        "pm-feishu-listener-app-secret"
+        "mino-feishu-listener-app-secret"
     )
-    assert install_linux.LYNX_API_TOKEN_CREDENTIAL == "pm-lynx-api-token"
+    assert install_linux.LYNX_API_TOKEN_CREDENTIAL == "mino-lynx-api-token"
 
 
 def _parse_systemd_unit(unit_text: str) -> dict[str, list[tuple[str, str]]]:
@@ -1352,12 +1360,12 @@ def test_install_linux_sqlite_backup_units_and_independent_enablement(tmp_path, 
     assert set(service_sections) == {"Unit", "Service"}
     assert set(timer_sections) == {"Unit", "Timer", "Install"}
     assert "LoadCredentialEncrypted=" not in service_text
-    assert "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS" not in service_text
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=online" in service_text
-    assert "Environment=PM_BACKUP_TIMEOUT=30" in service_text
+    assert "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS" not in service_text
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=online" in service_text
+    assert "Environment=MINO_BACKUP_TIMEOUT=30" in service_text
     assert (
         f"ExecStart=/usr/bin/flock -n {install_linux.SQLITE_BACKUP_LOCK_FILE} "
-        f"{paths.app_dir / 'scripts' / 'portfolio_scheduled_job.sh'} sqlite-backup"
+        f"{paths.app_dir / 'scripts' / 'mino_scheduled_job.sh'} sqlite-backup"
     ) in service_text
     assert "RuntimeMaxSec=300" in service_text
     assert "OnCalendar=*-*-* 03:30:00 Asia/Shanghai" in timer_text
@@ -1536,7 +1544,7 @@ def test_install_linux_root_apply_chowns_all_three_sqlite_databases(tmp_path, mo
     paths.data_dir.mkdir(parents=True)
     paths.reports_dir.mkdir(parents=True)
     created = []
-    for db_name in ("pm_operation_state.sqlite3", "portfolio.sqlite3", "cash_flow_effects.sqlite3"):
+    for db_name in ("mino_operation_state.sqlite3", "portfolio.sqlite3", "cash_flow_effects.sqlite3"):
         db_file = paths.data_dir / db_name
         db_file.write_text("", encoding="utf-8")
         wal_file = Path(f"{db_file}-wal")
@@ -1559,9 +1567,9 @@ def test_install_linux_root_apply_chowns_all_three_sqlite_databases(tmp_path, mo
 def test_service_units_include_sqlite_backup_and_receipt_dispatch():
     from src.maintenance import service_units as units
 
-    assert units.SQLITE_BACKUP_SERVICE_NAME == "portfolio-sqlite-backup.service"
-    assert units.SQLITE_BACKUP_TIMER_NAME == "portfolio-sqlite-backup.timer"
-    assert units.SQLITE_BACKUP_LOCK_FILE == "/var/lock/portfolio-management-sqlite-backup.lock"
+    assert units.SQLITE_BACKUP_SERVICE_NAME == "mino-sqlite-backup.service"
+    assert units.SQLITE_BACKUP_TIMER_NAME == "mino-sqlite-backup.timer"
+    assert units.SQLITE_BACKUP_LOCK_FILE == "/var/lock/mino-sqlite-backup.lock"
     assert units.SQLITE_BACKUP_TIMER_NAME in units.OPTIONAL_TIMERS
     assert units.SQLITE_BACKUP_TIMER_NAME not in units.TIMERS
     assert units.RECEIPT_TIMER_NAME in units.TIMERS
@@ -2358,7 +2366,7 @@ def test_install_linux_rejects_negative_backup_timeout_and_invalid_params_before
     backup_unit = (
         install_linux.build_paths(zero_args).systemd_dir / install_linux.SQLITE_BACKUP_SERVICE_NAME
     ).read_text(encoding="utf-8")
-    assert "Environment=PM_BACKUP_TIMEOUT=0" in backup_unit
+    assert "Environment=MINO_BACKUP_TIMEOUT=0" in backup_unit
 
 
 def _parse_systemd_unit_effective_env(unit_text: str) -> dict[str, str]:
@@ -2444,16 +2452,18 @@ def test_install_linux_binds_verified_config_path_in_api_and_jobs_when_env_file_
     )
     for unit_name in unit_names:
         unit_text = (paths.systemd_dir / unit_name).read_text(encoding="utf-8")
-        cfg_line = f"Environment=PORTFOLIO_CONFIG_FILE={external_cfg.resolve()}"
+        cfg_line = f"Environment=MINO_CONFIG_FILE={external_cfg.resolve()}"
         assert cfg_line in unit_text
         assert unit_text.index(cfg_line) < unit_text.index(f"EnvironmentFile={paths.env_file}")
         effective_env = _parse_systemd_unit_effective_env(unit_text)
-        assert Path(effective_env["PORTFOLIO_CONFIG_FILE"]).resolve() == external_cfg.resolve()
+        assert Path(effective_env["MINO_CONFIG_FILE"]).resolve() == external_cfg.resolve()
 
         # Verify actual runtime src.config resolves the exact inspected YAML under each unit's env.
         monkeypatch.setattr(app_config, "_CONFIG_FILE", app_dir / "config.yaml")
         monkeypatch.setattr(app_config, "_cached_config", None)
-        monkeypatch.setenv("PORTFOLIO_CONFIG_FILE", effective_env["PORTFOLIO_CONFIG_FILE"])
+        monkeypatch.setenv("MINO_CONFIG_FILE", effective_env["MINO_CONFIG_FILE"])
+        monkeypatch.delenv("MINO_STORAGE_BACKEND", raising=False)
+        monkeypatch.delenv("MINO_BACKUP_ONLINE_QUIESCE_ENABLED", raising=False)
         monkeypatch.delenv("PM_STORAGE_BACKEND", raising=False)
         monkeypatch.delenv("PM_BACKUP_ONLINE_QUIESCE_ENABLED", raising=False)
         app_config.reload_config()
@@ -2462,19 +2472,19 @@ def test_install_linux_binds_verified_config_path_in_api_and_jobs_when_env_file_
         assert app_config.get_backup_online_quiesce_enabled() is True
     app_config._cached_config = None
 
-    # Symlink PORTFOLIO_CONFIG_FILE in existing env still overrides unit default while targeting the same file.
+    # Symlink MINO_CONFIG_FILE in existing env still overrides unit default while targeting the same file.
     symlink_cfg = etc_dir / "config-link.yaml"
     symlink_cfg.symlink_to(external_cfg)
     paths.env_file.write_text(
-        f'PM_DATA_DIR={paths.data_dir}\nPORTFOLIO_CONFIG_FILE="{symlink_cfg}"\n',
+        f'MINO_DATA_DIR={paths.data_dir}\nMINO_CONFIG_FILE="{symlink_cfg}"\n',
         encoding="utf-8",
     )
     res_symlink = install_linux.apply_install(args)
     assert res_symlink["success"] is True
     api_unit = (paths.systemd_dir / install_linux.API_SERVICE_NAME).read_text(encoding="utf-8")
     symlink_env = _parse_systemd_unit_effective_env(api_unit)
-    assert symlink_env["PORTFOLIO_CONFIG_FILE"] == str(symlink_cfg)
-    assert Path(symlink_env["PORTFOLIO_CONFIG_FILE"]).resolve() == external_cfg.resolve()
+    assert symlink_env["MINO_CONFIG_FILE"] == str(symlink_cfg)
+    assert Path(symlink_env["MINO_CONFIG_FILE"]).resolve() == external_cfg.resolve()
 
 
 @pytest.mark.parametrize(
@@ -2938,8 +2948,8 @@ def test_install_linux_preserves_existing_sqlite_backup_settings_on_reapply(
 
     backup_service_path = paths.systemd_dir / install_linux.SQLITE_BACKUP_SERVICE_NAME
     backup_timer_path = paths.systemd_dir / install_linux.SQLITE_BACKUP_TIMER_NAME
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
-    assert "Environment=PM_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
     assert "OnCalendar=weekly" in backup_timer_path.read_text(encoding="utf-8")
 
     # Second apply: only enable quality timer (no --sqlite-backup-* flags).
@@ -2957,8 +2967,8 @@ def test_install_linux_preserves_existing_sqlite_backup_settings_on_reapply(
     assert second["systemd"]["sqlite_backup"]["timeout"] == 600
     assert second["systemd"]["sqlite_backup"]["effective_timeout"] == 600
     assert second["systemd"]["sqlite_backup"]["on_calendar"] == "weekly"
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
-    assert "Environment=PM_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
     assert "OnCalendar=weekly" in backup_timer_path.read_text(encoding="utf-8")
     assert ["systemctl", "enable", "--now", install_linux.QUALITY_TIMER_NAME] in commands
 
@@ -2968,20 +2978,20 @@ def test_install_linux_preserves_existing_sqlite_backup_settings_on_reapply(
     assert third["systemd"]["sqlite_backup"]["quiesce_mode"] == "maintenance"
     assert third["systemd"]["sqlite_backup"]["timeout"] == 600
     assert third["systemd"]["sqlite_backup"]["on_calendar"] == "*-*-* 04:00:00"
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
-    assert "Environment=PM_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
     assert "OnCalendar=*-*-* 04:00:00" in backup_timer_path.read_text(encoding="utf-8")
 
     # Explicit online mode without reducing inherited 600s timeout fails before any writes.
     with pytest.raises(ValueError, match="ONLINE_QUIESCE_TIMEOUT_EXCEEDED"):
         install_linux.apply_install(_make_args("--sqlite-backup-quiesce-mode", "online"))
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
 
-    # Target env overriding PM_BACKUP_QUIESCE_MODE=online defeats preserved maintenance when enabling timer.
-    paths.env_file.write_text("PM_BACKUP_QUIESCE_MODE=online\nPM_BACKUP_TIMEOUT=30\n", encoding="utf-8")
+    # Target env overriding MINO_BACKUP_QUIESCE_MODE=online defeats preserved maintenance when enabling timer.
+    paths.env_file.write_text("MINO_BACKUP_QUIESCE_MODE=online\nMINO_BACKUP_TIMEOUT=30\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="service.backup_quiesce.enabled is false"):
         install_linux.apply_install(_make_args("--enable-sqlite-backup-timer"))
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -3370,8 +3380,8 @@ def test_install_linux_apply_reads_existing_sqlite_backup_units_once_before_writ
     monkeypatch.setattr(Path, "read_text", real_read_text)
     rendered_service = backup_service_path.read_text(encoding="utf-8")
     rendered_timer = backup_timer_path.read_text(encoding="utf-8")
-    assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in rendered_service
-    assert "Environment=PM_BACKUP_TIMEOUT=600" in rendered_service
+    assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in rendered_service
+    assert "Environment=MINO_BACKUP_TIMEOUT=600" in rendered_service
     assert "OnCalendar=weekly" in rendered_timer
 
 
@@ -3850,8 +3860,8 @@ def test_install_linux_preserves_valid_quoted_and_unrelated_sqlite_backup_env_li
         assert payload["systemd"]["sqlite_backup"]["quiesce_mode"] == "maintenance"
         assert payload["systemd"]["sqlite_backup"]["timeout"] == 600
         assert payload["systemd"]["sqlite_backup"]["on_calendar"] == "weekly"
-        assert "Environment=PM_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
-        assert "Environment=PM_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
+        assert "Environment=MINO_BACKUP_QUIESCE_MODE=maintenance" in backup_service_path.read_text(encoding="utf-8")
+        assert "Environment=MINO_BACKUP_TIMEOUT=600" in backup_service_path.read_text(encoding="utf-8")
         assert "OnCalendar=weekly" in backup_timer_path.read_text(encoding="utf-8")
         assert ["systemctl", "enable", "--now", install_linux.QUALITY_TIMER_NAME] in commands
 
@@ -3920,12 +3930,12 @@ def test_install_linux_preserves_large_maintenance_sqlite_backup_timeout_on_reap
     assert second["systemd"]["sqlite_backup"]["on_calendar"] == "weekly"
 
     backup_service_path = paths.systemd_dir / install_linux.SQLITE_BACKUP_SERVICE_NAME
-    assert f"Environment=PM_BACKUP_TIMEOUT={large_timeout}" in backup_service_path.read_text(encoding="utf-8")
+    assert f"Environment=MINO_BACKUP_TIMEOUT={large_timeout}" in backup_service_path.read_text(encoding="utf-8")
 
     # Switching to online without reducing the inherited large timeout fails closed before writes.
     with pytest.raises(ValueError, match="ONLINE_QUIESCE_TIMEOUT_EXCEEDED"):
         install_linux.apply_install(_make_args("--sqlite-backup-quiesce-mode", "online"))
-    assert f"Environment=PM_BACKUP_TIMEOUT={large_timeout}" in backup_service_path.read_text(encoding="utf-8")
+    assert f"Environment=MINO_BACKUP_TIMEOUT={large_timeout}" in backup_service_path.read_text(encoding="utf-8")
 
 
 def test_install_linux_standalone_import_without_pydantic_and_deploy_doc_uses_venv(tmp_path):

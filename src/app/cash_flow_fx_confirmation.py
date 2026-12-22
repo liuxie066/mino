@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional
 
@@ -9,6 +10,38 @@ from src.domain.cash_flow_contracts import normalize_cash_flow_rate_source
 
 
 ALLOWED_FX_EVIDENCE_TYPES = frozenset({"provider", "manual_supplement"})
+_MAX_PRIOR_QUOTE_LOOKBACK_DAYS = 14
+
+
+def _valid_prior_quote_date_binding(
+    *,
+    actual_rate_date: str,
+    expected_flow_date: str,
+    evidence_type: str,
+    confirmation: Dict[str, Any],
+) -> bool:
+    if evidence_type != "provider":
+        return False
+    meta = confirmation.get("confirmation")
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("used_prior_quote_date") is not True:
+        return False
+    if str(meta.get("flow_date") or "") != expected_flow_date:
+        return False
+    if str(meta.get("quote_date") or "") != actual_rate_date:
+        return False
+    fetched_at = str(meta.get("fetched_at") or "").strip()
+    if not fetched_at:
+        return False
+    try:
+        datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        flow_d = date.fromisoformat(expected_flow_date)
+        quote_d = date.fromisoformat(actual_rate_date)
+    except ValueError:
+        return False
+    delta_days = (flow_d - quote_d).days
+    return 0 < delta_days <= _MAX_PRIOR_QUOTE_LOOKBACK_DAYS
 
 
 def evaluate_cash_flow_fx_confirmation(
@@ -26,6 +59,9 @@ def evaluate_cash_flow_fx_confirmation(
             "confirmation_id": None,
         }
     confirmation_id = str(confirmation.get("confirmation_id") or "").strip() or None
+    evidence_type = str(
+        confirmation.get("exchange_rate_evidence_type") or ""
+    ).strip()
     comparisons = {
         "record_id": (
             str(confirmation.get("record_id") or "").strip(),
@@ -43,10 +79,6 @@ def evaluate_cash_flow_fx_confirmation(
                 or ""
             ),
         ),
-        "exchange_rate_date": (
-            str(confirmation.get("exchange_rate_date") or ""),
-            str(row.get("flow_date") or ""),
-        ),
     }
     for field, (actual, expected) in comparisons.items():
         if not expected or actual != expected:
@@ -57,6 +89,24 @@ def evaluate_cash_flow_fx_confirmation(
                 "record_id": record_id,
                 "confirmation_id": confirmation_id,
             }
+    actual_rate_date = str(confirmation.get("exchange_rate_date") or "")
+    expected_flow_date = str(row.get("flow_date") or "")
+    if not expected_flow_date or (
+        actual_rate_date != expected_flow_date
+        and not _valid_prior_quote_date_binding(
+            actual_rate_date=actual_rate_date,
+            expected_flow_date=expected_flow_date,
+            evidence_type=evidence_type,
+            confirmation=confirmation,
+        )
+    ):
+        return {
+            "valid": False,
+            "reason_code": "fx_confirmation_stale",
+            "mismatch_field": "exchange_rate_date",
+            "record_id": record_id,
+            "confirmation_id": confirmation_id,
+        }
     try:
         confirmation_rate = Decimal(str(confirmation.get("exchange_rate")))
         row_rate = Decimal(str(row.get("exchange_rate")))
@@ -82,9 +132,6 @@ def evaluate_cash_flow_fx_confirmation(
             "record_id": record_id,
             "confirmation_id": confirmation_id,
         }
-    evidence_type = str(
-        confirmation.get("exchange_rate_evidence_type") or ""
-    ).strip()
     try:
         normalize_cash_flow_rate_source(
             confirmation.get("exchange_rate_source")
@@ -119,6 +166,14 @@ def frozen_fx_confirmation_identity(
 
     if not confirmation:
         return {"state": "no_confirmation"}
+    meta = confirmation.get("confirmation")
+    extra: Dict[str, Any] = {}
+    if isinstance(meta, dict) and meta.get("used_prior_quote_date") is True:
+        extra = {
+            "flow_date": meta.get("flow_date"),
+            "quote_date": meta.get("quote_date"),
+            "used_prior_quote_date": True,
+        }
     return {
         "state": "confirmation",
         "confirmation_id": confirmation.get("confirmation_id"),
@@ -134,6 +189,7 @@ def frozen_fx_confirmation_identity(
         "exchange_rate_evidence_type": confirmation.get(
             "exchange_rate_evidence_type"
         ),
+        **extra,
     }
 
 

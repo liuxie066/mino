@@ -59,7 +59,7 @@ def _snapshot_three_dbs_and_jsonl(data_dir: Path) -> dict[str, Any]:
     for name in (
         "portfolio.sqlite3",
         "cash_flow_effects.sqlite3",
-        "pm_operation_state.sqlite3",
+        "mino_operation_state.sqlite3",
         "compensation_tasks.jsonl",
     ):
         p = data_dir / name
@@ -141,7 +141,7 @@ def _setup_lynx_env(
         confirm=True,
     )
     storage = SqliteStorage(db_path=data_dir / "portfolio.sqlite3", data_dir=data_dir)
-    op_store = OperationStateStore(db_path=data_dir / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(db_path=data_dir / "mino_operation_state.sqlite3")
     fetcher = _StaticPriceFetcher(
         quotes=quotes
         or {
@@ -2200,7 +2200,7 @@ def test_readonly_gets_and_dry_run_previews_preserve_restored_delete_mode_effect
 
         effects_path = restored_dir / "cash_flow_effects.sqlite3"
         portfolio_path = restored_dir / "portfolio.sqlite3"
-        op_path = restored_dir / "pm_operation_state.sqlite3"
+        op_path = restored_dir / "mino_operation_state.sqlite3"
 
         # Verify restored effects DB starts in DELETE journal mode (SQLite header bytes 18..19 == 01 01)
         effects_bytes_before = effects_path.read_bytes()
@@ -2241,7 +2241,7 @@ def test_readonly_gets_and_dry_run_previews_preserve_restored_delete_mode_effect
             f"{method} {path} modified portfolio.sqlite3"
         )
         assert hashlib.sha256(op_path.read_bytes()).hexdigest() == op_sha_before, (
-            f"{method} {path} modified pm_operation_state.sqlite3"
+            f"{method} {path} modified mino_operation_state.sqlite3"
         )
         assert not (restored_dir / "cash_flow_effects.sqlite3-wal").exists()
         files_after = sorted(p.relative_to(restored_dir).as_posix() for p in restored_dir.rglob("*"))

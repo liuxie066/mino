@@ -30,6 +30,11 @@ TARGET = "2026-02-18"
 NOW = datetime(2026, 2, 19, 6, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _explicit_cutover_nav_scope(nav_scope_config):
+    nav_scope_config(["lx", "sy"])
+
+
 def final_details(day):
     from src.app.nav_finality import NavWriteContext
 
@@ -122,7 +127,7 @@ def seed_gap(
             data_dir=data,
         )
         operation = OperationStateStore(
-            data / "pm_operation_state.sqlite3", data_dir=data
+            data / "mino_operation_state.sqlite3", data_dir=data
         )
         raw = next(row for row in tables["cash_flow"] if row["record_id"] == "cf_lx_02")
         complete = CompletedCashFlowFacts.require(
@@ -174,7 +179,7 @@ def parity(data, path, storage, calendar, *, target=TARGET, now=NOW, **kwargs):
         as_of_month="2026-02",
         data_dir=data,
         effects_db_path=data / "cash_flow_effects.sqlite3",
-        operation_db_path=data / "pm_operation_state.sqlite3",
+        operation_db_path=data / "mino_operation_state.sqlite3",
         price_fetcher=_FrozenPriceFetcher(),
         calendar=calendar,
         now_utc=now,
@@ -203,7 +208,7 @@ def test_proved_nulls_two_rounds_and_empty_restore(
                 data_dir=data,
                 db_path=path,
                 effects_db_path=data / "cash_flow_effects.sqlite3",
-                operation_db_path=data / "pm_operation_state.sqlite3",
+                operation_db_path=data / "mino_operation_state.sqlite3",
             )
             data = tmp_path / "empty-restored"
             assert not data.exists()
@@ -687,7 +692,7 @@ def test_cutover_revalidates_null_evidence_against_current_book(tmp_path, monkey
         return migration.check_effects_scan_lag(
             live_effects_db_path=data / "cash_flow_effects.sqlite3",
             shadow_effects_db_path=output, live_portfolio_db_path=path,
-            live_operation_db_path=data / "pm_operation_state.sqlite3",
+            live_operation_db_path=data / "mino_operation_state.sqlite3",
             live_data_dir=data, calendar=calendar,
         )
 

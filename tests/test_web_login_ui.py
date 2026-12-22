@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -111,11 +113,14 @@ def test_templates_and_static_strict_csp_and_sanitization_scan():
         "data-preview",
     ):
         assert forbidden_js not in js_content, f"forbidden JS pattern {forbidden_js!r} in site.js"
+    assert not re.search(r'["\']\s*data:', js_content, re.IGNORECASE), "data URI literal in site.js"
 
-    # 3. CSS: zero external URLs or proto-bar classes
+    # 3. CSS: zero external URLs, data: URIs, @import, or proto-bar classes
     for css_file in sorted((WEB_ROOT / "static").glob("*.css")):
         css = css_file.read_text(encoding="utf-8")
         assert "http://" not in css and "https://" not in css
+        assert "data:" not in css, f"data URI in {css_file.name}"
+        assert "@import" not in css.lower(), f"@import in {css_file.name}"
         assert "proto-bar" not in css
 
     # 4. Zero hardcoded private host paths across src/web/**, scripts/serve_web.py, tests/test_web_*.py
@@ -277,6 +282,13 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-gpu",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--no-proxy-server",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]",
             "--autoplay-policy=no-user-gesture-required",
             f"--remote-debugging-port={cdp_port}",
             f"--user-data-dir={chrome_profile}",
@@ -343,7 +355,20 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
                     )
                     if "exceptionDetails" in res:
                         raise AssertionError(f"JS exception: {res['exceptionDetails']}")
-                    return res.get("result", {}).get("value")
+                    value = res.get("result", {}).get("value")
+                    if os.environ.get("MINO_TEST_SCREENSHOT_DIR") and (
+                        "scrollWidth-innerWidth" in expr or "accentSoft" in expr
+                        or "getBoundingClientRect" in expr or "getComputedStyle" in expr
+                        or "dataset.theme" in expr
+                    ):
+                        info = await send_cmd("Runtime.evaluate", {"expression": "JSON.stringify({w:innerWidth,h:innerHeight,t:document.documentElement.dataset.theme||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'),p:location.pathname})", "returnByValue": True})
+                        meta = json.loads(info["result"]["value"])
+                        shot = await send_cmd("Page.captureScreenshot", {"format": "png"})
+                        folder = Path(os.environ["MINO_TEST_SCREENSHOT_DIR"]) / tmp_path.name
+                        folder.mkdir(parents=True, exist_ok=True)
+                        name = f"{meta['p'].strip('/') or 'workspace'}-{meta['w']}x{meta['h']}-{meta['t']}.png"
+                        (folder / name).write_bytes(base64.b64decode(shot["data"]))
+                    return value
 
                 async def wait_until(expr: str, timeout: float = 8.0):
                     end = time.monotonic() + timeout
@@ -354,6 +379,8 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
                         await asyncio.sleep(0.1)
                     raise AssertionError(f"Timed out waiting for condition: {expr}")
 
+                await send_cmd("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+                await send_cmd("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False})
                 await send_cmd("Page.enable")
                 await send_cmd("Runtime.enable")
                 await send_cmd("Log.enable")
@@ -391,6 +418,19 @@ def run_chrome_flow(tmp_path: Path, workspace_flow=None, expected_network_status
                 assert video_info["pw"] == 1280
                 assert video_info["err"] is None
                 assert video_info["hasProtoBar"] is False
+                # Verify B4 login theme isolation (DR-18): no workspace color bleed into /login
+                login_tokens = await eval_js("""(() => {
+                    const rs = getComputedStyle(document.documentElement);
+                    const meta = document.getElementById('meta-theme-color');
+                    return {
+                        accentSoft: rs.getPropertyValue('--accent-soft').trim(),
+                        warnSoft: rs.getPropertyValue('--warn-soft').trim(),
+                        themeMeta: meta ? meta.getAttribute('content') : '',
+                    };
+                })()""")
+                assert login_tokens["accentSoft"] == "rgba(20, 86, 238, 0.09)", login_tokens
+                assert login_tokens["warnSoft"] == "rgba(178, 94, 9, 0.10)", login_tokens
+                assert login_tokens["themeMeta"] == "#142B38", login_tokens
                 csp_violations.extend(await eval_js("window.__cspViolations || []"))
 
                 async def check_button_sizes(selector: str, expected: list[int]):

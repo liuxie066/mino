@@ -107,7 +107,8 @@ class FutuRefreshMixin:
             )
 
     def get_futu_refresh(self, *, account: str, request_id: str) -> dict[str, Any] | None:
-        with self._connect_inbox_accept() as conn:
+        conn_ctx = self._connect() if self.read_only else self._connect_inbox_accept()
+        with conn_ctx as conn:
             row = conn.execute(
                 "SELECT * FROM futu_refresh_inbox WHERE account = ? AND request_id = ?",
                 (account, request_id),

@@ -320,7 +320,7 @@ def test_secure_credential_wins_without_reading_or_comparing_legacy_secret():
         try:
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
             patch.setenv("CREDENTIALS_DIRECTORY", str(credential_dir))
-            patch.setenv("PM_REQUIRE_SECURE_FEISHU_CREDENTIALS", "1")
+            patch.setenv("MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS", "1")
             patch.delenv("FEISHU_AGENT_APP_SECRET", raising=False)
             patch.delenv("FEISHU_APP_SECRET", raising=False)
             config.reload_config()
@@ -367,7 +367,7 @@ def test_secure_mode_rejects_plaintext_fallback_and_reports_missing_credential()
         try:
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
             patch.setenv("CREDENTIALS_DIRECTORY", str(credential_dir))
-            patch.setenv("PM_REQUIRE_SECURE_FEISHU_CREDENTIALS", "1")
+            patch.setenv("MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS", "1")
             patch.delenv("FEISHU_AGENT_APP_SECRET", raising=False)
             patch.delenv("FEISHU_APP_SECRET", raising=False)
             config.reload_config()

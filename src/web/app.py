@@ -135,6 +135,11 @@ def create_app(
         max_failures=settings.rate_limit.max_failures,
         cooldown_seconds=settings.rate_limit.cooldown_seconds,
     )
+    password_limiter = LoginRateLimiter(
+        window_seconds=settings.rate_limit.window_seconds,
+        max_failures=settings.rate_limit.max_failures,
+        cooldown_seconds=settings.rate_limit.cooldown_seconds,
+    )
     login_lock = asyncio.Lock()
 
     def render_page(
@@ -424,28 +429,59 @@ def create_app(
         if not valid_password(payload["new_password"]) or not valid_password(payload["current_password"]):
             return error_response(400, "INVALID_REQUEST", "密码不能为空且不能超过 1024 字符", request=request)
 
-        token = request.cookies.get(SESSION_COOKIE_NAME, "")
-        try:
-            await run_in_threadpool(
-                auth.change_password,
-                token,
-                payload["current_password"],
-                payload["new_password"],
-            )
-        except InvalidCredentialsError:
-            return error_response(401, "INVALID_CREDENTIALS", "当前密码不正确", request=request)
-        except SessionExpiredError:
-            return error_response(401, "AUTH_REQUIRED", "登录已过期，请重新登录", request=request)
-        except InvalidPasswordError:
-            return error_response(400, "INVALID_REQUEST", "新密码格式无效", request=request)
-        except (sqlite3.Error, OSError):
-            logger.exception("Auth store error during password change [%s]", _request_id(request))
+        peer_ip = settings.network.canonical_peer_ip(request.client.host if request.client else "")
+        retry_after = password_limiter.check(peer_ip)
+        if retry_after > 0:
             return error_response(
-                503,
-                "AUTH_STORE_UNAVAILABLE",
-                "认证服务暂不可用，请稍后重试",
+                429,
+                "RATE_LIMITED",
+                "密码修改尝试过于频繁，请稍后重试",
                 request=request,
+                headers={"Retry-After": str(retry_after)},
             )
+
+        token = request.cookies.get(SESSION_COOKIE_NAME, "")
+        async with login_lock:
+            retry_after = password_limiter.check(peer_ip)
+            if retry_after > 0:
+                return error_response(
+                    429,
+                    "RATE_LIMITED",
+                    "密码修改尝试过于频繁，请稍后重试",
+                    request=request,
+                    headers={"Retry-After": str(retry_after)},
+                )
+            try:
+                await run_in_threadpool(
+                    auth.change_password,
+                    token,
+                    payload["current_password"],
+                    payload["new_password"],
+                )
+            except InvalidCredentialsError:
+                cooldown = password_limiter.record_failure(peer_ip)
+                if cooldown > 0:
+                    return error_response(
+                        429,
+                        "RATE_LIMITED",
+                        "密码修改尝试过于频繁，请稍后重试",
+                        request=request,
+                        headers={"Retry-After": str(cooldown)},
+                    )
+                return error_response(401, "INVALID_CREDENTIALS", "当前密码不正确", request=request)
+            except SessionExpiredError:
+                return error_response(401, "AUTH_REQUIRED", "登录已过期，请重新登录", request=request)
+            except InvalidPasswordError:
+                return error_response(400, "INVALID_REQUEST", "新密码格式无效", request=request)
+            except (sqlite3.Error, OSError):
+                logger.exception("Auth store error during password change [%s]", _request_id(request))
+                return error_response(
+                    503,
+                    "AUTH_STORE_UNAVAILABLE",
+                    "认证服务暂不可用，请稍后重试",
+                    request=request,
+                )
+            password_limiter.record_success(peer_ip)
 
         response = JSONResponse({"success": True})
         response.delete_cookie(
@@ -487,8 +523,12 @@ def create_app(
         except (ValueError, TypeError) as exc:
             return error_response(400 if str(exc) == "unknown keys" else 422, "INVALID_REQUEST", "请核对填写内容，请勿填写多余字段", request=request)
         target = f"/internal/web/v1/accounts/{account}/" + ("holdings" if holding else "cash-flows")
-        if record_id is not None:
+        if operation == "reconcile_fx":
+            target += "/reconcile-fx"
+        elif record_id is not None:
             target += "/" + record_id
+            if operation == "delete_preview":
+                target += "/delete-preview"
         if effect_id is not None:
             target += f"/effects/{effect_id}/{operation}"
         try:
@@ -504,6 +544,14 @@ def create_app(
     @application.patch("/api/accounts/{account}/cash-flows/{record_id}")
     async def cash_update(request: Request, account: str, record_id: str):
         return await write_cash(request, account, "update", record_id=record_id)
+
+    @application.post("/api/accounts/{account}/cash-flows/{record_id}/delete-preview")
+    async def cash_delete_preview(request: Request, account: str, record_id: str):
+        return await write_cash(request, account, "delete_preview", record_id=record_id)
+
+    @application.post("/api/accounts/{account}/cash-flows/reconcile-fx")
+    async def cash_reconcile_fx(request: Request, account: str):
+        return await write_cash(request, account, "reconcile_fx")
 
     @application.delete("/api/accounts/{account}/cash-flows/{record_id}")
     async def cash_delete(request: Request, account: str, record_id: str):

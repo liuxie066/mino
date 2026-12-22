@@ -2,12 +2,12 @@ flowchart TB
     subgraph Operators["Operators / Automation"]
         Human["Human"]
         Scheduler["systemd / cron"]
-        ScheduledJob["scripts/portfolio_scheduled_job.sh<br/>morning / evening orchestration"]
+        ScheduledJob["scripts/mino_scheduled_job.sh<br/>morning / evening orchestration"]
         Agent["legacy Skill caller"]
     end
 
     subgraph Entry["Entrypoints"]
-        CLI["./pm / scripts/pm.py<br/>CLI product surface"]
+        CLI["./mino / scripts/mino.py<br/>CLI product surface"]
         ServiceRunner["scripts/service.py<br/>local service process"]
         Publisher["scripts/publish_daily_report.py<br/>daily report publisher"]
         SkillAPI["skill_api.py<br/>compatibility Python API"]

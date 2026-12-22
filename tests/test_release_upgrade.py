@@ -8,13 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import pm
+from scripts import mino
 from src.maintenance import release_upgrade as upgrade
 from src.maintenance import service_units as units
 
 
 def prepared(root):
-    files = {name: name for name in ["VERSION", "pm", "scripts/serve.py", "scripts/serve_web.py", "scripts/pm.py", "requirements.txt", "src/service/http.py"]}
+    files = {name: name for name in ["VERSION", "mino", "scripts/serve.py", "scripts/serve_web.py", "scripts/mino.py", "requirements.txt", "src/service/http.py"]}
     files["VERSION"] = root.name
     for name, value in files.items():
         path = root / name
@@ -79,7 +79,7 @@ def create_deployment(tmp_path, monkeypatch):
                 link.symlink_to(target_path if name == "cwd" else target_path / ".venv/bin/python")
             (p / "fd").mkdir(exist_ok=True)
             (p / "maps").write_text("")
-            script = "scripts/serve_web.py" if pid == "102" else "scripts/serve.py" if pid == "100" else "scripts/pm.py"
+            script = "scripts/serve_web.py" if pid == "102" else "scripts/serve.py" if pid == "100" else "scripts/mino.py"
             (p / "cmdline").write_bytes((str(current / ".venv/bin/python") + "\0" + str(current / script) + "\0").encode())
             if case.failure == "cmdline" and target_path == target:
                 (p / "cmdline").write_bytes(b"/usr/bin/python\0/tmp/other.py\0")
@@ -89,7 +89,7 @@ def create_deployment(tmp_path, monkeypatch):
                 if case.web_failure == "cwd":
                     (p / "cwd").unlink()
                     (p / "cwd").symlink_to(previous)
-            (p / "environ").write_bytes(("PORTFOLIO_CONFIG_FILE=" + str(config / "config.yaml") + "\0PM_DATA_DIR=" + str(runtime / ".data") + "\0PM_REPORTS_DIR=" + str(runtime / "reports") + "\0").encode())
+            (p / "environ").write_bytes(("MINO_CONFIG_FILE=" + str(config / "config.yaml") + "\0MINO_DATA_DIR=" + str(runtime / ".data") + "\0MINO_REPORTS_DIR=" + str(runtime / "reports") + "\0").encode())
 
     process_paths(previous)
 
@@ -104,6 +104,8 @@ def create_deployment(tmp_path, monkeypatch):
             names = command[2:]
             if action == "show":
                 unit = names[0]
+                if unit in units.LEGACY_ALL_UNITS:
+                    return result(command, "LoadState=not-found\nActiveState=inactive\n")
                 if "--property=InvocationID" in names:
                     return result(command, case.invocation)
                 if unit == units.WEB_SERVICE_NAME:
@@ -122,7 +124,7 @@ def create_deployment(tmp_path, monkeypatch):
                              "WorkingDirectory": str(current), "ExecStart": case.unit_exec.get(unit, str(current / "scripts/portfolio_scheduled_job.sh") + " sqlite-backup")}
                     return result(command, "\n".join(k + "=" + v for k, v in state.items()))
                 active = case.timers[unit] if unit in units.TIMERS else "active" if unit in units.SERVICES else "active" if case.jobs_busy else "inactive"
-                script = "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/pm.py"
+                script = "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/mino.py"
                 state = {"LoadState": "loaded", "ActiveState": active, "SubState": "running" if unit in units.SERVICES else "waiting",
                          "MainPID": "100" if unit == units.API_SERVICE_NAME else "101" if unit in units.SERVICES else "0",
                          "UnitFileState": "disabled" if unit == units.TIMERS[-1] else "enabled",
@@ -192,11 +194,11 @@ def test_installed_listener_launcher_can_upgrade_without_unit_rewrite(deployment
     from scripts import install_linux
 
     c = deployment
-    args = install_linux.build_parser().parse_args(["--app-dir", str(c.current), "--launcher", "/usr/local/bin/pm"])
+    args = install_linux.build_parser().parse_args(["--app-dir", str(c.current), "--launcher", "/usr/local/bin/mino"])
     text = install_linux.render_holdings_event_service_unit(install_linux.build_paths(args), run_user="portfolio")
     execution = next(line.removeprefix("ExecStart=") for line in text.splitlines() if line.startswith("ExecStart="))
-    assert "/usr/local/bin/pm events listen" in execution
-    assert "scripts/pm.py" not in execution
+    assert "/usr/local/bin/mino admin audit events listen" in execution
+    assert "scripts/mino.py" not in execution
     c.unit_exec[units.HOLDINGS_EVENT_SERVICE_NAME] = execution
     preview = c.preview()
     result = c.apply(preview["plan_sha256"])
@@ -237,16 +239,16 @@ def test_wrong_entry_after_restart_restores_previous_without_cleanup(deployment)
 
 def test_preview_and_confirmed_activation_through_public_cli(deployment, capsys):
     case = deployment
-    argv = ["service", "upgrade", "--current-link", str(case.current), "--release-dir", str(case.target),
+    argv = ["admin", "service", "upgrade", "--current-link", str(case.current), "--release-dir", str(case.target),
             "--config-dir", str(case.config), "--runtime-dir", str(case.runtime), "--json"]
     before = sorted(str(p) for p in case.runtime.iterdir())
-    assert pm.main(argv) == 0
+    assert mino.main(argv) == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["status"] == "dry_run"
     assert sorted(str(p) for p in case.runtime.iterdir()) == before
     assert case.current.resolve() == case.previous
     assert all(c[:2] == ["systemctl", "show"] for c in case.calls)
-    assert pm.main([*argv, "--apply", "--confirm", "--expected-plan-sha256", preview["plan_sha256"]]) == 0
+    assert mino.main([*argv, "--apply", "--confirm", "--expected-plan-sha256", preview["plan_sha256"]]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "upgraded" and result["success"] is True
     assert result["post_upgrade_cleanup"]["deleted_paths"] == [str(case.old)]
