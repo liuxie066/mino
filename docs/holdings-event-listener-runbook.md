@@ -56,9 +56,9 @@ Hong Kong stock-name policies described below.
 - Deleted or already-disappeared records are retained as audited no-ops.
 - Delivery is at-least-once. `header.event_id` plus the full payload digest is
   the transport deduplication and collision boundary.
-- `pm events status` is local/config evidence only. It deliberately reports
+- `mino admin audit events status` is local/config evidence only. It deliberately reports
   remote subscription and connection health as unverified. The legacy
-  `pm holdings events ...` interface remains available for holdings-only
+  `mino admin audit holdings events ...` interface remains available for holdings-only
   compatibility but is not the combined service entry point.
 
 ## Preconditions
@@ -66,10 +66,10 @@ Hong Kong stock-name policies described below.
 Stop unless every item is independently confirmed:
 
 1. `feishu.agent.app_id` belongs to the original Agent bot, has access to the
-   target Base, and `pm-feishu-agent-app-secret` exists as an encrypted systemd
+   target Base, and `mino-feishu-agent-app-secret` exists as an encrypted systemd
    credential. `feishu.agent.open_id` names the receipt recipient.
 2. `feishu.listener.app_id` belongs to the Listener bot and
-   `pm-feishu-listener-app-secret` exists as an encrypted systemd credential.
+   `mino-feishu-listener-app-secret` exists as an encrypted systemd credential.
    This app is used only for event subscription and long-connection ingress.
 3. `feishu.tables.holdings` and `feishu.tables.cash_flow` each resolve
    unambiguously to the intended `app_token/table_id`. Their
@@ -80,21 +80,21 @@ Stop unless every item is independently confirmed:
 5. The Listener app event configuration includes the exact record-change event and the
    updated app configuration has been published.
 6. The operation-state database and its parent directory are writable by the
-   systemd `User`, with the same `PM_DATA_DIR` used by the receipt timer.
+   systemd `User`, with the same `MINO_DATA_DIR` used by the receipt timer.
 7. The installed environment contains the official `lark-oapi` dependency.
 
 Local secure preflight, with no Feishu request:
 
 ```bash
-sudo systemctl start portfolio-feishu-preflight.service
-systemctl status portfolio-feishu-preflight.service --no-pager
-journalctl -u portfolio-feishu-preflight.service -n 100 --no-pager
-systemctl cat portfolio-holdings-event-listener.service
+sudo systemctl start mino-feishu-preflight.service
+systemctl status mino-feishu-preflight.service --no-pager
+journalctl -u mino-feishu-preflight.service -n 100 --no-pager
+systemctl cat mino-holdings-event-listener.service
 ```
 
 The preflight unit loads both named credentials and runs
-`pm config doctor --require-secure-feishu --json` followed by
-`pm events status --json`. Required success evidence includes both exact target
+`mino admin config doctor --require-secure-feishu --json` followed by
+`mino admin audit events status --json`. Required success evidence includes both exact target
 identities, a valid target registry,
 `credentials.listener_ingress.app_secret_configured=true`,
 `credentials.agent_worker.app_secret_configured=true`, `sdk_available=true`,
@@ -109,16 +109,16 @@ permission, document-access, and target-identity checks above are complete:
 
 ```bash
 sudo systemd-run --wait --pipe --collect \
-  --unit=portfolio-feishu-subscribe-once \
+  --unit=mino-feishu-subscribe-once \
   --property=Type=oneshot \
   --property=User=portfolio \
-  --property=WorkingDirectory=/opt/portfolio-management/current \
-  --property=EnvironmentFile=/etc/portfolio-management/portfolio-management.env \
-  --property=Environment=PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 \
-  --property=LoadCredentialEncrypted=pm-feishu-listener-app-secret \
-  /usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 \
-  CREDENTIALS_DIRECTORY=/run/credentials/portfolio-feishu-subscribe-once.service \
-  /usr/local/bin/pm events subscribe --confirm --json
+  --property=WorkingDirectory=/opt/mino/current \
+  --property=EnvironmentFile=/etc/mino/mino.env \
+  --property=Environment=MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 \
+  --property=LoadCredentialEncrypted=mino-feishu-listener-app-secret \
+  /usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 \
+  CREDENTIALS_DIRECTORY=/run/credentials/mino-feishu-subscribe-once.service \
+  /usr/local/bin/mino admin audit events subscribe --confirm --json
 ```
 
 This command subscribes each distinct configured Base document exactly once.
@@ -136,8 +136,8 @@ After the subscription succeeds, install or upgrade with the explicit flag:
 
 ```bash
 sudo scripts/install.sh --apply --enable-holdings-event-listener
-systemctl status portfolio-holdings-event-listener.service
-journalctl -u portfolio-holdings-event-listener.service -n 100 --no-pager
+systemctl status mino-holdings-event-listener.service
+journalctl -u mino-holdings-event-listener.service -n 100 --no-pager
 ```
 
 The legacy-named service is a singleton combined long connection with no public
@@ -182,11 +182,11 @@ for the canary.
 Stopping the listener does not delete inbox/case/outbox state:
 
 ```bash
-sudo systemctl disable --now portfolio-holdings-event-listener.service
-pm events status --json
+sudo systemctl disable --now mino-holdings-event-listener.service
+mino admin audit events status --json
 ```
 
-Queued receipts remain owned by `portfolio-receipt-dispatch.timer`. Pending or
+Queued receipts remain owned by `mino-receipt-dispatch.timer`. Pending or
 retryable rows in either inbox remain durable and can be processed after the
 service is re-enabled. Do not delete the SQLite database, fabricate a processed
 outcome, guess FX, auto-confirm a CASH effect, or manually patch a conflicted
@@ -214,18 +214,18 @@ Before enabling, preview then confirm a silent baseline. These commands use the
 Agent identity to read the configured table; init/scan default to preview.
 
 ```bash
-pm holdings changes init --json
-pm holdings changes init --apply --confirm --json
-pm holdings changes scan --json
-pm holdings changes scan --apply --confirm --json
-pm holdings changes status --json
+mino admin audit holdings changes init --json
+mino admin audit holdings changes init --apply --confirm --json
+mino admin audit holdings changes scan --json
+mino admin audit holdings changes scan --apply --confirm --json
+mino admin audit holdings changes status --json
 ```
 
 The first baseline sends no historical holdings. An applied scan commits local
 observations, duplicate-validation cases and frozen receipts, then attempts
 Agent delivery; it does not turn on continuous work. Once `enabled: true` and the
-existing listener are separately authorized, both `pm events listen` and
-`pm holdings events listen` run the monitor. Startup catches up from the prior
+existing listener are separately authorized, both `mino admin audit events listen` and
+`mino admin audit holdings events listen` run the monitor. Startup catches up from the prior
 baseline. Event admission durably marks a refresh; normal complete scans also
 run every 60 seconds. Shut down waits for the monitor's current observation;
 the same target lock serializes manual scans and duplicate-case proof paths.
@@ -235,7 +235,7 @@ manual/background observations, gaps, missing candidates and receipt states;
 120 seconds without a background success is stale. A manual success cannot
 make a stopped background worker healthy. The 10-second event-to-enqueue goal
 needs measurement at the target account size; queued is not delivered. Failed
-or unknown delivery follows `pm receipts dispatch` / `pm receipts resolve` and
+or unknown delivery follows `mino admin audit receipts dispatch` / `mino admin audit receipts resolve` and
 the existing five-minute dispatcher timer; ambiguous sending is never blindly
 retried.
 
@@ -250,7 +250,7 @@ no-discovery-resend policy.
 
 Changing target/accounts or comparison policy requires an explicit new
 baseline; it is never silently reset after restart or SQLite loss. Preview and
-confirm `pm holdings changes init --rebuild --apply --confirm --json` when
+confirm `mino admin audit holdings changes init --rebuild --apply --confirm --json` when
 rebuilding is authorized. Historical audit/outbox rows are preserved and remain
 under their existing delivery authorization, including pending/unknown rows;
 rebuilding does not retract messages or cancel receipts. The new epoch prevents

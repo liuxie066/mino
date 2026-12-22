@@ -552,7 +552,7 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
     op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -747,7 +747,7 @@ def test_all_13_om_v1_routes_and_dual_scenario_nav_parity(
         sqlite_path=restored / 'portfolio.sqlite3', feishu_storage=feishu_storage, accounts=['lx', 'hb', 'sy'],
         as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=frozen_cal,
         data_dir=restored, effects_db_path=restored / 'cash_flow_effects.sqlite3',
-        operation_db_path=restored / 'pm_operation_state.sqlite3',
+        operation_db_path=restored / 'mino_operation_state.sqlite3',
         existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16', include_l2=True, include_shadow=True,
         futu_sync_service_factory=lambda _storage, _acc: _StubFutuSyncService())
     assert replay['ok'], replay
@@ -776,7 +776,7 @@ def test_om_v1_non_futu_valuation_evidence_preserves_legacy_alias_and_no_unknown
     sqlite_storage = SqliteStorage(db_path=staging_sqlite, data_dir=data_dir)
     frozen_prices = _FrozenPriceFetcher()
     monkeypatch.setattr("src.price_fetcher.PriceFetcher", lambda *_a, **_kw: frozen_prices)
-    op_store = OperationStateStore(db_path=data_dir / "pm_operation_state.sqlite3", data_dir=data_dir)
+    op_store = OperationStateStore(db_path=data_dir / "mino_operation_state.sqlite3", data_dir=data_dir)
     svc = PortfolioService(
         storage=sqlite_storage,
         portfolio=PortfolioManager(sqlite_storage, price_fetcher=frozen_prices),
@@ -834,7 +834,7 @@ def test_om_v1_parity_detects_missing_account_or_value_drift(
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
     OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -901,7 +901,7 @@ def _seed_complete_parity_env(
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
     op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -1047,7 +1047,7 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
     nav_scope_config(['lx', 'hb'])
     """Finding 06: both CLIs must resolve FeishuStorage once and pass it through L1, shadow, and L2."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     data_dir, effects_path, op_path, staging_sqlite, feishu_storage = _seed_complete_parity_env(
         tmp_path,
@@ -1065,9 +1065,10 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
         classmethod(lambda cls: BusinessCalendarService(holidays=())),
     )
 
-    # 1. pm storage parity-check full L1 + shadow + L2 with --shadow-effects-out
+    # 1. mino admin storage parity-check full L1 + shadow + L2 with --shadow-effects-out
     shadow_out_1 = tmp_path / "cli_pm_shadow.sqlite3"
-    rc_pm = pm_cli.main([
+    rc_pm = mino_cli.main([
+        "admin",
         "storage",
         "parity-check",
         "--sqlite",
@@ -1091,7 +1092,7 @@ def test_finding06_cli_full_parity_check_preserves_feishu_storage_through_l1_sha
         "--json",
     ])
     assert rc_pm == 0
-    out_pm = json.loads(capsys.readouterr().out)
+    out_pm = json.loads(capsys.readouterr().out)["data"]
     assert out_pm["ok"] is True
     assert out_pm["l1"]["ok"] is True
     assert out_pm["shadow"]["ok"] is True
@@ -1687,7 +1688,7 @@ def test_combined_t6_futu_options_typed_timestamps_fx_and_recovery(tmp_path, mon
     data = tmp_path / 'data'
     data.mkdir()
     effects = data / 'cash_flow_effects.sqlite3'
-    operation = data / 'pm_operation_state.sqlite3'
+    operation = data / 'mino_operation_state.sqlite3'
     CashFlowEffectStore.initialize(cutover_date='2026-01-01', db_path=effects, data_dir=data)
     op_store = OperationStateStore(operation, data_dir=data)
     tables = _build_parity_dataset(include_unpriced=False)
@@ -1791,7 +1792,7 @@ def test_combined_t6_futu_options_typed_timestamps_fx_and_recovery(tmp_path, mon
     def check(path, directory):
         result = run_parity_check(sqlite_path=path, feishu_storage=storage, accounts=['lx', 'hb', 'sy'],
             as_of_month='2026-01', price_fetcher=prices, calendar=BusinessCalendarService(holidays=(), market_days=lambda day: {'CN': day.weekday() < 5, 'HK': day.weekday() < 5, 'US': day.weekday() < 5}),
-            data_dir=directory, effects_db_path=directory / 'cash_flow_effects.sqlite3', operation_db_path=directory / 'pm_operation_state.sqlite3',
+            data_dir=directory, effects_db_path=directory / 'cash_flow_effects.sqlite3', operation_db_path=directory / 'mino_operation_state.sqlite3',
             existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16', include_l2=True, include_shadow=True,
             now_utc=datetime(2026, 1, 17, 6, tzinfo=UTC), holdings_preflight_factory=preflight_factory, option_close_fetcher=closes)
         assert result['ok'], json.dumps({k: result[k] for k in ('l1', 'shadow', 'l2')}, default=str, ensure_ascii=False)

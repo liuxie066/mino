@@ -25,7 +25,8 @@ from src.config import (  # noqa: E402
 )
 
 
-LABEL_PREFIX = "com.liuxie.portfolio-management"
+LABEL_PREFIX = "com.liuxie.mino"
+LEGACY_LABEL_PREFIX = "com.liuxie.portfolio-management"
 PLUTIL = "/usr/bin/plutil"
 LYNX_YAML_SECRET_KEYS = frozenset({
     "token",
@@ -207,7 +208,7 @@ def _paths(args: argparse.Namespace) -> dict[str, Path]:
         )
     }
     result["python"] = result["app_dir"] / ".venv/bin/python"
-    result["pm"] = result["app_dir"] / "pm"
+    result["mino"] = result["app_dir"] / "mino"
     return result
 
 
@@ -220,11 +221,11 @@ def _validate(args: argparse.Namespace) -> dict[str, Path]:
         raise InstallError("runtime checkout must be on a stable local path")
     for name in ("app_dir", "data_dir", "reports_dir", "log_dir", "launch_agents_dir"):
         _owned_path(paths[name], directory=True)
-    for name in ("config_file", "keychain_file", "python", "pm"):
-        _owned_path(paths[name], directory=False, executable=name in {"python", "pm"}, allow_symlink=name == "python")
+    for name in ("config_file", "keychain_file", "python", "mino"):
+        _owned_path(paths[name], directory=False, executable=name in {"python", "mino"}, allow_symlink=name == "python")
     _owned_path(app_dir / ".venv/pyvenv.cfg", directory=False)
     for relative in (
-        "scripts/pm.py", "scripts/serve.py", "scripts/portfolio_scheduled_job.sh",
+        "scripts/mino.py", "scripts/serve.py", "scripts/mino_scheduled_job.sh",
         "scripts/macos_preflight.sh",
     ):
         _owned_path(app_dir / relative, directory=False)
@@ -257,48 +258,48 @@ def _jobs(
     feishu_notifications_enabled: bool = True,
 ) -> dict[str, dict]:
     app = paths["app_dir"]
-    pm = str(paths["pm"])
+    mino = str(paths["mino"])
     state = paths["data_dir"]
     lockf = "/usr/bin/lockf"
     require_secure_feishu = storage_backend == "feishu" or feishu_notifications_enabled
     env = {
-        "PORTFOLIO_CONFIG_FILE": str(paths["config_file"]),
-        "PM_DATA_DIR": str(state),
-        "PM_REPORTS_DIR": str(paths["reports_dir"]),
+        "MINO_CONFIG_FILE": str(paths["config_file"]),
+        "MINO_DATA_DIR": str(state),
+        "MINO_REPORTS_DIR": str(paths["reports_dir"]),
         "TZ": "Asia/Shanghai",
-        "PM_CREDENTIAL_BACKEND": "keychain",
-        "PM_KEYCHAIN_FILE": str(paths["keychain_file"]),
-        "PM_REQUIRE_VENV": "1",
+        "MINO_CREDENTIAL_BACKEND": "keychain",
+        "MINO_KEYCHAIN_FILE": str(paths["keychain_file"]),
+        "MINO_REQUIRE_VENV": "1",
     }
     if require_secure_feishu:
-        env["PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"] = "1"
-    events_env = {**env, "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS": "1"}
-    schedule_env = {**env, "PORTFOLIO_PM_BIN": pm}
+        env["MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"] = "1"
+    events_env = {**env, "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS": "1"}
+    schedule_env = {**env, "MINO_BIN": mino}
     backup_env = {
         **schedule_env,
-        "PM_BACKUP_QUIESCE_MODE": "online",
-        "PM_BACKUP_TIMEOUT": "30",
+        "MINO_BACKUP_QUIESCE_MODE": "online",
+        "MINO_BACKUP_TIMEOUT": "30",
     }
     if storage_backend == "sqlite":
         preflight_args = (
-            [pm, "config", "doctor", "--require-secure-feishu", "--json"]
+            [mino, "admin", "config", "doctor", "--require-secure-feishu", "--json"]
             if feishu_notifications_enabled
-            else [pm, "config", "doctor", "--json"]
+            else [mino, "admin", "config", "doctor", "--json"]
         )
     else:
         preflight_args = ["/bin/bash", str(app / "scripts/macos_preflight.sh")]
     jobs = {
         "api": ([str(paths["python"]), str(app / "scripts/serve.py"), "--host", "127.0.0.1", "--port", "8765"], env, {"RunAtLoad": True, "KeepAlive": True}),
-        "events": ([pm, "events", "listen", "--confirm", "--json"], events_env, {"RunAtLoad": True, "KeepAlive": True}),
-        "nav-morning": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "morning"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 8, "Minute": 10} for day in range(1, 7)]}),
-        "futu-evening": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "evening"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 17, "Minute": 10} for day in range(1, 6)]}),
-        "cash-flow-scan": ([pm, "cash-flow", "effects", "scan", "--json"], env, {"StartCalendarInterval": [{"Minute": minute} for minute in (0, 15, 30, 45)]}),
-        "receipt-dispatch": ([lockf, "-k", "-t", "0", str(state / "receipts.lock"), pm, "receipts", "dispatch", "--limit", "100", "--confirm", "--json"], env, {"StartInterval": 300}),
-        "quality-refresh": ([lockf, "-k", "-t", "0", str(state / "quality.lock"), pm, "quality", "refresh", "--json"], env, {"StartInterval": 900}),
-        "sqlite-backup": ([lockf, "-k", "-t", "0", str(state / "sqlite-backup.lock"), str(app / "scripts/portfolio_scheduled_job.sh"), "sqlite-backup"], backup_env, {"StartCalendarInterval": {"Hour": 3, "Minute": 30}}),
+        "events": ([mino, "admin", "audit", "events", "listen", "--confirm", "--json"], events_env, {"RunAtLoad": True, "KeepAlive": True}),
+        "nav-morning": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/mino_scheduled_job.sh"), "morning"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 8, "Minute": 10} for day in range(1, 7)]}),
+        "futu-evening": ([lockf, "-k", "-t", "0", str(state / "scheduled.lock"), str(app / "scripts/mino_scheduled_job.sh"), "evening"], schedule_env, {"StartCalendarInterval": [{"Weekday": day, "Hour": 17, "Minute": 10} for day in range(1, 6)]}),
+        "cash-flow-scan": ([mino, "admin", "audit", "cash-flow", "effects", "scan", "--json"], env, {"StartCalendarInterval": [{"Minute": minute} for minute in (0, 15, 30, 45)]}),
+        "receipt-dispatch": ([lockf, "-k", "-t", "0", str(state / "receipts.lock"), mino, "admin", "audit", "receipts", "dispatch", "--limit", "100", "--confirm", "--json"], env, {"StartInterval": 300}),
+        "quality-refresh": ([lockf, "-k", "-t", "0", str(state / "quality.lock"), mino, "admin", "job", "quality-refresh", "--json"], env, {"StartInterval": 900}),
+        "sqlite-backup": ([lockf, "-k", "-t", "0", str(state / "sqlite-backup.lock"), str(app / "scripts/mino_scheduled_job.sh"), "sqlite-backup"], backup_env, {"StartCalendarInterval": {"Hour": 3, "Minute": 30}}),
         "preflight": (preflight_args, env, {}),
-        "quality-preflight": ([pm, "config", "quality-preflight", "--json"], env, {}),
-        "futu-preflight": ([pm, "config", "futu-preflight", "--json"], env, {}),
+        "quality-preflight": ([mino, "admin", "config", "quality-preflight", "--json"], env, {}),
+        "futu-preflight": ([mino, "admin", "config", "futu-preflight", "--json"], env, {}),
     }
     result = {}
     for suffix, (arguments, environment, trigger) in jobs.items():
@@ -337,7 +338,27 @@ def build_plan(args: argparse.Namespace) -> tuple[dict[str, Path], dict[str, byt
     return paths, rendered
 
 
+def detect_legacy_launchd_jobs(launch_agents_dir: Path) -> list[str]:
+    """Detect installed legacy portfolio-management launchd plist files in launch_agents_dir."""
+    if not launch_agents_dir.is_dir():
+        return []
+    prefix = f"{LEGACY_LABEL_PREFIX}."
+    found: list[str] = []
+    for entry in sorted(launch_agents_dir.iterdir()):
+        if entry.name.startswith(prefix) and entry.name.endswith(".plist"):
+            found.append(entry.name)
+    return found
+
+
 def apply_install(paths: dict[str, Path], rendered: dict[str, bytes]) -> dict[str, str]:
+    legacy_jobs = detect_legacy_launchd_jobs(paths["launch_agents_dir"])
+    if legacy_jobs:
+        raise InstallError(
+            "LEGACY_SERVICE_ACTIVE: legacy launchd plist(s) detected in "
+            f"{paths['launch_agents_dir']}: {', '.join(legacy_jobs)}; "
+            "unload and remove legacy com.liuxie.portfolio-management.* agents "
+            "and run `mino admin migrate-legacy --preview` before installing Mino"
+        )
     result = {}
     for suffix, blob in rendered.items():
         target = paths["launch_agents_dir"] / f"{LABEL_PREFIX}.{suffix}.plist"
@@ -364,16 +385,16 @@ def apply_install(paths: dict[str, Path], rendered: dict[str, bytes]) -> dict[st
 
 def build_parser() -> argparse.ArgumentParser:
     home = Path.home()
-    base = home / ".portfolio-management"
+    base = home / ".mino"
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--plan", action="store_true", help="validate and render without writing (default)")
     modes.add_argument("--apply", action="store_true", help="write plists only; never load jobs")
     parser.add_argument("--app-dir", default=str(base / "current"))
     parser.add_argument("--config-file", default=str(base / "config.yaml"))
-    parser.add_argument("--data-dir", default=str(base / ".data"))
+    parser.add_argument("--data-dir", default=str(base / "data"))
     parser.add_argument("--reports-dir", default=str(base / "reports"))
-    parser.add_argument("--log-dir", default=str(home / "Library/Logs/portfolio-management"))
+    parser.add_argument("--log-dir", default=str(home / "Library/Logs/mino"))
     parser.add_argument("--launch-agents-dir", default=str(home / "Library/LaunchAgents"))
     parser.add_argument("--keychain-file", default=str(home / "Library/Keychains/login.keychain-db"))
     return parser

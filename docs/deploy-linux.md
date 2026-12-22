@@ -1,6 +1,13 @@
 # Linux Deployment
 
-目标：在 Linux 实例内安装 `portfolio-management`，并每天通过 systemd timer 自动执行多账户日净值记录。
+目标：在 Linux 实例内安装 Mino（`liuxie066/mino`，CLI `mino`），并每天通过 systemd timer 自动执行多账户日净值记录。
+
+## 从旧版 `portfolio-management` 迁入 Mino
+
+1. **先停禁全部旧服务（防止并发双服务写同一数据）**：`sudo systemctl disable --now portfolio-*.service portfolio-*.timer`，并移出旧 unit 文件；存在未停禁旧单元时，`install_linux.py --apply` 与 `mino admin migrate-legacy --apply --confirm` 均会以 `LEGACY_SERVICE_ACTIVE` fail-closed 阻断。
+2. **只读预览迁移**：`mino admin migrate-legacy --source-config /etc/portfolio-management/config.yaml --source-data-dir /var/lib/portfolio-management/.data --source-web-state-dir /var/lib/portfolio-management-web --target-config /etc/mino/config.yaml --target-data-dir /var/lib/mino/data --target-web-state-dir /var/lib/mino/web --preview --json`（零写入，输出各库表计数、登录用户、路径改写与需人工重命名的 `mino-*` 加密凭据清单）。
+3. **原子执行迁移**：确认无 blocker 后加 `--apply --confirm` 执行 `sqlite3.Connection.backup()` 原子复制、校验 `PRAGMA quick_check`/表计数/SHA-256 并写入 `.mino-legacy-migration-receipt.json`；源目录全部文件保持只读无损，重复执行幂等返回 `idempotent_replay: true`。
+4. **安全回退**：若未在目标库写入新业务数据，可运行 `mino admin migrate-legacy --target-data-dir /var/lib/mino/data --rollback --confirm --json` 清理目标目录（若迁移后已写入新数据，回退以 `ROLLBACK_TARGET_MODIFIED` 拒绝误删）。
 
 ## 升级范围与验收记录
 
@@ -15,11 +22,11 @@
 ## 目录约定
 
 ```text
-/opt/portfolio-management/current
-/etc/portfolio-management/config.yaml
-/etc/portfolio-management/portfolio-management.env
-/var/lib/portfolio-management/.data
-/var/lib/portfolio-management/reports
+/opt/mino/current
+/etc/mino/config.yaml
+/etc/mino/mino.env
+/var/lib/mino/data
+/var/lib/mino/reports
 ```
 
 `config.yaml` 是非秘密业务配置的主文件。环境变量只用于覆盖非秘密配置或承载
@@ -41,15 +48,15 @@ sudo scripts/install.sh
 - 默认下载最新稳定 Release 的运行包并校验 `SHA256SUMS`，或复用当前解压的运行包。
 - 安装或更新运行目录，保留已有 `.venv`、个人配置和运行数据；不清理额外本地文件。
 - 创建 `.venv` 并安装 `requirements.txt`。
-- 生成稳定启动命令 `/usr/local/bin/pm`。
+- 生成稳定启动命令 `/usr/local/bin/mino`。
 - 调用 `scripts/install_linux.py` 验证已准备的 config，再写入 env/systemd 文件。
 - 将 runtime data/reports 目录交给 `--run-user`，确保该用户可创建和恢复
-  `pm_operation_state.sqlite3`；数据库文件自身保持 `0600`。
+  `mino_operation_state.sqlite3`；数据库文件自身保持 `0600`。
 
 如果希望安装脚本自己从 GitHub 拉取指定版本：
 
 ```bash
-sudo bash -c 'curl -fsSL https://raw.githubusercontent.com/liuxie066/portfolio-management/main/scripts/install.sh | bash -s -- --ref v0.2.14'
+sudo bash -c 'curl -fsSL https://raw.githubusercontent.com/liuxie066/mino/main/scripts/install.sh | bash -s -- --ref v0.2.14'
 ```
 
 省略 `--ref` 使用最新稳定 Release。运行包模式只接受 `vX.Y.Z`，没有运行包或
@@ -69,7 +76,7 @@ sudo scripts/install.sh --apply --pip-index-url https://mirrors.aliyun.com/pypi/
 底层 Python 安装器仍然可直接使用：
 
 ```bash
-cd /opt/portfolio-management/current
+cd /opt/mino/current
 python3 -m venv .venv
 ./.venv/bin/pip install -U pip
 ./.venv/bin/pip install -r requirements.txt
@@ -82,25 +89,25 @@ sudo ./.venv/bin/python scripts/install_linux.py --apply
 ```
 
 安装脚本会验证但不生成、不覆盖
-`/etc/portfolio-management/config.yaml`。验证通过后生成：
+`/etc/mino/config.yaml`。验证通过后生成：
 
-- `/etc/portfolio-management/portfolio-management.env`
-- `/usr/local/bin/pm`
-- `/etc/systemd/system/portfolio-nav-daily.service`
-- `/etc/systemd/system/portfolio-nav-daily.timer`
-- `/etc/systemd/system/portfolio-futu-evening.service`
-- `/etc/systemd/system/portfolio-futu-evening.timer`
-- `/etc/systemd/system/portfolio-cash-flow-scan.service`
-- `/etc/systemd/system/portfolio-cash-flow-scan.timer`
-- `/etc/systemd/system/portfolio-management-api.service`
-- `/etc/systemd/system/portfolio-quality-refresh.service`
-- `/etc/systemd/system/portfolio-quality-refresh.timer`
-- `/etc/systemd/system/portfolio-receipt-dispatch.service`
-- `/etc/systemd/system/portfolio-receipt-dispatch.timer`
-- `/etc/systemd/system/portfolio-sqlite-backup.service`
-- `/etc/systemd/system/portfolio-sqlite-backup.timer`（默认禁用）
-- `/etc/systemd/system/portfolio-holdings-event-listener.service`
-- `/etc/systemd/system/portfolio-feishu-preflight.service`（默认禁用）
+- `/etc/mino/mino.env`
+- `/usr/local/bin/mino`
+- `/etc/systemd/system/mino-nav-daily.service`
+- `/etc/systemd/system/mino-nav-daily.timer`
+- `/etc/systemd/system/mino-futu-evening.service`
+- `/etc/systemd/system/mino-futu-evening.timer`
+- `/etc/systemd/system/mino-cash-flow-scan.service`
+- `/etc/systemd/system/mino-cash-flow-scan.timer`
+- `/etc/systemd/system/mino-api.service`
+- `/etc/systemd/system/mino-quality-refresh.service`
+- `/etc/systemd/system/mino-quality-refresh.timer`
+- `/etc/systemd/system/mino-receipt-dispatch.service`
+- `/etc/systemd/system/mino-receipt-dispatch.timer`
+- `/etc/systemd/system/mino-sqlite-backup.service`
+- `/etc/systemd/system/mino-sqlite-backup.timer`（默认禁用）
+- `/etc/systemd/system/mino-holdings-event-listener.service`
+- `/etc/systemd/system/mino-feishu-preflight.service`（默认禁用）
 
 `--overwrite-config` 是禁用的安全参数；安装器不拥有生产业务配置的
 覆盖权。首次安装先手工复制 `config.example.yaml` 到目标路径，填写并
@@ -111,8 +118,8 @@ sudo ./.venv/bin/python scripts/install_linux.py --apply
 编辑：
 
 ```bash
-sudoedit /etc/portfolio-management/config.yaml
-sudo chmod 600 /etc/portfolio-management/config.yaml
+sudoedit /etc/mino/config.yaml
+sudo chmod 600 /etc/mino/config.yaml
 ```
 
 定时日净值任务至少需要：
@@ -133,8 +140,8 @@ sudo chmod 600 /etc/portfolio-management/config.yaml
 
 | 角色 | 非秘密配置 | systemd credential | 需要的能力 |
 |---|---|---|---|
-| Agent（原 Agent 机器人） | `feishu.agent.app_id`、`feishu.agent.open_id` | `pm-feishu-agent-app-secret` | 所有 Base 记录读取/写入；开启机器人能力；精确授予以应用身份发送消息 `im:message:send_as_bot`；目标 Base 访问权限 |
-| Listener | `feishu.listener.app_id` | `pm-feishu-listener-app-secret` | 仅云文档事件订阅与 `drive.file.bitable_record_changed_v1` 长连接入口；不承担 Base 业务读写或消息发送 |
+| Agent（原 Agent 机器人） | `feishu.agent.app_id`、`feishu.agent.open_id` | `mino-feishu-agent-app-secret` | 所有 Base 记录读取/写入；开启机器人能力；精确授予以应用身份发送消息 `im:message:send_as_bot`；目标 Base 访问权限 |
+| Listener | `feishu.listener.app_id` | `mino-feishu-listener-app-secret` | 仅云文档事件订阅与 `drive.file.bitable_record_changed_v1` 长连接入口；不承担 Base 业务读写或消息发送 |
 
 Agent 是业务权限主体；Listener 只是事件入口。Listener 进程收到事件后，
 后续 fresh read、校验、计算和 Base 写入仍使用 Agent 身份。飞书官方接口权限依据见
@@ -162,11 +169,11 @@ systemd 按业务需要最小授权：
 ```bash
 sudo install -d -m 0700 /etc/credstore.encrypted
 systemd-ask-password "Agent App Secret" | \
-  sudo systemd-creds encrypt --name=pm-feishu-agent-app-secret - \
-  /etc/credstore.encrypted/pm-feishu-agent-app-secret
+  sudo systemd-creds encrypt --name=mino-feishu-agent-app-secret - \
+  /etc/credstore.encrypted/mino-feishu-agent-app-secret
 systemd-ask-password "Listener App Secret" | \
-  sudo systemd-creds encrypt --name=pm-feishu-listener-app-secret - \
-  /etc/credstore.encrypted/pm-feishu-listener-app-secret
+  sudo systemd-creds encrypt --name=mino-feishu-listener-app-secret - \
+  /etc/credstore.encrypted/mino-feishu-listener-app-secret
 
 # canonical 非秘密映射与两份 encrypted credentials 就绪后才写部署资产
 sudo scripts/install.sh --apply
@@ -185,14 +192,14 @@ systemd credential 边界。
 生产服务必须通过生成的 oneshot 运行预检，使 systemd 注入两份 credentials：
 
 ```bash
-sudo systemctl start portfolio-feishu-preflight.service
-systemctl status portfolio-feishu-preflight.service --no-pager
-journalctl -u portfolio-feishu-preflight.service -n 100 --no-pager
+sudo systemctl start mino-feishu-preflight.service
+systemctl status mino-feishu-preflight.service --no-pager
+journalctl -u mino-feishu-preflight.service -n 100 --no-pager
 ```
 
 这个 service 只执行
-`pm config doctor --require-secure-feishu --json` 和本地
-`pm events status --json`；不请求飞书、不订阅、不连接 listener、不发送消息，也不写
+`mino admin config doctor --require-secure-feishu --json` 和本地
+`mino admin audit events status --json`；不请求飞书、不订阅、不连接 listener、不发送消息，也不写
 业务数据。成功只证明配置解析、两份 credential 注入、SDK 与本地 target/inbox
 状态通过，不证明远端权限、订阅或连接健康。
 任何 `scripts/install.sh --apply --enable-*` 组合都会在
@@ -203,28 +210,28 @@ journalctl -u portfolio-feishu-preflight.service -n 100 --no-pager
 开发环境不使用 secure systemd unit 时，可另外执行只读检查：
 
 ```bash
-pm config inspect --json
-pm config doctor --json
-pm nav duplicates --json
-pm daily-job --json --no-service
+mino admin config inspect --json
+mino admin config doctor --json
+mino admin job nav-duplicates --json
+mino admin job daily-job --json --no-service
 ```
 
 如果需要完整 Futu holdings 同步，再检查：
 
 ```bash
-pm config doctor --require-futu --json
-pm config doctor --require-futu --require-quality --json
+mino admin config doctor --require-futu --json
+mino admin config doctor --require-futu --require-quality --json
 ```
 
 首次配置 `futu.profiles.<account>.acc_id` 前，在 OpenD 所在主机只读发现账户：
 
 ```bash
-pm futu accounts --market US --json
+mino admin audit futu accounts --market US --json
 ```
 
 该命令只读取 OpenD 账户列表，不读取余额/持仓、不发飞书、不写业务数据。输出的
 `acc_id` 是敏感配置标识，不得进入日志、文档或 Git；空、不完整或重复列表会
-fail closed。由操作者将已核实的 REAL 账户分别映射到 `lx`/`sy`，随后再执行
+fail closed。由操作者将已核实的 REAL 账户映射到 `config.yaml` 中自己的 `futu.profiles.<account>`（如 `acct-a`/`acct-b`），并显式配置 `nav.accounts`，随后再执行
 `config doctor` 和同步 dry-run。
 
 质量 producer 还要求 `quality.accounts`、各账户显式唯一的
@@ -239,9 +246,9 @@ PM 本地 fail closed，不依赖 Hub 在线。
 
 ```bash
 sudo scripts/install.sh --apply --enable-api-service
-systemctl status portfolio-management-api.service
+systemctl status mino-api.service
 curl http://127.0.0.1:8765/health
-curl -H "Authorization: Bearer $PM_QUALITY_READ_TOKEN" \
+curl -H "Authorization: Bearer $MINO_QUALITY_READ_TOKEN" \
   http://127.0.0.1:8765/quality/status
 ```
 
@@ -256,14 +263,14 @@ curl -H "Authorization: Bearer $PM_QUALITY_READ_TOKEN" \
 ```bash
 sudo install -d -m 0700 /etc/credstore.encrypted
 systemd-ask-password "Lynx API Write Token" | \
-  sudo systemd-creds encrypt --name=pm-lynx-api-token - \
-  /etc/credstore.encrypted/pm-lynx-api-token
+  sudo systemd-creds encrypt --name=mino-lynx-api-token - \
+  /etc/credstore.encrypted/mino-lynx-api-token
 
 # 可选：轮换备选写 Token 与只读 Token
-# pm-lynx-api-secondary-token / pm-lynx-api-read-token / pm-lynx-api-read-secondary-token
+# mino-lynx-api-secondary-token / mino-lynx-api-read-token / mino-lynx-api-read-secondary-token
 ```
 
-2. 在 `/etc/portfolio-management/config.yaml` 中启用非秘密配置（严禁写入任何 `token` / `secondary_token` / `read_token` / `read_secondary_token` / `tokens` / `read_tokens` 键，含空串或空列表占位；目标 `EnvironmentFile` 中同样禁止 `PM_LYNX_API_*TOKEN*` 键，否则安装器会在写入前拒绝）：
+2. 在 `/etc/mino/config.yaml` 中启用非秘密配置（严禁写入任何 `token` / `secondary_token` / `read_token` / `read_secondary_token` / `tokens` / `read_tokens` 键，含空串或空列表占位；目标 `EnvironmentFile` 中同样禁止 `PM_LYNX_API_*TOKEN*` 键，否则安装器会在写入前拒绝）：
 
 ```yaml
 service:
@@ -279,30 +286,30 @@ service:
       - 100.64.0.0/10
 ```
 
-3. 在应用目录 `/opt/portfolio-management/current` 下使用 `sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-lynx-api`（若部署使用非默认目录或运行用户，按需附加原 `--app-dir`、`--config-file`、`--data-dir`、`--reports-dir`、`--run-user` 等参数；可按需加 `--include-lynx-secondary-token`、`--include-lynx-read-token`、`--include-lynx-read-secondary-token`）重新渲染 `portfolio-management-api.service`，使 unit 注入 `LoadCredentialEncrypted=pm-lynx-api-token`。`scripts/serve.py` 以单进程双监听模式（`proxy_headers=False`）运行，非 loopback 请求任何非 `/api/lynx/v1/*` 路由均固定返回 `403 LOOPBACK_ONLY_ROUTE`。
+3. 在应用目录 `/opt/mino/current` 下使用 `sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-lynx-api`（若部署使用非默认目录或运行用户，按需附加原 `--app-dir`、`--config-file`、`--data-dir`、`--reports-dir`、`--run-user` 等参数；可按需加 `--include-lynx-secondary-token`、`--include-lynx-read-token`、`--include-lynx-read-secondary-token`）重新渲染 `mino-api.service`，使 unit 注入 `LoadCredentialEncrypted=mino-lynx-api-token`。`scripts/serve.py` 以单进程双监听模式（`proxy_headers=False`）运行，非 loopback 请求任何非 `/api/lynx/v1/*` 路由均固定返回 `403 LOOPBACK_ONLY_ROUTE`。
 
 ## 启用 SQLite 一致恢复集定时热备
 
-`storage.backend: sqlite` 下，安装器会生成独立的 `portfolio-sqlite-backup.service` 与 `portfolio-sqlite-backup.timer`（默认禁用，不注入任何飞书或 Lynx 密钥）：
+`storage.backend: sqlite` 下，安装器会生成独立的 `mino-sqlite-backup.service` 与 `mino-sqlite-backup.timer`（默认禁用，不注入任何飞书或 Lynx 密钥）：
 
 - 默认触发：`*-*-* 03:30:00 Asia/Shanghai`（可用 `--sqlite-backup-on-calendar` 覆盖）。
-- 执行命令：`/usr/bin/flock -n /var/lock/portfolio-management-sqlite-backup.lock <app_dir>/scripts/portfolio_scheduled_job.sh sqlite-backup`，默认传 `PM_BACKUP_QUIESCE_MODE=online` 与 `PM_BACKUP_TIMEOUT=30`，每次在 `${PM_BACKUP_DIR:-${PM_DATA_DIR}/backups}/consistent-recovery-<UTC时间戳>-<PID>` 生成新的三库一致恢复集与 `manifest.json`。
-- 在线热备要求先启用 `service.backup_quiesce.enabled: true`（或在 `/etc/portfolio-management/portfolio-management.env` 设置 `PM_BACKUP_ONLINE_QUIESCE_ENABLED=true`）并确保 `portfolio-management-api.service` 在线，否则 fail closed（`ONLINE_QUIESCE_NOT_ENABLED` / `ONLINE_QUIESCE_UNAVAILABLE`），绝不产出跨时点混合副本。当有效模式为 `online` 且在线静默未开启时，`install_linux.py --apply --enable-sqlite-backup-timer` 会在写盘前直接拒绝（仅渲染不启用 timer 或显式 `--sqlite-backup-quiesce-mode maintenance` / `PM_BACKUP_QUIESCE_MODE=maintenance` 仍允许）。后续重跑安装器若未显式传入 `--sqlite-backup-*` 覆盖参数，会自动保留既有已安装备份单元中的静默模式、超时与 `OnCalendar` 设置。
+- 执行命令：`/usr/bin/flock -n /var/lock/mino-sqlite-backup.lock <app_dir>/scripts/mino_scheduled_job.sh sqlite-backup`，默认传 `MINO_BACKUP_QUIESCE_MODE=online` 与 `MINO_BACKUP_TIMEOUT=30`，每次在 `${MINO_BACKUP_DIR:-${MINO_DATA_DIR}/backups}/consistent-recovery-<UTC时间戳>-<PID>` 生成新的三库一致恢复集与 `manifest.json`。
+- 在线热备要求先启用 `service.backup_quiesce.enabled: true`（或在 `/etc/mino/mino.env` 设置 `MINO_BACKUP_ONLINE_QUIESCE_ENABLED=true`）并确保 `mino-api.service` 在线，否则 fail closed（`ONLINE_QUIESCE_NOT_ENABLED` / `ONLINE_QUIESCE_UNAVAILABLE`），绝不产出跨时点混合副本。当有效模式为 `online` 且在线静默未开启时，`install_linux.py --apply --enable-sqlite-backup-timer` 会在写盘前直接拒绝（仅渲染不启用 timer 或显式 `--sqlite-backup-quiesce-mode maintenance` / `MINO_BACKUP_QUIESCE_MODE=maintenance` 仍允许）。后续重跑安装器若未显式传入 `--sqlite-backup-*` 覆盖参数，会自动保留既有已安装备份单元中的静默模式、超时与 `OnCalendar` 设置。
 
 ```bash
-# 在应用目录（默认 /opt/portfolio-management/current）下使用项目虚拟环境执行；
-# 确认已启用 service.backup_quiesce.enabled: true（或 PM_BACKUP_ONLINE_QUIESCE_ENABLED=true），
+# 在应用目录（默认 /opt/mino/current）下使用项目虚拟环境执行；
+# 确认已启用 service.backup_quiesce.enabled: true（或 MINO_BACKUP_ONLINE_QUIESCE_ENABLED=true），
 # 若部署使用非默认目录或运行用户，按需附加原 --app-dir/--config-file/--data-dir/--reports-dir/--run-user 参数
-cd /opt/portfolio-management/current
+cd /opt/mino/current
 sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-sqlite-backup-timer
-systemctl list-timers portfolio-sqlite-backup.timer
+systemctl list-timers mino-sqlite-backup.timer
 
 # 触发首次在线热备并验证 manifest.json
-sudo systemctl start portfolio-sqlite-backup.service
-systemctl status portfolio-sqlite-backup.service --no-pager
+sudo systemctl start mino-sqlite-backup.service
+systemctl status mino-sqlite-backup.service --no-pager
 ```
 
-当 `storage.backend: sqlite` 时，`portfolio-holdings-event-listener.service` 必须保持停用且禁止启用（`--enable-holdings-event-listener` 会被安装器拒绝）。若同时关闭 `notifications.feishu.enabled: false`，运行单元不要求飞书凭据；若保留 `notifications.feishu.enabled: true`，仅需 Agent 凭据 `pm-feishu-agent-app-secret`，无需 Listener 凭据。完整迁移切库与 T0/T1 边界见 `docs/migrations.md`。
+当 `storage.backend: sqlite` 时，`mino-holdings-event-listener.service` 必须保持停用且禁止启用（`--enable-holdings-event-listener` 会被安装器拒绝）。若同时关闭 `notifications.feishu.enabled: false`，运行单元不要求飞书凭据；若保留 `notifications.feishu.enabled: true`，仅需 Agent 凭据 `mino-feishu-agent-app-secret`，无需 Listener 凭据。完整迁移切库与 T0/T1 边界见 `docs/migrations.md`。
 
 ## 启用质量 artifact 刷新
 
@@ -311,11 +318,11 @@ systemctl status portfolio-sqlite-backup.service --no-pager
 
 ```bash
 sudo scripts/install.sh --apply --enable-quality-timer
-systemctl status portfolio-quality-refresh.timer
-systemctl list-timers portfolio-quality-refresh.timer
+systemctl status mino-quality-refresh.timer
+systemctl list-timers mino-quality-refresh.timer
 ```
 
-`portfolio-quality-refresh.service` 执行 `pm quality refresh --json`，不会主动
+`mino-quality-refresh.service` 执行 `mino admin job quality-refresh --json`，不会主动
 触发 OpenD 同步或飞书业务写入。安装器始终生成 service/timer，但只有显式传入
 `--enable-quality-timer` 才会启用；可通过
 `--quality-refresh-interval=<systemd duration>` 覆盖默认的 `15min`。
@@ -324,16 +331,16 @@ systemctl list-timers portfolio-quality-refresh.timer
 
 安装器生成四组北京时间 timer：
 
-- `portfolio-nav-daily.timer`：周一至周六 `08:10`，先同步 lx/sy holdings，再记录 lx/hb/sy NAV。
-- `portfolio-futu-evening.timer`：周一至周五 `17:10`，只同步 lx/sy holdings。
-- `portfolio-cash-flow-scan.timer`：每 15 分钟完整读取 Feishu cash flow 和
+- `mino-nav-daily.timer`：周一至周六 `08:10`，先按 `futu.profiles` 同步已配置富途账户 holdings（纯手工账户则跳过同步），再按 `nav.accounts` 记录多账户 NAV。
+- `mino-futu-evening.timer`：周一至周五 `17:10`，只按 `futu.profiles` 同步已配置富途账户 holdings（纯手工账户则零写入跳过；若两者均未配置则 fail closed）。
+- `mino-cash-flow-scan.timer`：每 15 分钟完整读取 Feishu cash flow 和
   CASH holdings，只发现 effect、更新 SQLite 并发送回执。
-- `portfolio-receipt-dispatch.timer`：每 5 分钟分别重试 NAV、操作和 Cash Flow effect 回执 outbox；某个分支失败不影响其它分支尝试。未激活 Cash Flow effect 数据库时跳过该分支，不会自动初始化。
+- `mino-receipt-dispatch.timer`：每 5 分钟分别重试 NAV、操作和 Cash Flow effect 回执 outbox；某个分支失败不影响其它分支尝试。未激活 Cash Flow effect 数据库时跳过该分支，不会自动初始化。
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable --now portfolio-nav-daily.timer portfolio-futu-evening.timer portfolio-cash-flow-scan.timer portfolio-receipt-dispatch.timer
-systemctl list-timers portfolio-nav-daily.timer portfolio-futu-evening.timer portfolio-cash-flow-scan.timer portfolio-receipt-dispatch.timer
+sudo systemctl enable --now mino-nav-daily.timer mino-futu-evening.timer mino-cash-flow-scan.timer mino-receipt-dispatch.timer
+systemctl list-timers mino-nav-daily.timer mino-futu-evening.timer mino-cash-flow-scan.timer mino-receipt-dispatch.timer
 ```
 
 周六早间同步用于捕获周五晚间美股成交，然后记录周五 NAV。周一早间通常会因周五 NAV 已存在而幂等跳过，也能在周六任务失败时提供一次补偿机会。四个 timer 都使用 `Persistent=true`。
@@ -341,22 +348,32 @@ systemctl list-timers portfolio-nav-daily.timer portfolio-futu-evening.timer por
 手动触发属于真实 holdings/NAV 写入操作。确认后可分别执行：
 
 ```bash
-sudo systemctl start portfolio-nav-daily.service
-sudo systemctl start portfolio-futu-evening.service
-sudo systemctl start portfolio-cash-flow-scan.service
-sudo systemctl start portfolio-receipt-dispatch.service
-sudo journalctl -u portfolio-nav-daily.service -u portfolio-futu-evening.service -u portfolio-cash-flow-scan.service -u portfolio-receipt-dispatch.service -n 200 --no-pager
+sudo systemctl start mino-nav-daily.service
+sudo systemctl start mino-futu-evening.service
+sudo systemctl start mino-cash-flow-scan.service
+sudo systemctl start mino-receipt-dispatch.service
+sudo journalctl -u mino-nav-daily.service -u mino-futu-evening.service -u mino-cash-flow-scan.service -u mino-receipt-dispatch.service -n 200 --no-pager
 ```
 
-定时任务由版本化的 `scripts/portfolio_scheduled_job.sh` 编排。早间模式依次执行 lx、sy 完整 Futu 同步，再单次执行：
+定时任务由版本化的 `scripts/mino_scheduled_job.sh` 编排。运行前会通过只读命令
+`mino admin config scheduled-scope --shell-kv` 分别解析 `nav.accounts` 与
+`futu.profiles`（两者严格分离，未配置 `nav.accounts` 时早间任务在任何同步或写入前
+fail closed）：
+
+- 早间模式依次对 `futu.profiles` 中每个已配置账户执行完整 Futu 同步（若未配置
+  `futu.profiles` 则跳过同步），再单次执行：
 
 ```bash
-pm daily-job --accounts lx,sy --write --confirm --json --no-service
+mino admin job daily-job --accounts <NAV_ACCOUNTS> --write --confirm --json --no-service
 ```
 
-晚间模式只执行两个 `pm futu sync`。两个账户都会被尝试；任一同步失败时，
-早间模式会阻断 NAV，避免使用过期 holdings 估值。lx/sy 都通过
-`config.yaml` 的同名 `futu.profiles` 显式路由，不再读取单独的 sy env 文件。
+- 晚间模式只对 `futu.profiles` 中每个已配置账户执行 `mino admin audit futu sync`，
+  绝不触发 `daily-job`；若为纯手工账户（配置了 `nav.accounts` 且 `futu.profiles` 为空），
+  零写入跳过并退出 0；若两者均未配置则 fail closed 退出非零。
+
+所有已配置的 Futu 账户都会被尝试；任一同步失败时，
+早间模式会阻断 NAV，避免使用过期 holdings 估值。各富途账户统一通过
+`config.yaml` 的同名 `futu.profiles.<account>` 显式路由，不再读取单独的旧 env 文件。
 富途分币种现金使用带来源的汇率折算，按账户写回 `CNY-CASH`。货币基金
 `CNY-MMF`、股票、ETF 和期权仍分别作为持仓核对。启用该版本前，核对飞书
 Holdings 与 Holdings Snapshot 的合约乘数字段和 Holdings 的 `option` 选项。
@@ -383,7 +400,7 @@ feishu:
 canonical Agent/Listener 字段。
 已存在的目标 EnvironmentFile 始终原样保留；安装器只在文件不存在时
 生成不含 Feishu Secret 的默认文件。若已有目标 EnvironmentFile 中设置了
-`PORTFOLIO_CONFIG_FILE`，其解析后的路径必须与 `--config-file` 一致，否则安装器
+`MINO_CONFIG_FILE`，其解析后的路径必须与 `--config-file` 一致，否则安装器
 在计划与应用阶段均会在写盘前拒绝，防止校验与运行时实际加载的 YAML 发生分叉。
 Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时存在时必须一致。
 
@@ -429,9 +446,9 @@ Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时�
 
 ## Holdings 与 Cash Flow 变更事件入口
 
-安装器会生成 `portfolio-holdings-event-listener.service`，但默认不启用。
+安装器会生成 `mino-holdings-event-listener.service`，但默认不启用。
 为了兼容已有安装，unit 名保持不变，但其 `ExecStart` 运行
-`pm events listen --confirm --json`，用一个长连接处理配置的
+`mino admin audit events listen --confirm --json`，用一个长连接处理配置的
 `holdings` 和 `cash_flow` 表。完整的飞书侧配置、精确 Base
 文件订阅、table 路由、canary 和回滚步骤见
 `docs/holdings-event-listener-runbook.md`。不得仅因 unit 已生成就启用服务。
@@ -452,7 +469,7 @@ Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时�
 
 `.gitattributes` 采用默认排除、逐项保留的白名单，控制 GitHub 自动源码归档和
 用户运行包。`scripts/build_release_package.py` 对已提交的 HEAD 执行 `git archive`，
-生成 `dist/portfolio-management-X.Y.Z.tar.gz` 与 `dist/SHA256SUMS`；未提交改动不进入
+生成 `dist/mino-X.Y.Z.tar.gz` 与 `dist/SHA256SUMS`；未提交改动不进入
 发布包。测试、开发流程/评审记录、历史决策、CI 和发布脚本不在用户包内。
 
 必须保留 `VERSION`、`config.example.yaml`、运行入口与调度脚本（含
@@ -475,17 +492,17 @@ publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创
 ## 正式激活与历史版本自动维护
 
 已有稳定代码链接、独立配置/runtime、完整 systemd 资产的 Linux 实例，可使用
-`pm service upgrade` 激活已准备的正式版本。它不下载软件、不重新生成服务或配置，
+`mino admin service upgrade` 激活已准备的正式版本。它不下载软件、不重新生成服务或配置，
 也不替代首次部署。先沿用下一节 `install.sh --prepare-offline` 准备新目录；安装器
-验证发布包 SHA256SUMS、源文件和依赖后生成 `.pm-prepared-release.json`。
+验证发布包 SHA256SUMS、源文件和依赖后生成 `.mino-prepared-release.json`。
 只准备不切换、不重启、不清理；旧安装缺回执时不能伪造回执跳过准备。
 
 ```bash
-./pm service upgrade \
+./mino admin service upgrade \
   --current-link /home/liuxie/apps/portfolio-management \
   --release-dir /home/liuxie/apps/portfolio-management-releases/0.2.28 \
-  --config-dir /etc/portfolio-management \
-  --runtime-dir /var/lib/portfolio-management \
+  --config-dir /etc/mino \
+  --runtime-dir /var/lib/mino \
   --json
 ```
 
@@ -498,12 +515,12 @@ publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创
 必须原本正在运行、使用该稳定链接，并实际使用指定 config-dir/config.yaml、
 runtime-dir/.data 和 runtime-dir/reports。配置和 runtime 的真实路径须在整个
 releases 根之外；其它布局应先单独核定，不能仅换参数操作另一套实例。
-常驻服务入口以实际进程的 Python 和脚本参数核对；安装器生成的 Listener `pm`
+常驻服务入口以实际进程的 Python 和脚本参数核对；安装器生成的 Listener `mino`
 launcher 也受支持，无须为升级改写 systemd 单元。无法读取或不匹配时仍拒绝切换。
 
 升级暂停原本 active 的固定 PM timers（以及已安装且 active 的可选
-`portfolio-sqlite-backup.timer`），复用 scheduled、quality、receipts 三把
-已安装作业锁，并在可选备份锁 `/var/lock/portfolio-management-sqlite-backup.lock`
+`mino-sqlite-backup.timer`），复用 scheduled、quality、receipts 三把
+已安装作业锁，并在可选备份锁 `/var/lock/mino-sqlite-backup.lock`
 存在时一并获取互斥锁；锁忙或 oneshot（含已安装的可选备份作业）仍运行则终止切换。
 旧实例未安装可选备份单元或尚未生成可选备份锁时不会阻塞升级，也不会将缺失作业锁
 重建成 root 私有文件。保持原本 inactive/disabled/masked 的 timer，不自动启用停用的服务。
@@ -559,17 +576,22 @@ pip 索引，仅用本地二进制 wheel 安装并执行 `pip check`。成功后
 
 ### Scheduled NAV scope
 
-The shared `scripts/portfolio_scheduled_job.sh` morning and morning-resume paths
-settle only `lx,sy`. Normal morning still syncs both Futu accounts and blocks the
-whole NAV group if either sync fails; resume uses already confirmed captures.
-`nav.accounts` defaults to `[lx, sy]` without a runtime config migration. HB history
-is retained and queryable. Custom deployments must explicitly configure their
-business account scope. This code change does not modify installed schedules or
-activate a new release; those require a separately authorized upgrade.
+The shared `scripts/mino_scheduled_job.sh` reads `nav.accounts` and `futu.profiles`
+independently via read-only `mino admin config scheduled-scope --shell-kv`.
+`nav.accounts` must be explicitly configured (legacy implicit defaults are no longer
+assumed); when omitted or empty, morning and morning-resume fail closed before any
+sync or write. Normal morning syncs every account configured in `futu.profiles`
+(skipping sync for manual-only setups where `futu.profiles` is empty) and blocks
+`daily-job` if any Futu sync fails; `morning-resume` runs `daily-job` directly on
+`nav.accounts`; `evening` syncs only `futu.profiles` (skipping cleanly on manual-only
+setups, and failing closed when both `nav.accounts` and `futu.profiles` are empty).
+Existing installations that explicitly configure their own `nav.accounts` and
+`futu.profiles` remain fully compatible. This code change does not modify installed
+schedules or activate a new release; those require a separately authorized upgrade.
 
 ## 可选只读 Web 服务
 
-`portfolio-web.service` 默认只生成 unit，不启用。先在 `config.yaml` 配置嵌套
+`mino-web.service` 默认只生成 unit，不启用。先在 `config.yaml` 配置嵌套
 `web:`（配置规则见 `src/web/config.py`），例如：
 
 ```yaml
@@ -577,9 +599,9 @@ web:
   listen_host: 127.0.0.1
   port: 8767
   allowed_cidrs: [127.0.0.1/32, '::1/128']
-  state_dir: /var/lib/portfolio-management-web
-  visible_accounts: [lx, sy]
-  default_account: lx
+  state_dir: /var/lib/mino/web
+  visible_accounts: [acct-a, acct-b]
+  default_account: acct-a
 ```
 
 在已发布版本的安装目录，配置 `web:` 后先由 root 准备状态目录，再以服务用户
@@ -587,12 +609,12 @@ web:
 
 ```bash
 sudo scripts/install.sh --apply
-sudo -u "${PM_RUN_USER}" pm web auth init
+sudo -u "${PM_RUN_USER}" mino admin auth init
 sudo scripts/install.sh --apply --enable-web-service
 ```
 
 若使用自定义安装目录或配置路径，三步须保持相同的 `--dir` 和
-`PORTFOLIO_CONFIG_FILE`/环境文件绑定。也支持仅在环境文件配置 `PM_WEB_*`；
+`MINO_CONFIG_FILE`/环境文件绑定。也支持仅在环境文件配置 `PM_WEB_*`；
 例行 `--apply` 会严格校验并保留这些设置。
 
 安装器按需准备 `web.state_dir`（服务用户属主、`0700`），不生成密码。

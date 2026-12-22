@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage the local portfolio-management service daemon."""
+"""Manage the local Mino HTTP service daemon."""
 from __future__ import annotations
 
 import argparse
@@ -22,8 +22,8 @@ from src.service.client import PortfolioServiceClient
 
 
 DATA_DIR = config.get_data_dir()
-PID_FILE = DATA_DIR / "portfolio-service.pid"
-LOG_FILE = DATA_DIR / "portfolio-service.log"
+PID_FILE = DATA_DIR / "mino-service.pid"
+LOG_FILE = DATA_DIR / "mino-service.log"
 
 
 def _pid_running(pid: int) -> bool:
@@ -223,7 +223,7 @@ def cmd_restart(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="portfolio-service", description="Manage local portfolio HTTP service")
+    parser = argparse.ArgumentParser(prog="mino-service", description="Manage local Mino HTTP service")
     parser.add_argument("--url", default=None, help="service URL override")
     parser.add_argument("--host", default=None, help="bind/status host override")
     parser.add_argument("--port", type=int, default=None, help="bind/status port override")

@@ -41,7 +41,7 @@ def serve(role, settings, port):
         storage = SqliteStorage(db_path=settings.sqlite_db_path, data_dir=settings.data_dir)
         store = CashFlowEffectStore(db_path=settings.effects_db_path)
         api = CashFlowApiService(storage=storage,
-            operation_store=OperationStateStore(db_path=settings.data_dir/'pm_operation_state.sqlite3', data_dir=settings.data_dir),
+            operation_store=OperationStateStore(db_path=settings.operation_state_db_path, data_dir=settings.data_dir),
             effect_store=store, effect_service=CashFlowEffectService(storage=storage, store=store, calendar=_OfflineCalendar(),
                 compensation=CompensationService(storage=storage, queue_file=settings.data_dir/'compensation_tasks.jsonl')),
             evidence_store=FutuSyncEvidenceStore(root=settings.data_dir/'futu_sync_receipts'))
@@ -60,7 +60,9 @@ def live_pair(tmp_path, monkeypatch):
     api_port, web_port = free_port(), free_port()
     settings = replace(_make_settings(tmp_path, port=web_port, visible_accounts=('lx', 'sy'), default_account='lx'),
                        api_base_url=f'http://127.0.0.1:{api_port}', data_dir=env['data_dir'],
-                       sqlite_db_path=env['data_dir']/'portfolio.sqlite3', effects_db_path=env['data_dir']/'cash_flow_effects.sqlite3')
+                       sqlite_db_path=env['data_dir']/'portfolio.sqlite3', effects_db_path=env['data_dir']/'cash_flow_effects.sqlite3',
+                       operation_state_db_path=env['data_dir']/'mino_operation_state.sqlite3')
+    assert settings.operation_state_db_path == env['data_dir']/'mino_operation_state.sqlite3'
     env['settings'] = settings
     AuthStore.initialize(settings.auth_db_path, 'initial-pw-123', username='user')
     context = multiprocessing.get_context('spawn')
@@ -248,3 +250,180 @@ def test_two_process_manual_holdings_closed_loop(live_pair):
     processes[0].join(5)
     assert client.get(base).status_code == 200
     assert write('POST', base, payload, 503)['error_code'] == 'WRITE_BACKEND_UNAVAILABLE'
+
+
+def test_p1b_two_process_outcomes_replay_zero_delta_and_deleted_context(live_pair):
+    env, client, _, headers, _ = live_pair
+    base = '/api/accounts/lx/cash-flows'
+
+    def write(method, resource, payload, expected=200):
+        response = client.request(method, resource, json=payload, headers=headers)
+        assert response.status_code == expected, response.text
+        return response.json()
+
+    # 1. apply_delta confirm + idempotent replay + zero-delta remark edit
+    created = write('POST', base, dict(
+        flow_date='2026-07-26', broker='中金财富', amount='150', currency='CNY',
+        direction='DEPOSIT', remark='首笔', client_request_id='p1b-apply',
+    ), 201)
+    eff_id = created['latest_effect']['effect_id']
+    prev = write('POST', f'{base}/effects/{eff_id}/preview', {'external_action': 'apply_delta'})
+    confirmed = write('POST', f'{base}/effects/{eff_id}/confirm', {
+        'external_action': 'apply_delta', 'preview_hash': prev['preview_hash'], 'confirm': True,
+    })
+    assert confirmed['idempotent_replay'] is False
+    assert confirmed['latest_effect']['outcome_kind'] == 'balance_adjusted'
+    assert confirmed['latest_effect']['outcome_detail'] == 'applied_delta'
+    assert confirmed['latest_effect']['balance_adjusted'] is True
+
+    replayed = write('POST', f'{base}/effects/{eff_id}/confirm', {
+        'external_action': 'apply_delta', 'preview_hash': prev['preview_hash'], 'confirm': True,
+    })
+    assert replayed['idempotent_replay'] is True and replayed['already_applied'] is True
+
+    # Remark-only edit produces zero delta -> confirm must NOT report balance_adjusted
+    row = next(r for r in client.get(base).json()['items'] if r['record_id'] == created['record_id'])
+    assert row['latest_effect']['outcome_kind'] == 'balance_adjusted'
+    edited = write('PATCH', f"{base}/{row['record_id']}", dict(
+        flow_date='2026-07-26', broker='中金财富', amount='150', currency='CNY',
+        direction='DEPOSIT', remark='仅改备注', expected_updated_at_utc=row['updated_at_utc'],
+    ))
+    eff2_id = edited['latest_effect']['effect_id']
+    prev2 = write('POST', f'{base}/effects/{eff2_id}/preview', {'external_action': 'apply_delta'})
+    conf2 = write('POST', f'{base}/effects/{eff2_id}/confirm', {
+        'external_action': 'apply_delta', 'preview_hash': prev2['preview_hash'], 'confirm': True,
+    })
+    assert conf2['latest_effect']['outcome_kind'] == 'record_only'
+    assert conf2['latest_effect']['outcome_detail'] == 'no_balance_change'
+    assert conf2['latest_effect']['balance_adjusted'] is False
+
+    # 2. already_reflected -> record_only / already_reflected / balance_adjusted=False
+    c_ref = write('POST', base, dict(
+        flow_date='2026-07-26', broker='中金财富', amount='200', currency='CNY',
+        direction='DEPOSIT', remark='余额已含', client_request_id='p1b-reflected',
+    ), 201)
+    ref_id = c_ref['latest_effect']['effect_id']
+    p_ref = write('POST', f'{base}/effects/{ref_id}/preview', {'external_action': 'already_reflected'})
+    r_ref = write('POST', f'{base}/effects/{ref_id}/confirm', {
+        'external_action': 'already_reflected', 'preview_hash': p_ref['preview_hash'], 'confirm': True,
+    })
+    assert r_ref['latest_effect']['outcome_kind'] == 'record_only'
+    assert r_ref['latest_effect']['outcome_detail'] == 'already_reflected'
+    assert r_ref['latest_effect']['balance_adjusted'] is False
+
+    # 3. Futu record_only + historical record_only
+    c_futu = write('POST', base, dict(
+        flow_date='2026-07-26', broker='富途', amount='80', currency='CNY',
+        direction='DEPOSIT', remark='富途入金', client_request_id='p1b-futu',
+    ), 201)
+    f_id = c_futu['latest_effect']['effect_id']
+    posting = {'futu_posting': {'reference': 'ft-p1b-01', 'posted_at': '2026-07-26T09:30:00+08:00'}}
+    p_f = write('POST', f'{base}/effects/{f_id}/preview', posting)
+    r_f = write('POST', f'{base}/effects/{f_id}/confirm', {**posting, 'preview_hash': p_f['preview_hash'], 'confirm': True})
+    assert r_f['latest_effect']['outcome_kind'] == 'record_only'
+    assert r_f['latest_effect']['outcome_detail'] == 'futu_record_only'
+    assert r_f['latest_effect']['balance_adjusted'] is False
+
+    c_hist = write('POST', base, dict(
+        flow_date='2026-06-01', broker='中金财富', amount='50', currency='CNY',
+        direction='DEPOSIT', remark='历史期', client_request_id='p1b-hist',
+    ), 201)
+    h_id = c_hist['latest_effect']['effect_id']
+    p_h = write('POST', f'{base}/effects/{h_id}/preview', {})
+    r_h = write('POST', f'{base}/effects/{h_id}/confirm', {'preview_hash': p_h['preview_hash'], 'confirm': True})
+    assert r_h['latest_effect']['outcome_kind'] == 'record_only'
+    assert r_h['latest_effect']['outcome_detail'] == 'record_only'
+    assert r_h['latest_effect']['balance_adjusted'] is False
+
+    # 4. Deleted applied row retains original flow_type/display_amount/remark in pending_effects
+    row_ref = next(r for r in client.get(base).json()['items'] if r['record_id'] == c_ref['record_id'])
+    write('DELETE', f"{base}/{row_ref['record_id']}", {'expected_updated_at_utc': row_ref['updated_at_utc'], 'confirm': True})
+    pending = client.get(base).json()['pending_effects']
+    del_pending = next(e for e in pending if e['record_id'] == c_ref['record_id'] and e['deleted'])
+    assert del_pending['flow_type'] == 'DEPOSIT'
+    assert del_pending['display_amount'] == '200.00'
+    assert del_pending['remark'] == '余额已含'
+
+
+def test_r1_two_process_v8_atomic_delete_routine_futu_and_reconcile_fx(live_pair):
+    env, client, _, headers, _ = live_pair
+    base = '/api/accounts/lx/cash-flows'
+
+    def write(method, resource, payload, expected=200):
+        response = client.request(method, resource, json=payload, headers=headers)
+        assert response.status_code == expected, response.text
+        return response.json()
+
+    # 1. Create & apply manual deposit -> atomic delete-preview + DELETE with reversal_action=apply_delta
+    c1 = write('POST', base, dict(
+        flow_date='2026-07-26', broker='中金财富', amount='120', currency='CNY',
+        direction='DEPOSIT', remark='原子冲销测试', client_request_id='v8-atomic-del-1',
+    ), 201)
+    e1 = c1['latest_effect']['effect_id']
+    p1 = write('POST', f'{base}/effects/{e1}/preview', {'external_action': 'apply_delta'})
+    write('POST', f'{base}/effects/{e1}/confirm', {
+        'external_action': 'apply_delta', 'preview_hash': p1['preview_hash'], 'confirm': True,
+    })
+    row1 = next(r for r in client.get(base).json()['items'] if r['record_id'] == c1['record_id'])
+    assert row1['delete_requires_reversal_choice'] is True
+
+    dp1 = write('POST', f"{base}/{row1['record_id']}/delete-preview", {'external_action': 'apply_delta'})
+    assert dp1['requires_reversal_choice'] is True and dp1['mode'] == 'apply' and len(dp1['target_rows']) == 1
+    d1 = write('DELETE', f"{base}/{row1['record_id']}", {
+        'expected_updated_at_utc': row1['updated_at_utc'],
+        'confirm': True,
+        'reversal_action': 'apply_delta',
+        'auto_close_delete_effect': True,
+    })
+    assert d1['reversal_status'] == 'completed'
+    assert not any(e['record_id'] == row1['record_id'] for e in client.get(base).json()['pending_effects'])
+
+    # 2. already_reflected row -> delete-preview requires_reversal_choice=False & atomic delete leaves balance untouched
+    c2 = write('POST', base, dict(
+        flow_date='2026-07-26', broker='中金财富', amount='60', currency='CNY',
+        direction='DEPOSIT', remark='已含不冲销', client_request_id='v8-atomic-del-2',
+    ), 201)
+    e2 = c2['latest_effect']['effect_id']
+    p2 = write('POST', f'{base}/effects/{e2}/preview', {'external_action': 'already_reflected'})
+    write('POST', f'{base}/effects/{e2}/confirm', {
+        'external_action': 'already_reflected', 'preview_hash': p2['preview_hash'], 'confirm': True,
+    })
+    row2 = next(r for r in client.get(base).json()['items'] if r['record_id'] == c2['record_id'])
+    assert row2['delete_requires_reversal_choice'] is False
+    dp2 = write('POST', f"{base}/{row2['record_id']}/delete-preview", {})
+    assert dp2['requires_reversal_choice'] is False
+    d2 = write('DELETE', f"{base}/{row2['record_id']}", {
+        'expected_updated_at_utc': row2['updated_at_utc'],
+        'confirm': True,
+        'auto_close_delete_effect': True,
+    })
+    assert d2['reversal_status'] == 'completed'
+
+    # 3. Futu routine confirm (recent date within 14d): 409 before post-date verified sync, 200 after verified sync without voucher
+    from datetime import date, timedelta
+    recent_day = (date.today() - timedelta(days=1)).isoformat()
+    today_day = date.today().isoformat()
+    cf_f = write('POST', base, dict(
+        flow_date=recent_day, broker='富途', amount='75', currency='CNY',
+        direction='DEPOSIT', remark='富途日常入账', client_request_id='v8-futu-routine',
+    ), 201)
+    ef = cf_f['latest_effect']['effect_id']
+    r_wait = write('POST', f'{base}/effects/{ef}/preview', {'futu_posting': {'posted_date': recent_day, 'arrival_confirmed': True}}, 409)
+    assert r_wait['error_code'] == 'FUTU_SYNC_REQUIRED'
+    env['evidence'].save_cash_write('lx', {
+        'status': 'verified', 'snapshot_id': 'sync-after-recent',
+        'cash_read_started_at': f'{today_day}T09:00:00+08:00',
+        'observed_at_utc': f'{today_day}T01:00:05Z',
+    })
+    pf = write('POST', f'{base}/effects/{ef}/preview', {'futu_posting': {'posted_date': recent_day, 'arrival_confirmed': True}})
+    assert pf['mode'] == 'record_only'
+    cf_done = write('POST', f'{base}/effects/{ef}/confirm', {
+        'futu_posting': {'posted_date': recent_day, 'arrival_confirmed': True},
+        'preview_hash': pf['preview_hash'],
+        'confirm': True,
+    })
+    assert cf_done['latest_effect']['outcome_kind'] == 'record_only'
+
+    # 4. /reconcile-fx endpoint returns cleanly
+    rec = write('POST', f'{base}/reconcile-fx', {})
+    assert rec['success'] is True and rec.get('timed_out') is False

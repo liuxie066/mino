@@ -11,7 +11,7 @@ import stat
 
 import pytest
 
-from scripts import pm as pm_cli
+from scripts import mino as mino_cli
 from src import config
 from src.app.cash_flow_effect_store import (
     CashFlowEffectStore,
@@ -223,7 +223,7 @@ def test_init_export_readonly_and_consistent_recovery_backup_restore(tmp_path, m
     assert not (data_dir / "portfolio.sqlite3").exists()
 
     seeded = _seed_full_runtime_dir(data_dir)
-    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "pm_operation_state.sqlite3"):
+    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "mino_operation_state.sqlite3"):
         assert stat.S_IMODE((data_dir / db_name).stat().st_mode) == 0o600
 
     # Export-readonly produces standalone verified DB + .sha256 sidecar and refuses overwrite
@@ -290,7 +290,7 @@ def test_init_export_readonly_and_consistent_recovery_backup_restore(tmp_path, m
     )
     assert apply_res["success"] is True
     assert apply_res["applied"] is True
-    assert apply_res["next_step"] == "pm quality refresh"
+    assert apply_res["next_step"] == "mino admin job quality-refresh"
     assert verify_schema_readonly(restore_target / "portfolio.sqlite3")["ok"] is True
     assert stat.S_IMODE((restore_target / "portfolio.sqlite3").stat().st_mode) == 0o600
     assert seeded["cf_active"].record_id in {
@@ -446,7 +446,7 @@ def _hold_direct_writer_process(data_dir_str: str, acquired_evt, release_evt):
 
     data_dir = Path(data_dir_str)
     op_store = OperationStateStore(
-        data_dir / "pm_operation_state.sqlite3",
+        data_dir / "mino_operation_state.sqlite3",
         data_dir=data_dir,
     )
     op_store.enqueue_operation_receipt(
@@ -489,7 +489,7 @@ def _attempt_inbox_accept_process(data_dir_str: str, queue):
     start = time.monotonic()
     data_dir = Path(data_dir_str)
     store = OperationStateStore(
-        data_dir / "pm_operation_state.sqlite3",
+        data_dir / "mino_operation_state.sqlite3",
         read_only=True,
         data_dir=data_dir,
     )
@@ -542,7 +542,7 @@ def test_multiprocess_direct_writer_contends_with_backup_timeout_and_wait(tmp_pa
         assert outcome[0] == "ok"
         assert (wait_out / "manifest.json").is_file()
         # Finding 04: backup captured after dispatch_pending released LOCK_SH sees terminal 'sent', never 'sending'
-        op_bak_conn = sqlite3.connect(wait_out / "pm_operation_state.sqlite3")
+        op_bak_conn = sqlite3.connect(wait_out / "mino_operation_state.sqlite3")
         try:
             row = op_bak_conn.execute(
                 "SELECT status, message_id FROM operation_receipt_outbox WHERE receipt_key = 'op_dispatch_hold_1'"
@@ -581,64 +581,64 @@ def test_pm_cli_storage_subcommands_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("FUTU_MMF_FUNDING_DIR", raising=False)
     monkeypatch.setattr(config, "_cached_config", None)
 
-    # 1. pm storage init --backend sqlite --cutover-date 2026-01-01 --confirm --json
-    rc = pm_cli.main([
-        "storage", "init",
+    # 1. mino admin storage init --backend sqlite --cutover-date 2026-01-01 --confirm --json
+    rc = mino_cli.main([
+        "admin", "storage", "init",
         "--backend", "sqlite",
         "--cutover-date", "2026-01-01",
         "--confirm", "--json",
     ])
     assert rc == 0
-    out_init = json.loads(capsys.readouterr().out)
-    assert out_init["success"] is True
-    assert out_init["portfolio_write_seq"] == 0
+    env_init = json.loads(capsys.readouterr().out)
+    assert env_init["success"] is True
+    assert env_init["data"]["portfolio_write_seq"] == 0
 
-    # 2. pm storage export-readonly
+    # 2. mino admin storage export-readonly
     export_path = tmp_path / "cli_export.sqlite3"
-    rc = pm_cli.main(["storage", "export-readonly", "--out", str(export_path), "--json"])
+    rc = mino_cli.main(["admin", "storage", "export-readonly", "--out", str(export_path), "--json"])
     assert rc == 0
-    out_exp = json.loads(capsys.readouterr().out)
-    assert out_exp["success"] is True
+    env_exp = json.loads(capsys.readouterr().out)
+    assert env_exp["success"] is True
     assert export_path.is_file()
 
-    # 3. pm storage backup --quiesce-mode online rejected
-    rc = pm_cli.main([
-        "storage", "backup",
+    # 3. mino admin storage backup --quiesce-mode online rejected
+    rc = mino_cli.main([
+        "admin", "storage", "backup",
         "--mode", "consistent-recovery",
         "--out", str(tmp_path / "cli_backup_online"),
         "--quiesce-mode", "online",
         "--json",
     ])
     assert rc == 1
-    out_online = json.loads(capsys.readouterr().out)
-    assert out_online["success"] is False
-    assert out_online["code"] == "ONLINE_QUIESCE_NOT_ENABLED"
+    env_online = json.loads(capsys.readouterr().out)
+    assert env_online["success"] is False
+    assert env_online["error"]["code"] == "ONLINE_QUIESCE_NOT_ENABLED"
 
-    # 4. pm storage backup --quiesce-mode maintenance succeeds
+    # 4. mino admin storage backup --quiesce-mode maintenance succeeds
     backup_dir = tmp_path / "cli_backup"
-    rc = pm_cli.main([
-        "storage", "backup",
+    rc = mino_cli.main([
+        "admin", "storage", "backup",
         "--mode", "consistent-recovery",
         "--out", str(backup_dir),
         "--quiesce-mode", "maintenance",
         "--json",
     ])
     assert rc == 0
-    out_bak = json.loads(capsys.readouterr().out)
-    assert out_bak["success"] is True
+    env_bak = json.loads(capsys.readouterr().out)
+    assert env_bak["success"] is True
 
-    # 5. pm storage restore --apply --confirm
+    # 5. mino admin storage restore --apply --confirm
     restore_dir = tmp_path / "cli_restored"
-    rc = pm_cli.main([
-        "storage", "restore",
+    rc = mino_cli.main([
+        "admin", "storage", "restore",
         "--from", str(backup_dir),
         "--target-data-dir", str(restore_dir),
         "--apply", "--confirm", "--json",
     ])
     assert rc == 0
-    out_res = json.loads(capsys.readouterr().out)
-    assert out_res["success"] is True
-    assert out_res["applied"] is True
+    env_res = json.loads(capsys.readouterr().out)
+    assert env_res["success"] is True
+    assert env_res["data"]["applied"] is True
 
 
 def _external_db_writer_process(
@@ -697,7 +697,7 @@ def test_finding_02_external_db_paths_share_pm_data_dir_quiesce_barrier(tmp_path
     ext_dir.mkdir(parents=True)
     ext_portfolio = ext_dir / "portfolio.sqlite3"
     ext_effects = ext_dir / "cash_flow_effects.sqlite3"
-    ext_operation = data_dir / "pm_operation_state.sqlite3"
+    ext_operation = data_dir / "mino_operation_state.sqlite3"
 
     init_sqlite_storage(
         cutover_date="2026-01-01",
@@ -736,7 +736,7 @@ def test_finding_09_missing_workflow_tables_unique_index_or_write_seq_rejected(t
     from src.storage.sqlite.migrations import apply_migrations, verify_schema_readonly
     from src.storage.sqlite.connection import SqliteConnectionManager
 
-    # 1. Drop each required workflow table from pm_operation_state.sqlite3
+    # 1. Drop each required workflow table from mino_operation_state.sqlite3
     for table_to_drop in (
         "cash_flow_fx_confirmations",
         "futu_mmf_transfer_observations",
@@ -744,7 +744,7 @@ def test_finding_09_missing_workflow_tables_unique_index_or_write_seq_rejected(t
     ):
         d = tmp_path / f"drop_op_{table_to_drop}"
         _seed_full_runtime_dir(d)
-        conn = sqlite3.connect(d / "pm_operation_state.sqlite3")
+        conn = sqlite3.connect(d / "mino_operation_state.sqlite3")
         conn.execute(f"DROP TABLE {table_to_drop}")
         conn.commit()
         conn.close()
@@ -967,7 +967,7 @@ def test_finding_12_no_silent_db_creation_and_init_rejects_mixed_or_nonempty_dbs
 
 def test_finding_21_and_22_nonfinite_timeout_rejected_and_readme_synced(tmp_path, monkeypatch):
     """Findings 21 & 22: nan/inf/negative timeouts rejected at barrier & CLI; README reflects PR-2."""
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     # Barrier rejects nan, inf, -inf, negative, bool; preserves explicit None internally
     for bad_timeout in (float("nan"), float("inf"), float("-inf"), -0.1, True):
@@ -982,19 +982,18 @@ def test_finding_21_and_22_nonfinite_timeout_rejected_and_readme_synced(tmp_path
 
     # CLI rejects --timeout nan and --timeout inf immediately
     for bad_arg in ("nan", "inf", "-1"):
-        with pytest.raises(SystemExit) as exc_cli:
-            pm_cli.main([
-                "storage", "backup",
-                "--mode", "consistent-recovery",
-                "--out", str(tmp_path / f"cli_bad_{bad_arg}"),
-                "--timeout", bad_arg,
-            ])
-        assert exc_cli.value.code != 0
+        rc_bad = mino_cli.main([
+            "admin", "storage", "backup",
+            "--mode", "consistent-recovery",
+            "--out", str(tmp_path / f"cli_bad_{bad_arg}"),
+            "--timeout", bad_arg,
+        ])
+        assert rc_bad != 0
 
     # Finding 22: README reflects PR-2 SQLite cold-start, maintenance backup, and online rejection
     readme_text = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     assert "STORAGE_BACKEND_NOT_IMPLEMENTED" not in readme_text
-    assert "pm storage init --backend sqlite" in readme_text
+    assert "mino admin storage init --backend sqlite" in readme_text
     assert "ONLINE_QUIESCE_NOT_ENABLED" in readme_text
     assert "host-quiesce.lock" in readme_text
 
@@ -1024,10 +1023,10 @@ def test_finding_09_weakened_partial_index_and_renamed_workflow_column_rejected(
         backup_consistent_recovery(out_dir=tmp_path / "bak_weak_idx", data_dir=d1)
     assert exc1.value.code == "INTEGRITY_CHECK_FAILED"
 
-    # Sample 2: Rename futu_refresh_inbox.updated_at -> old_updated_at in pm_operation_state.sqlite3
+    # Sample 2: Rename futu_refresh_inbox.updated_at -> old_updated_at in mino_operation_state.sqlite3
     d2 = tmp_path / "renamed_op_col"
     _seed_full_runtime_dir(d2)
-    conn2 = sqlite3.connect(d2 / "pm_operation_state.sqlite3")
+    conn2 = sqlite3.connect(d2 / "mino_operation_state.sqlite3")
     try:
         conn2.execute("ALTER TABLE futu_refresh_inbox RENAME COLUMN updated_at TO old_updated_at")
         conn2.commit()
@@ -1121,7 +1120,7 @@ def test_finding_10_failed_nav_receipt_unique_valuation_ref_verified_on_backup_a
     val_ref = saved["valuation_ref"]
     ev_digest = saved["artifact_digest"]
 
-    op_store = OperationStateStore(db_path=data_dir / "pm_operation_state.sqlite3", data_dir=data_dir)
+    op_store = OperationStateStore(db_path=data_dir / "mino_operation_state.sqlite3", data_dir=data_dir)
     op_store.enqueue_nav_receipt(
         receipt_key="nav:run-cf-blocked-1",
         payload={
@@ -1209,7 +1208,7 @@ def test_finding_12_cold_start_init_rejects_leftover_compensation_queue_and_evid
     assert exc_comp.value.code == "MIXED_STORAGE_STATE"
     assert not (dirty_comp_dir / "portfolio.sqlite3").exists()
     assert not (dirty_comp_dir / "cash_flow_effects.sqlite3").exists()
-    assert not (dirty_comp_dir / "pm_operation_state.sqlite3").exists()
+    assert not (dirty_comp_dir / "mino_operation_state.sqlite3").exists()
 
     # 2. Directory with leftover futu_sync_receipts or nav_valuation_evidence -> also rejected
     for artifact in ("futu_sync_receipts", "nav_valuation_evidence"):
@@ -1233,7 +1232,7 @@ def test_finding_12_cold_start_init_rejects_leftover_compensation_queue_and_evid
 def test_finding_23_init_enforces_cutover_config_consistency_and_strict_date(tmp_path, monkeypatch, capsys):
     """Finding 23: init rejects cutover mismatch, trailing junk, missing CLI config; matching config passes NAV gate."""
     from types import SimpleNamespace
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
     from src.app.nav_record_service import NavRecordService
 
     data_dir = tmp_path / "cutover_data"
@@ -1255,15 +1254,15 @@ def test_finding_23_init_enforces_cutover_config_consistency_and_strict_date(tmp
     assert exc_mis.value.code == "CUTOVER_DATE_MISMATCH"
     assert not (data_dir / "portfolio.sqlite3").exists()
 
-    rc = pm_cli.main([
-        "storage", "init",
+    rc = mino_cli.main([
+        "admin", "storage", "init",
         "--backend", "sqlite",
         "--cutover-date", "2026-01-01",
         "--confirm", "--json",
     ])
     assert rc == 1
     out_mis = json.loads(capsys.readouterr().out)
-    assert out_mis["code"] == "CUTOVER_DATE_MISMATCH"
+    assert out_mis["error"]["code"] == "CUTOVER_DATE_MISMATCH"
     assert not (data_dir / "portfolio.sqlite3").exists()
 
     # 2. Trailing garbage in argument or config MUST be rejected (no [:10] truncation!)
@@ -1277,25 +1276,25 @@ def test_finding_23_init_enforces_cutover_config_consistency_and_strict_date(tmp
     with pytest.raises(ValueError, match="YYYY-MM-DD"):
         init_sqlite_storage(cutover_date="2026-01-01", data_dir=data_dir, confirm=True)
 
-    # 3. Missing config on CLI pm storage init MUST fail closed before creating DBs
+    # 3. Missing config on CLI mino admin storage init MUST fail closed before creating DBs
     monkeypatch.delenv("PM_CASH_FLOW_EFFECTS_CUTOVER_DATE", raising=False)
     monkeypatch.setattr(config, "_cached_config", None)
-    rc_missing = pm_cli.main([
-        "storage", "init",
+    rc_missing = mino_cli.main([
+        "admin", "storage", "init",
         "--backend", "sqlite",
         "--cutover-date", "2026-01-01",
         "--confirm", "--json",
     ])
     assert rc_missing == 1
     out_missing = json.loads(capsys.readouterr().out)
-    assert out_missing["code"] == "CUTOVER_DATE_CONFIG_REQUIRED"
+    assert out_missing["error"]["code"] == "CUTOVER_DATE_CONFIG_REQUIRED"
     assert not (data_dir / "portfolio.sqlite3").exists()
 
     # 4. Matching config succeeds and immediately passes NavRecordService._configured_effect_service() gate
     monkeypatch.setenv("PM_CASH_FLOW_EFFECTS_CUTOVER_DATE", "2026-01-01")
     monkeypatch.setattr(config, "_cached_config", None)
-    rc_ok = pm_cli.main([
-        "storage", "init",
+    rc_ok = mino_cli.main([
+        "admin", "storage", "init",
         "--backend", "sqlite",
         "--cutover-date", "2026-01-01",
         "--confirm", "--json",
@@ -1427,7 +1426,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
     d_missing_def = tmp_path / "missing_default_data"
     _seed_full_runtime_dir(d_missing_def)
     _rebuild_futu_refresh_inbox(
-        d_missing_def / "pm_operation_state.sqlite3",
+        d_missing_def / "mino_operation_state.sqlite3",
         "attempt_count INTEGER NOT NULL",
     )
     with pytest.raises(RecoveryVerificationError) as exc_bak:
@@ -1435,7 +1434,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
     assert exc_bak.value.code == "INTEGRITY_CHECK_FAILED"
     assert "attempt_count" in str(exc_bak.value)
 
-    # Also verify restore rejects a bundle whose pm_operation_state.sqlite3 was tampered (even with valid manifest sha256)
+    # Also verify restore rejects a bundle whose mino_operation_state.sqlite3 was tampered (even with valid manifest sha256)
     d_good = tmp_path / "good_data"
     _seed_full_runtime_dir(d_good)
     bak_good = tmp_path / "bak_good"
@@ -1444,14 +1443,14 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
 
     bak_tampered = tmp_path / "bak_tampered"
     shutil.copytree(bak_good, bak_tampered)
-    tampered_op = bak_tampered / "pm_operation_state.sqlite3"
+    tampered_op = bak_tampered / "mino_operation_state.sqlite3"
     _rebuild_futu_refresh_inbox(tampered_op, "attempt_count INTEGER NOT NULL")
     manifest_path = bak_tampered / "manifest.json"
     manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest_obj["files"]["pm_operation_state.sqlite3"]["sha256"] = hashlib.sha256(
+    manifest_obj["files"]["mino_operation_state.sqlite3"]["sha256"] = hashlib.sha256(
         tampered_op.read_bytes()
     ).hexdigest()
-    manifest_obj["files"]["pm_operation_state.sqlite3"]["size_bytes"] = tampered_op.stat().st_size
+    manifest_obj["files"]["mino_operation_state.sqlite3"]["size_bytes"] = tampered_op.stat().st_size
     manifest_path.write_text(json.dumps(manifest_obj, ensure_ascii=False, indent=2), encoding="utf-8")
     tampered_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 
@@ -1476,7 +1475,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
         d_bad = tmp_path / f"bad_{label}"
         _seed_full_runtime_dir(d_bad)
         _rebuild_futu_refresh_inbox(
-            d_bad / "pm_operation_state.sqlite3",
+            d_bad / "mino_operation_state.sqlite3",
             attempt_ddl,
             extra_cols=extra_cols,
             result_col_ddl=result_ddl,
@@ -1489,7 +1488,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
     d_equiv = tmp_path / "equiv_default_data"
     _seed_full_runtime_dir(d_equiv)
     _rebuild_futu_refresh_inbox(
-        d_equiv / "pm_operation_state.sqlite3",
+        d_equiv / "mino_operation_state.sqlite3",
         "attempt_count INTEGER NOT NULL DEFAULT (0)",
     )
     bak_equiv = tmp_path / "bak_equiv"
@@ -1506,7 +1505,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
         confirm=True,
     )
     assert res_restore["applied"] is True
-    op_store = OperationStateStore(db_path=restored_dir / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(db_path=restored_dir / "mino_operation_state.sqlite3")
     op_store.accept_futu_refresh(account="lx", request_id="probe")
     claimed = op_store.claim_futu_refresh()
     assert claimed is not None
@@ -1514,7 +1513,7 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
     assert claimed["request_id"] == "probe"
     assert int(claimed["attempt_count"]) == 0
     # After claim, DB state is running with attempt_count incremented to 1
-    conn_check = sqlite3.connect(restored_dir / "pm_operation_state.sqlite3")
+    conn_check = sqlite3.connect(restored_dir / "mino_operation_state.sqlite3")
     try:
         row = conn_check.execute(
             "SELECT state, attempt_count FROM futu_refresh_inbox WHERE account = 'lx' AND request_id = 'probe'"
@@ -1601,7 +1600,7 @@ def test_finding_30_recovery_rejects_column_type_affinity_drift_and_verifies_rou
     # 1. futu_refresh_inbox.request_id TEXT -> INTEGER rejected at backup AND restore (even with recomputed manifest)
     d_op_drift = tmp_path / "op_drift"
     _seed_full_runtime_dir(d_op_drift)
-    _rebuild_refresh_request_id_type(d_op_drift / "pm_operation_state.sqlite3", "INTEGER")
+    _rebuild_refresh_request_id_type(d_op_drift / "mino_operation_state.sqlite3", "INTEGER")
     with pytest.raises(RecoveryVerificationError) as exc_op_bak:
         backup_consistent_recovery(out_dir=tmp_path / "bak_op_drift", data_dir=d_op_drift)
     assert exc_op_bak.value.code == "INTEGRITY_CHECK_FAILED"
@@ -1609,8 +1608,8 @@ def test_finding_30_recovery_rejects_column_type_affinity_drift_and_verifies_rou
 
     tampered_op_bundle = tmp_path / "tampered_op_bundle"
     shutil.copytree(clean_bak, tampered_op_bundle)
-    _rebuild_refresh_request_id_type(tampered_op_bundle / "pm_operation_state.sqlite3", "INTEGER")
-    tampered_op_sha = _rehash_bundle(tampered_op_bundle, "pm_operation_state.sqlite3")
+    _rebuild_refresh_request_id_type(tampered_op_bundle / "mino_operation_state.sqlite3", "INTEGER")
+    tampered_op_sha = _rehash_bundle(tampered_op_bundle, "mino_operation_state.sqlite3")
     with pytest.raises(RecoveryVerificationError) as exc_op_res:
         restore_consistent_recovery(
             from_dir=tampered_op_bundle,
@@ -1650,7 +1649,7 @@ def test_finding_30_recovery_rejects_column_type_affinity_drift_and_verifies_rou
     d_equiv = tmp_path / "equiv_types"
     _seed_full_runtime_dir(d_equiv)
     _rebuild_refresh_request_id_type(
-        d_equiv / "pm_operation_state.sqlite3",
+        d_equiv / "mino_operation_state.sqlite3",
         "VARCHAR(64)",
         attempt_type="INT",
     )
@@ -1670,7 +1669,7 @@ def test_finding_30_recovery_rejects_column_type_affinity_drift_and_verifies_rou
     )
     assert res_restore["applied"] is True
 
-    op_store = OperationStateStore(db_path=restored_dir / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(db_path=restored_dir / "mino_operation_state.sqlite3")
     op_store.accept_futu_refresh(account="lx", request_id="001")
     op_store.accept_futu_refresh(account="lx", request_id="1")
     c1 = op_store.claim_futu_refresh()
@@ -2108,7 +2107,7 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
         confirm=True,
     )
     assert res_clean["applied"] is True
-    op_clean = OperationStateStore(db_path=restored_clean / "pm_operation_state.sqlite3")
+    op_clean = OperationStateStore(db_path=restored_clean / "mino_operation_state.sqlite3")
     op_clean.accept_futu_refresh(account="lx", request_id="JobA")
     op_clean.accept_futu_refresh(account="lx", request_id="Joba")
     c1 = op_clean.claim_futu_refresh()
@@ -2119,7 +2118,7 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
     # 2. COLLATE NOCASE on PK column rejected at backup AND at restore (even with recomputed manifest)
     nocase_dir = tmp_path / "f35_nocase_runtime"
     _seed_full_runtime_dir(nocase_dir)
-    _rebuild_refresh_inbox(nocase_dir / "pm_operation_state.sqlite3", "TEXT COLLATE NOCASE")
+    _rebuild_refresh_inbox(nocase_dir / "mino_operation_state.sqlite3", "TEXT COLLATE NOCASE")
     with pytest.raises(RecoveryVerificationError) as exc_bak_nocase:
         backup_consistent_recovery(out_dir=tmp_path / "f35_bak_nocase", data_dir=nocase_dir)
     assert exc_bak_nocase.value.code == "INTEGRITY_CHECK_FAILED"
@@ -2127,8 +2126,8 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
 
     nocase_bundle = tmp_path / "f35_nocase_bundle"
     shutil.copytree(clean_bak, nocase_bundle)
-    _rebuild_refresh_inbox(nocase_bundle / "pm_operation_state.sqlite3", "TEXT COLLATE NOCASE")
-    nocase_sha = _rehash_bundle(nocase_bundle, "pm_operation_state.sqlite3")
+    _rebuild_refresh_inbox(nocase_bundle / "mino_operation_state.sqlite3", "TEXT COLLATE NOCASE")
+    nocase_sha = _rehash_bundle(nocase_bundle, "mino_operation_state.sqlite3")
     with pytest.raises(RecoveryVerificationError) as exc_res_nocase:
         restore_consistent_recovery(
             from_dir=nocase_bundle,
@@ -2143,7 +2142,7 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
     # 3. Extra sneaky UNIQUE index with COLLATE NOCASE alongside original BINARY PK also rejected
     sneaky_dir = tmp_path / "f35_sneaky_runtime"
     _seed_full_runtime_dir(sneaky_dir)
-    conn_sneaky = sqlite3.connect(sneaky_dir / "pm_operation_state.sqlite3")
+    conn_sneaky = sqlite3.connect(sneaky_dir / "mino_operation_state.sqlite3")
     try:
         conn_sneaky.execute(
             "CREATE UNIQUE INDEX idx_sneaky_nocase ON futu_refresh_inbox (account, request_id COLLATE NOCASE)"
@@ -2158,7 +2157,7 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
     # 4. Equivalent affinity + explicit lowercase COLLATE binary continues to pass and claim both JobA & Joba
     equiv_dir = tmp_path / "f35_equiv_runtime"
     _seed_full_runtime_dir(equiv_dir)
-    _rebuild_refresh_inbox(equiv_dir / "pm_operation_state.sqlite3", "VARCHAR(64) COLLATE binary")
+    _rebuild_refresh_inbox(equiv_dir / "mino_operation_state.sqlite3", "VARCHAR(64) COLLATE binary")
     equiv_bak = tmp_path / "f35_equiv_bak"
     bak_equiv = backup_consistent_recovery(out_dir=equiv_bak, data_dir=equiv_dir)
     assert bak_equiv["success"] is True
@@ -2172,7 +2171,7 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
         confirm=True,
     )
     assert res_equiv["applied"] is True
-    op_equiv = OperationStateStore(db_path=restored_equiv / "pm_operation_state.sqlite3")
+    op_equiv = OperationStateStore(db_path=restored_equiv / "mino_operation_state.sqlite3")
     op_equiv.accept_futu_refresh(account="lx", request_id="JobA")
     op_equiv.accept_futu_refresh(account="lx", request_id="Joba")
     e1 = op_equiv.claim_futu_refresh()
@@ -2482,12 +2481,12 @@ def test_finding_39_column_nocase_with_binary_pk_rejected_across_recovery(tmp_pa
     mixed_dir = tmp_path / "f39_mixed_runtime"
     _seed_full_runtime_dir(mixed_dir)
     _rebuild_mixed_inbox(
-        mixed_dir / "pm_operation_state.sqlite3",
+        mixed_dir / "mino_operation_state.sqlite3",
         "TEXT COLLATE NOCASE",
         "account, request_id COLLATE BINARY",
     )
     # Confirm PK index_xinfo indeed sees BINARY on both key columns (the exact bypass vector)
-    chk = sqlite3.connect(mixed_dir / "pm_operation_state.sqlite3")
+    chk = sqlite3.connect(mixed_dir / "mino_operation_state.sqlite3")
     try:
         pk_idx = [
             row[1]
@@ -2518,11 +2517,11 @@ def test_finding_39_column_nocase_with_binary_pk_rejected_across_recovery(tmp_pa
     tampered_bak = tmp_path / "f39_tampered_bak"
     shutil.copytree(clean_bak, tampered_bak)
     _rebuild_mixed_inbox(
-        tampered_bak / "pm_operation_state.sqlite3",
+        tampered_bak / "mino_operation_state.sqlite3",
         "TEXT COLLATE NOCASE",
         "account, request_id COLLATE BINARY",
     )
-    rehashed_sha = _rehash_bundle(tampered_bak, "pm_operation_state.sqlite3")
+    rehashed_sha = _rehash_bundle(tampered_bak, "mino_operation_state.sqlite3")
     with pytest.raises(RecoveryVerificationError) as exc_res:
         restore_consistent_recovery(
             from_dir=tampered_bak,
@@ -2604,7 +2603,7 @@ def test_finding_39_column_nocase_with_binary_pk_rejected_across_recovery(tmp_pa
     equiv_dir = tmp_path / "f39_equiv_runtime"
     _seed_full_runtime_dir(equiv_dir)
     _rebuild_mixed_inbox(
-        equiv_dir / "pm_operation_state.sqlite3",
+        equiv_dir / "mino_operation_state.sqlite3",
         "TEXT COLLATE BINARY",
         "account, request_id COLLATE BINARY",
     )
@@ -2621,7 +2620,7 @@ def test_finding_39_column_nocase_with_binary_pk_rejected_across_recovery(tmp_pa
         confirm=True,
     )
     assert res_equiv["applied"] is True
-    op_equiv = OperationStateStore(db_path=restored_equiv / "pm_operation_state.sqlite3")
+    op_equiv = OperationStateStore(db_path=restored_equiv / "mino_operation_state.sqlite3")
     op_equiv.accept_futu_refresh(account="lx", request_id="JobA")
     op_equiv.accept_futu_refresh(account="lx", request_id="Joba")
     claimed = op_equiv.claim_futu_refresh()

@@ -92,7 +92,7 @@ def _seed_sqlite_runtime(tmp_path: Path, monkeypatch) -> tuple[Path, SqliteStora
         sync_mode="manual",
         nav_enabled=True,
     )
-    op_store = OperationStateStore(db_path=data_dir / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(db_path=data_dir / "mino_operation_state.sqlite3")
     service = PortfolioService(storage=storage, operation_state_store=op_store)
     return data_dir, storage, service
 
@@ -231,14 +231,14 @@ def test_bearer_auth_rotation_systemd_credentials_and_scope_matrix(tmp_path, mon
 
     cred_dir = tmp_path / "systemd_creds"
     cred_dir.mkdir(mode=0o700)
-    (cred_dir / "pm-lynx-api-token").write_text(f"{WRITE_TOKEN}\n", encoding="utf-8")
-    (cred_dir / "pm-lynx-api-secondary-token").write_text(f"{WRITE_TOKEN_SECONDARY}\n", encoding="utf-8")
-    (cred_dir / "pm-lynx-api-read-token").write_text(f"{READ_TOKEN}\n", encoding="utf-8")
+    (cred_dir / "mino-lynx-api-token").write_text(f"{WRITE_TOKEN}\n", encoding="utf-8")
+    (cred_dir / "mino-lynx-api-secondary-token").write_text(f"{WRITE_TOKEN_SECONDARY}\n", encoding="utf-8")
+    (cred_dir / "mino-lynx-api-read-token").write_text(f"{READ_TOKEN}\n", encoding="utf-8")
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
 
     # Inspect config redacts Lynx token credentials and never leaks plaintext.
     inspected = config.inspect_config(keys=("service.lynx_api.token", "service.lynx_api.read_token"))
-    assert inspected["values"]["service.lynx_api.token"]["source"] == "credential:pm-lynx-api-token"
+    assert inspected["values"]["service.lynx_api.token"]["source"] == "credential:mino-lynx-api-token"
     assert WRITE_TOKEN not in json.dumps(inspected)
     assert READ_TOKEN not in json.dumps(inspected)
 
@@ -479,7 +479,7 @@ def test_online_backup_quiesce_blocks_writes_pauses_worker_and_coordinates_lock(
     claim_calls: list[str] = []
 
     class _CountingStore:
-        db_path = data_dir / "pm_operation_state.sqlite3"
+        db_path = data_dir / "mino_operation_state.sqlite3"
 
         def recover_futu_refreshes(self):
             claim_calls.append("recover")
@@ -722,7 +722,7 @@ def test_online_backup_enforces_timeout_window_and_aborts_on_expired_lease(
     monkeypatch,
 ):
     """Finding 09: long timeout > supported window fails fast, lease expiry mid-backup aborts without bundle."""
-    import scripts.pm as pm_script
+    from src.cli import admin_ops as pm_script
     import src.service.auth as auth_mod
     import src.storage.sqlite.backup as backup_mod
     from src.service.auth import BackupQuiesceCoordinator
@@ -864,7 +864,7 @@ def test_online_backup_enforces_timeout_window_and_aborts_on_expired_lease(
             [
                 "portfolio.sqlite3",
                 "cash_flow_effects.sqlite3",
-                "pm_operation_state.sqlite3",
+                "mino_operation_state.sqlite3",
             ],
         ),
     ],

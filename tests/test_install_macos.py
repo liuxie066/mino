@@ -18,8 +18,8 @@ def _fixture_paths(tmp_path: Path, monkeypatch) -> tuple[object, dict[str, Path]
     (app / ".venv/bin").mkdir(parents=True)
     (app / "scripts").mkdir()
     for name in (
-        "pm", "scripts/pm.py", "scripts/serve.py",
-        "scripts/portfolio_scheduled_job.sh", "scripts/macos_preflight.sh",
+        "mino", "scripts/mino.py", "scripts/serve.py",
+        "scripts/mino_scheduled_job.sh", "scripts/macos_preflight.sh",
         ".venv/bin/python", ".venv/pyvenv.cfg",
     ):
         path = app / name
@@ -65,10 +65,11 @@ def test_macos_plan_covers_all_jobs_without_loading_or_secrets(tmp_path, monkeyp
         env = job["EnvironmentVariables"]
         assert job["Label"] == f"{install_macos.LABEL_PREFIX}.{name}"
         assert job["Umask"] == 0o077
-        assert env["PM_CREDENTIAL_BACKEND"] == "keychain"
-        assert env["PM_KEYCHAIN_FILE"] == str(paths["keychain"])
-        assert env["PM_REQUIRE_VENV"] == "1"
+        assert env["MINO_CREDENTIAL_BACKEND"] == "keychain"
+        assert env["MINO_KEYCHAIN_FILE"] == str(paths["keychain"])
+        assert env["MINO_REQUIRE_VENV"] == "1"
         assert "CREDENTIALS_DIRECTORY" not in env
+        assert "MINO_QUALITY_READ_TOKEN" not in env
         assert "PM_QUALITY_READ_TOKEN" not in env
         assert all("APP_SECRET" not in key for key in env)
         if name in {"api", "events"}:
@@ -76,8 +77,8 @@ def test_macos_plan_covers_all_jobs_without_loading_or_secrets(tmp_path, monkeyp
         else:
             assert "RunAtLoad" not in job
     assert jobs["api"]["ProgramArguments"][0] == str(paths["app"] / ".venv/bin/python")
-    assert jobs["events"]["ProgramArguments"][1:3] == ["events", "listen"]
-    assert jobs["nav-morning"]["EnvironmentVariables"]["PORTFOLIO_PM_BIN"] == str(paths["app"] / "pm")
+    assert jobs["events"]["ProgramArguments"][1:5] == ["admin", "audit", "events", "listen"]
+    assert jobs["nav-morning"]["EnvironmentVariables"]["MINO_BIN"] == str(paths["app"] / "mino")
     assert jobs["nav-morning"]["ProgramArguments"][-1] == "morning"
     assert jobs["futu-evening"]["ProgramArguments"][-1] == "evening"
     assert jobs["nav-morning"]["ProgramArguments"][4] == jobs["futu-evening"]["ProgramArguments"][4]
@@ -89,12 +90,12 @@ def test_macos_plan_covers_all_jobs_without_loading_or_secrets(tmp_path, monkeyp
     assert jobs["sqlite-backup"]["ProgramArguments"][-1] == "sqlite-backup"
     assert jobs["sqlite-backup"]["ProgramArguments"][0] == "/usr/bin/lockf"
     assert jobs["sqlite-backup"]["ProgramArguments"][4] == str(paths["data"] / "sqlite-backup.lock")
-    assert jobs["sqlite-backup"]["EnvironmentVariables"]["PORTFOLIO_PM_BIN"] == str(paths["app"] / "pm")
-    assert jobs["sqlite-backup"]["EnvironmentVariables"]["PM_BACKUP_QUIESCE_MODE"] == "online"
-    assert jobs["sqlite-backup"]["EnvironmentVariables"]["PM_BACKUP_TIMEOUT"] == "30"
+    assert jobs["sqlite-backup"]["EnvironmentVariables"]["MINO_BIN"] == str(paths["app"] / "mino")
+    assert jobs["sqlite-backup"]["EnvironmentVariables"]["MINO_BACKUP_QUIESCE_MODE"] == "online"
+    assert jobs["sqlite-backup"]["EnvironmentVariables"]["MINO_BACKUP_TIMEOUT"] == "30"
     assert jobs["sqlite-backup"]["StartCalendarInterval"] == {"Hour": 3, "Minute": 30}
-    assert jobs["quality-preflight"]["ProgramArguments"][1:3] == ["config", "quality-preflight"]
-    assert jobs["futu-preflight"]["ProgramArguments"][1:3] == ["config", "futu-preflight"]
+    assert jobs["quality-preflight"]["ProgramArguments"][1:4] == ["admin", "config", "quality-preflight"]
+    assert jobs["futu-preflight"]["ProgramArguments"][1:4] == ["admin", "config", "futu-preflight"]
 
 
 def test_macos_apply_writes_private_plists_only_and_is_idempotent(tmp_path, monkeypatch):
@@ -230,15 +231,19 @@ def test_macos_lynx_token_policy_aligns_with_runtime_keychain_resolution(tmp_pat
 
     def _fake_keychain_read(*, key: str, credential_name: str):
         keychain_reads.append(credential_name)
-        if credential_name == "pm-lynx-api-token":
+        if credential_name == "mino-lynx-api-token":
             return "keychain-write-token"
         raise FeishuCredentialConfigError("keychain_unavailable", key)
 
     monkeypatch.setattr(app_config, "_cached_config", None)
-    monkeypatch.setenv("PORTFOLIO_CONFIG_FILE", str(paths["config"]))
-    monkeypatch.setenv("PM_CREDENTIAL_BACKEND", "keychain")
-    monkeypatch.setenv("PM_KEYCHAIN_FILE", str(paths["keychain"]))
+    monkeypatch.setenv("MINO_CONFIG_FILE", str(paths["config"]))
+    monkeypatch.setenv("MINO_CREDENTIAL_BACKEND", "keychain")
+    monkeypatch.setenv("MINO_KEYCHAIN_FILE", str(paths["keychain"]))
     for env_key in (
+        "MINO_LYNX_API_TOKEN",
+        "MINO_LYNX_API_SECONDARY_TOKEN",
+        "MINO_LYNX_API_READ_TOKEN",
+        "MINO_LYNX_API_READ_SECONDARY_TOKEN",
         "PM_LYNX_API_TOKEN",
         "PM_LYNX_API_SECONDARY_TOKEN",
         "PM_LYNX_API_READ_TOKEN",
@@ -272,7 +277,7 @@ def test_macos_lynx_token_policy_aligns_with_runtime_keychain_resolution(tmp_pat
     write_tokens, read_tokens = service_auth.resolve_lynx_tokens()
     assert write_tokens == ("keychain-write-token",)
     assert read_tokens == ()
-    assert "pm-lynx-api-token" in keychain_reads
+    assert "mino-lynx-api-token" in keychain_reads
     app_config._cached_config = None
 
 
@@ -288,12 +293,12 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     venv_python = app / ".venv/bin/python"
     venv_python.unlink()
     venv_python.symlink_to(sys.executable)
-    (app / "pm").write_text(
+    (app / "mino").write_text(
         f"#!/usr/bin/env bash\nset -euo pipefail\nexport PYTHONPATH=\"{repo_root}\"\n"
-        f"exec \"{sys.executable}\" \"{repo_root / 'scripts' / 'pm.py'}\" \"$@\"\n",
+        f"exec \"{sys.executable}\" \"{repo_root / 'scripts' / 'mino.py'}\" \"$@\"\n",
         encoding="utf-8",
     )
-    (app / "pm").chmod(0o700)
+    (app / "mino").chmod(0o700)
     (app / "scripts" / "macos_preflight.sh").write_text(
         (repo_root / "scripts" / "macos_preflight.sh").read_text(encoding="utf-8"),
         encoding="utf-8",
@@ -307,7 +312,7 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     )
     assert init_res["success"] is True
 
-    # 1. SQLite with Feishu notifications disabled -> preflight runs config doctor --json (no events status) and exits 0.
+    # 1. SQLite with Feishu notifications disabled -> preflight runs admin config doctor --json (no events status) and exits 0.
     paths["config"].write_text(
         "account: lx\n"
         "storage:\n"
@@ -323,14 +328,15 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     _, rendered_no_notif = install_macos.build_plan(args)
     preflight_no_notif = plistlib.loads(rendered_no_notif["preflight"])
     assert preflight_no_notif["ProgramArguments"] == [
-        str(app / "pm"),
+        str(app / "mino"),
+        "admin",
         "config",
         "doctor",
         "--json",
     ]
-    assert "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS" not in preflight_no_notif["EnvironmentVariables"]
+    assert "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS" not in preflight_no_notif["EnvironmentVariables"]
 
-    clean_base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1"}
+    clean_base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
     proc_ok = subprocess.run(
         preflight_no_notif["ProgramArguments"],
         cwd=app,
@@ -338,10 +344,12 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
-    doctor_ok = json.loads(proc_ok.stdout)
-    assert doctor_ok["success"] is True
+    doctor_env = json.loads(proc_ok.stdout)
+    assert doctor_env["success"] is True
+    doctor_ok = doctor_env["data"]
     assert doctor_ok["storage_backend"] == "sqlite"
     assert doctor_ok["sqlite_schema_version"] == 3
 
@@ -353,9 +361,10 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert script_proc.returncode == 0, script_proc.stdout + script_proc.stderr
-    assert json.loads(script_proc.stdout)["storage_backend"] == "sqlite"
+    assert json.loads(script_proc.stdout)["data"]["storage_backend"] == "sqlite"
 
     # 2. SQLite with Feishu notifications enabled -> requires secure Feishu agent cred (not events status!).
     paths["config"].write_text(
@@ -377,13 +386,14 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     _, rendered_with_notif = install_macos.build_plan(args)
     preflight_with_notif = plistlib.loads(rendered_with_notif["preflight"])
     assert preflight_with_notif["ProgramArguments"] == [
-        str(app / "pm"),
+        str(app / "mino"),
+        "admin",
         "config",
         "doctor",
         "--require-secure-feishu",
         "--json",
     ]
-    assert preflight_with_notif["EnvironmentVariables"]["PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"] == "1"
+    assert preflight_with_notif["EnvironmentVariables"]["MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"] == "1"
     proc_notif_missing_secret = subprocess.run(
         preflight_with_notif["ProgramArguments"],
         cwd=app,
@@ -391,10 +401,12 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc_notif_missing_secret.returncode != 0
     assert "FEISHU_BACKEND_REQUIRED" not in proc_notif_missing_secret.stdout + proc_notif_missing_secret.stderr
-    notif_payload = json.loads(proc_notif_missing_secret.stdout)
+    notif_env = json.loads(proc_notif_missing_secret.stdout)
+    notif_payload = notif_env["error"]["details"]
     assert notif_payload["storage_backend"] == "sqlite"
     assert any(issue.get("key") == "feishu.agent.app_secret" for issue in notif_payload["issues"])
 
@@ -406,22 +418,22 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
     _, rendered_feishu = install_macos.build_plan(args)
     preflight_feishu = plistlib.loads(rendered_feishu["preflight"])
     assert preflight_feishu["ProgramArguments"] == ["/bin/bash", str(app / "scripts/macos_preflight.sh")]
-    assert preflight_feishu["EnvironmentVariables"]["PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"] == "1"
+    assert preflight_feishu["EnvironmentVariables"]["MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"] == "1"
 
-    # Execute macos_preflight.sh against a stub pm returning storage_backend=feishu to prove events status runs.
+    # Execute macos_preflight.sh against a stub mino returning storage_backend=feishu to prove events status runs.
     invocations_log = tmp_path / "feishu-preflight-calls.log"
-    (app / "pm").write_text(
+    (app / "mino").write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f"printf '%s\\n' \"$*\" >> \"{invocations_log}\"\n"
-        "if [[ \"$1\" == \"config\" ]]; then\n"
-        "  printf '{\"success\": true, \"storage_backend\": \"feishu\"}\\n'\n"
+        "if [[ \"$2\" == \"config\" ]]; then\n"
+        "  printf '{\"success\": true, \"data\": {\"storage_backend\": \"feishu\"}}\\n'\n"
         "else\n"
-        "  printf '{\"success\": true, \"status\": \"ready\"}\\n'\n"
+        "  printf '{\"success\": true, \"data\": {\"status\": \"ready\"}}\\n'\n"
         "fi\n",
         encoding="utf-8",
     )
-    (app / "pm").chmod(0o700)
+    (app / "mino").chmod(0o700)
     feishu_script_proc = subprocess.run(
         preflight_feishu["ProgramArguments"],
         cwd=app,
@@ -429,12 +441,13 @@ def test_macos_sqlite_preflight_skips_events_status_and_executes_cleanly(tmp_pat
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert feishu_script_proc.returncode == 0, feishu_script_proc.stdout + feishu_script_proc.stderr
     logged = invocations_log.read_text(encoding="utf-8").splitlines()
     assert logged == [
-        "config doctor --require-secure-feishu --json",
-        "events status --json",
+        "admin config doctor --require-secure-feishu --json",
+        "admin audit events status --json",
     ]
 
 

@@ -182,7 +182,7 @@ def main():
             repo=repo, tag=os.environ.get("GITHUB_REF_NAME", ""),
             expected_sha=os.environ.get("GITHUB_SHA", ""), head_sha=head,
             version=version,
-            assets=(Path("dist") / f"portfolio-management-{version}.tar.gz",
+            assets=(Path("dist") / f"mino-{version}.tar.gz",
                     Path("dist") / "SHA256SUMS"),
         )
         print(result)

@@ -1,16 +1,16 @@
 ---
-name: portfolio-management
+name: mino
 description: |
-  投资组合管理兼容 Skill。用于通过既有 Python API adapter 查询或触发投资组合操作。
+  Mino 投资组合管理兼容 Skill。用于通过既有 Python API adapter 查询或触发投资组合操作；日常操作优先使用 `./mino` CLI。
 ---
 
-# Portfolio Management Skill Adapter
+# Mino Skill Adapter
 
 ## 边界
 
 这个文件描述的是兼容 Skill/Python API 的使用方式。项目主产品入口是：
 
-- CLI：`./pm`
+- 唯一 CLI：`./mino`（`scripts/mino.py` → `src/cli/`）
 - 本地服务：`scripts/service.py` / `src/service/http.py`
 - 服务应用边界：`src/service/application.py`
 - 正式日报发布：`scripts/publish_daily_report.py`
@@ -56,18 +56,20 @@ from skill_api import (
 日常操作优先用 CLI：
 
 ```bash
-./pm config doctor --json
-./pm nav duplicates --json
-./pm daily-job --json
-./pm daily-job --accounts lx,alice --write --confirm --json
-./pm futu sync --account lx --write --confirm --json
-./pm daily-job --account lx --write --confirm --json
+./mino --schema
+./mino holding list --account demo --json
+./mino admin config doctor --json
+./mino admin job nav-duplicates --json
+./mino admin job daily-job --json
+./mino admin job daily-job --accounts acct-a,acct-b --write --confirm --json
+./mino admin audit futu sync --account demo --write --confirm --json
+./mino admin job daily-job --account demo --write --confirm --json
 ```
 
-Futu 真实写入后会由配置的飞书“刘看山”Agent 应用发送回执；多账户
+Futu 真实写入后会由配置的飞书 Agent 应用发送回执；多账户
 `daily-job` 真实执行后也会发送一条汇总 NAV 回执。dry-run 不发送。非秘密配置键为
 `feishu.agent.app_id` 和 `feishu.agent.open_id`；Linux 生产环境只从
-systemd encrypted credential `pm-feishu-agent-app-secret` 读取 App Secret。Agent
+systemd encrypted credential `mino-feishu-agent-app-secret` 读取 App Secret。Agent
 同时拥有全部 Base 读写；Listener 只监听 holdings/cash-flow 变更。旧
 `feishu.bitable.*` / `feishu.conversation.*` / `feishu.receipt.*` /
 `OM_FEISHU_BOT_*` 仅用于迁移识别，不是生产稳态配置。
@@ -77,7 +79,7 @@ systemd encrypted credential `pm-feishu-agent-app-secret` 读取 App Secret。Ag
 正式日报：
 
 ```bash
-python scripts/publish_daily_report.py --account lx
+python scripts/publish_daily_report.py --account demo
 ```
 
 旧公网日报域名已经失效。发布结果只保证本地 HTML 产物，`public_url` 为
@@ -109,7 +111,7 @@ skill_api.py         # 兼容 adapter
 ```bash
 python3 -m pytest tests -q
 git diff --check
-python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
+python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 ```
 
 部分旧集成测试仍会实例化真实 `PortfolioSkill()` 并依赖飞书配置；本地无真实配置时，优先跑 touched-area 单测并说明环境限制。

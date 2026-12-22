@@ -3,14 +3,21 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 import json
 import sqlite3
 
 from src.domain.broker_policy import BrokerPolicyError, evaluate_manual_holding_broker_policy
 from src.domain.holding_values import holding_broker_scope, holding_decimal, canonical_holding_number
-from src.domain.cash_flow_effect_inputs import effect_inputs, managed_futu_posting_terminal
+from src.domain.cash_flow_effect_inputs import (
+    cash_flow_operations,
+    deletion_reversal_baseline,
+    detect_futu_posting_anomalies,
+    effect_inputs,
+    effect_outcome,
+    managed_futu_posting_terminal,
+)
 from src.domain.quality_artifact import EXACT_COST_POLICY_VERSION, read_quality_artifact
 from .schemas import BEIJING, beijing, decimal_value as dec, number, reason, timestamp, utc
 
@@ -70,7 +77,13 @@ def category(row):
         return 'equity'
     if kind in ('fund', 'exchange_fund', 'otc_fund', 'cn_fund', 'us_fund', 'hk_fund'):
         return 'fund'
-    return 'historical_unknown' if kind is None else 'other'
+    if kind is None:
+        name = str(row.get('asset_name') or '').strip()
+        upper_name = name.upper()
+        if '货币' in name or '货基' in name or 'MONEY MARKET' in upper_name or 'MMF' in upper_name:
+            return 'mmf'
+        return 'historical_unknown'
+    return 'other'
 
 
 def group_category(row):
@@ -78,7 +91,7 @@ def group_category(row):
     return 'cash_and_mmf' if kind in ('cash', 'mmf') else kind
 
 
-def gap(previous, current):
+def gap(previous, current, *, calendar_verified_hint=False):
     missing = []
     if previous:
         day = date.fromisoformat(previous) + timedelta(days=1)
@@ -86,10 +99,17 @@ def gap(previous, current):
             if day.weekday() < 5:
                 missing.append(day.isoformat())
             day += timedelta(days=1)
-    kind = ('first_record' if previous is None else 'weekday_gap' if missing else
-            'continuous' if (date.fromisoformat(current)-date.fromisoformat(previous)).days == 1
-            else 'weekend_bridge')
-    return {'gap_type': kind, 'is_anomalous_gap': bool(missing), 'gap_dates': missing,
+    if previous is None:
+        return {'gap_type': 'first_record', 'is_anomalous_gap': False, 'gap_dates': [],
+                'calendar_verified': False, 'previous_nav_date': None}
+    if not missing:
+        kind = 'continuous' if (date.fromisoformat(current) - date.fromisoformat(previous)).days == 1 else 'weekend_bridge'
+        return {'gap_type': kind, 'is_anomalous_gap': False, 'gap_dates': [],
+                'calendar_verified': True, 'previous_nav_date': previous}
+    if calendar_verified_hint:
+        return {'gap_type': 'holiday_bridge', 'is_anomalous_gap': False, 'gap_dates': [],
+                'holiday_dates': missing, 'calendar_verified': True, 'previous_nav_date': previous}
+    return {'gap_type': 'weekday_gap', 'is_anomalous_gap': True, 'gap_dates': missing,
             'calendar_verified': False, 'previous_nav_date': previous}
 
 
@@ -218,11 +238,18 @@ class WebRepository:
     def _navs(self, c, account):
         records = objects(c, 'SELECT * FROM nav_history WHERE account=? ORDER BY date ASC', (account,))
         previous = None
+        previous_record = None
         snapshots = {r['as_of'] for r in objects(c, 'SELECT as_of FROM holdings_snapshot WHERE account=?', (account,))}
         for record in records:
             details = detail_json(record.get('details_json')) or {}
             record['details'] = details
-            record['gap_meta'] = gap(previous, record['date'])
+            gap_cal = details.get('gap_calendar')
+            cal_hint = bool(
+                details.get('calendar_verified') is True
+                or details.get('trading_calendar_verified') is True
+                or (isinstance(gap_cal, dict) and gap_cal.get('all_intermediate_closed') is True)
+            )
+            record['gap_meta'] = gap(previous, record['date'], calendar_verified_hint=cal_hint)
             record['metric_null_reasons'] = {}
             for field in NAV_FIELDS:
                 record[field] = number(record.get(field))
@@ -231,6 +258,7 @@ class WebRepository:
                     if field == 'pnl':
                         code = {'first_record': 'FIRST_NAV_RECORD', 'continuous': 'PNL_NULL_IN_RECORD',
                                 'weekend_bridge': 'NON_CONSECUTIVE_WEEKEND',
+                                'holiday_bridge': 'NON_CONSECUTIVE_HOLIDAY',
                                 'weekday_gap': 'NON_CONSECUTIVE_WEEKDAY_GAP'}[record['gap_meta']['gap_type']]
                     elif field.startswith('mtd_'):
                         code = 'MISSING_PRIOR_MONTH_ANCHOR'
@@ -240,21 +268,40 @@ class WebRepository:
                         'FIRST_NAV_RECORD': '首日无前日基准',
                         'PNL_NULL_IN_RECORD': '当日盈亏暂无记录',
                         'NON_CONSECUTIVE_WEEKEND': '跨周末，暂无单日盈亏',
+                        'NON_CONSECUTIVE_HOLIDAY': '跨休市日，暂无单日盈亏',
                         'NON_CONSECUTIVE_WEEKDAY_GAP': '间隔包含工作日，可能休市或缺少记录',
                         'MISSING_PRIOR_MONTH_ANCHOR': '缺少上月末基准净值',
                         'MISSING_PRIOR_YEAR_ANCHOR': '缺少上年末基准净值',
                     }.get(code, '暂无可靠数据'))
                     if code == 'NON_CONSECUTIVE_WEEKDAY_GAP':
                         record['metric_null_reasons'][field].update(gap_dates=record['gap_meta']['gap_dates'], calendar_verified=False)
-            record['finality_status'] = (details.get('finality') or {}).get('status', 'unknown')
+            # Unit-NAV daily % change across adjacent valid trading days (bridges weekends & verified holidays;
+            # strictly None on first day, anomalous gap, or unverified calendar).
+            curr_nav = dec(record.get('nav'))
+            prev_nav = dec(previous_record.get('nav')) if previous_record is not None else None
+            if previous_record is None:
+                record['daily_nav_change'] = None
+                record['metric_null_reasons']['daily_nav_change'] = reason('FIRST_NAV_RECORD', '首日无前日基准')
+            elif record['gap_meta']['is_anomalous_gap'] or not record['gap_meta'].get('calendar_verified'):
+                record['daily_nav_change'] = None
+                record['metric_null_reasons']['daily_nav_change'] = reason('NON_CONSECUTIVE_WEEKDAY_GAP', '间隔包含工作日，可能休市或缺少记录')
+            elif curr_nav is not None and curr_nav > 0 and prev_nav is not None and prev_nav > 0:
+                record['daily_nav_change'] = number((curr_nav / prev_nav) - Decimal(1), 6)
+            else:
+                record['daily_nav_change'] = None
+                record['metric_null_reasons']['daily_nav_change'] = reason('VALUE_UNAVAILABLE', '暂无可靠数据')
+            finality = details.get('finality') if isinstance(details.get('finality'), dict) else {}
+            record['finality_status'] = finality.get('status', 'unknown')
             record['has_holdings_snapshot'] = record['date'] in snapshots
             previous = record['date']
+            previous_record = record
         return records
 
     def _reference(self, record, source=True):
         if not record:
             return None
-        candidates = [((record['details'].get('finality') or {}).get('valuation_as_of'), BEIJING)]
+        finality = record['details'].get('finality') if isinstance(record['details'].get('finality'), dict) else {}
+        candidates = [(finality.get('valuation_as_of'), BEIJING)]
         if source:
             candidates.append((record.get('source_updated_at'), BEIJING))
         candidates.append((record.get('updated_at_utc'), None))
@@ -282,17 +329,41 @@ class WebRepository:
     def _holdings(self, c, account, as_of=None):
         latest = self._snapshots(c, account)['latest_as_of']
         chosen = as_of or latest
-        rows = objects(c, '''SELECT s.*,h.asset_type,h.asset_class,h.industry FROM holdings_snapshot s
+        rows = objects(c, '''SELECT s.*,h.asset_type,h.asset_class,h.industry,h.data_source,
+            h.record_id AS holding_record_id,h.row_version AS holding_row_version,h.quantity AS live_quantity
+            FROM holdings_snapshot s
             LEFT JOIN holdings h ON h.account=s.account AND h.broker=s.broker AND h.asset_id=s.asset_id
             WHERE s.account=? AND s.as_of=?''', (account, chosen)) if chosen else []
         if as_of and not rows:
             raise ReadError('SNAPSHOT_NOT_FOUND')
-        nav = next((r for r in self._navs(c, account) if r['date'] == chosen), None)
+        navs = self._navs(c, account)
+        latest_nav_date = navs[-1]['date'] if navs else None
+        nav = next((r for r in navs if r['date'] == chosen), None)
         total = dec(nav['total_value']) if nav else None
         priced = sum((dec(r['market_value_cny']) for r in rows if dec(r['market_value_cny']) is not None), ZERO)
         unpriced = sum(dec(r['market_value_cny']) is None for r in rows)
         denominator = total if total is not None and total > 0 else priced if not unpriced and priced > 0 else None
+        # Recover historical asset_type from holding_audit_log for deleted snapshot rows (e.g. non-'-MMF' MMFs)
+        deleted_types = {}
+        if any(r.get('asset_type') is None for r in rows):
+            try:
+                for audit in objects(
+                    c,
+                    "SELECT before_json, after_json FROM holding_audit_log WHERE account=? AND entity_type='holding' ORDER BY created_at_utc ASC",
+                    (account,),
+                ):
+                    for raw_j in (audit.get('before_json'), audit.get('after_json')):
+                        parsed = detail_json(raw_j)
+                        if parsed and parsed.get('asset_id') and parsed.get('asset_type'):
+                            k = (str(parsed.get('broker') or ''), str(parsed['asset_id']).strip().upper())
+                            deleted_types[k] = parsed['asset_type']
+            except sqlite3.Error:
+                pass
         for row in rows:
+            if row.get('asset_type') is None:
+                inferred_hist = deleted_types.get((str(row.get('broker') or ''), str(row['asset_id']).strip().upper()))
+                if inferred_hist:
+                    row['asset_type'] = inferred_hist
             row['normalized_category'] = category(row)
             row['metadata_source'] = 'holdings_join' if row['asset_type'] else 'inferred'
             row['quantity_applicable'] = row['normalized_category'] not in ('cash', 'mmf', 'pending_asset')
@@ -304,15 +375,19 @@ class WebRepository:
         merged = []
         groups = defaultdict(list)
         for row in rows:
-            groups['CASH+MMF' if group_category(row) == 'cash_and_mmf' else row['asset_id'].upper()].append(row)
+            groups['CASH+MMF' if group_category(row) == 'cash_and_mmf' else row['asset_id'].strip().upper()].append(row)
         for asset, members in groups.items():
             valid = all(r['market_value_cny'] is not None for r in members)
             value = sum((dec(r['market_value_cny']) for r in members), ZERO) if valid else None
             cash = asset == 'CASH+MMF'
             currencies = {r['currency'] for r in members}
+            classes = {r['asset_class'] for r in members if r.get('asset_class')}
+            sources = {r['data_source'] for r in members if r.get('data_source')}
             quantity_applicable = not cash and members[0]['normalized_category'] != 'pending_asset' and len(currencies) == 1
-            merged.append({'asset_id': asset, 'asset_name': '现金及货基（合并）' if cash else members[0]['asset_name'],
+            merged.append({'asset_id': asset, 'asset_name': '现金及货基' if cash else members[0]['asset_name'],
                            'normalized_category': 'cash_and_mmf' if cash else members[0]['normalized_category'],
+                           'asset_class': next(iter(classes)) if len(classes) == 1 else ('现金' if cash else None),
+                           'data_source': next(iter(sources)) if len(sources) == 1 else ('mixed' if len(sources) > 1 else None),
                            'brokers': sorted({r['broker'] for r in members}), 'broker_display': '多券商汇总',
                            'quantity': number(sum((dec(r['quantity']) for r in members), ZERO)) if quantity_applicable else None,
                            'quantity_applicable': quantity_applicable,
@@ -325,6 +400,7 @@ class WebRepository:
             return (r['market_value_cny'] is None, -(dec(r['market_value_cny']) or ZERO), r['asset_id'])
         post = self._post_update(c, account, self._reference(nav, False))
         return {'success': True, 'account': account, 'as_of': chosen, 'latest_as_of': latest,
+                'latest_nav_date': latest_nav_date,
                 'is_latest_snapshot': chosen is not None and chosen == latest,
                 'snapshot_valuation_as_of_bj': beijing(self._reference(nav)), 'nav_total_value': number(total),
                 'snapshot_priced_total_cny': number(priced) if rows else None,
@@ -347,8 +423,145 @@ class WebRepository:
                                'market_value_cny': number(value), 'weight': number(value/total, 6) if value is not None and total and total > 0 else None,
                                'unpriced_count': unpriced})
             return result
+        # Top 10: exclude cash, MMF, and in-transit assets FIRST, then rank cross-broker merged
+        # investment holdings descending by market value (denominator = total net assets).
+        excluded_top10 = {'cash', 'mmf', 'cash_and_mmf', 'pending_asset'}
+        priced_merged = [
+            r for r in holdings['merged_rows']
+            if r.get('market_value_cny') is not None
+            and r.get('normalized_category') not in excluded_top10
+            and str(r.get('asset_id') or '').upper() not in {'CASH+MMF', 'CNY-FUTU-PENDING'}
+        ]
+        priced_merged.sort(key=lambda r: (-dec(r['market_value_cny']), r['asset_id']))
+        top_holdings = [
+            {
+                'asset_id': r['asset_id'],
+                'asset_name': r['asset_name'],
+                'normalized_category': r['normalized_category'],
+                'asset_class': r.get('asset_class'),
+                'brokers': r.get('brokers') or [],
+                'market_value_cny': r['market_value_cny'],
+                'weight': number(dec(r['market_value_cny']) / total, 6) if total and total > 0 else None,
+            }
+            for r in priced_merged[:10]
+        ]
         return {'source': 'holdings_snapshot', 'as_of': holdings['as_of'], 'unsplit_non_cash': False,
-                'total_value': number(total), 'by_category': grouped(group_category), 'by_broker': grouped(lambda r: r['broker'])}
+                'total_value': number(total), 'by_category': grouped(group_category),
+                'by_broker': grouped(lambda r: r['broker']), 'top_holdings': top_holdings}
+
+    def _fx_confirmations_by_record(self):
+        result = {}
+        try:
+            with readonly(self.settings.operation_state_db_path) as op_c:
+                rows = objects(
+                    op_c,
+                    'SELECT record_id, exchange_rate, exchange_rate_date, exchange_rate_source, '
+                    'exchange_rate_evidence_type, confirmation_json, confirmed_at '
+                    'FROM cash_flow_fx_confirmations ORDER BY confirmed_at ASC, rowid ASC',
+                )
+            for row in rows:
+                meta = detail_json(row.get('confirmation_json')) or {}
+                result[row['record_id']] = {
+                    'exchange_rate': row.get('exchange_rate'),
+                    'fx_source': row.get('exchange_rate_source'),
+                    'fx_evidence_type': row.get('exchange_rate_evidence_type'),
+                    'fx_quote_date': meta.get('quote_date') or row.get('exchange_rate_date'),
+                    'fx_flow_date': meta.get('flow_date'),
+                    'fx_fetched_at': meta.get('fetched_at') or row.get('confirmed_at'),
+                    'fx_used_prior_quote_date': bool(meta.get('used_prior_quote_date', False)),
+                }
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            pass
+        return result
+
+    def _nav_blockers(self, c, account):
+        pending_fx_rows = objects(
+            c,
+            'SELECT record_id FROM cash_flow WHERE account=? AND (flow_type IS NULL OR exchange_rate IS NULL OR cny_amount IS NULL)',
+            (account,),
+        )
+        pending_fx_ids = {r['record_id'] for r in pending_fx_rows}
+        pending_fx_count = len(pending_fx_ids)
+        # Also detect completed foreign-currency rows missing or mismatched with FX confirmation
+        fx_gap_count = 0
+        foreign_completed = objects(
+            c,
+            "SELECT record_id, flow_date, exchange_rate FROM cash_flow WHERE account=? AND UPPER(currency) != 'CNY' AND flow_type IS NOT NULL AND exchange_rate IS NOT NULL AND cny_amount IS NOT NULL",
+            (account,),
+        )
+        if foreign_completed:
+            fx_meta_map = self._fx_confirmations_by_record()
+            for frow in foreign_completed:
+                meta = fx_meta_map.get(frow['record_id'])
+                if not meta:
+                    fx_gap_count += 1
+                    continue
+                rate_ok = meta.get('exchange_rate') is not None and dec(meta.get('exchange_rate')) == dec(frow['exchange_rate'])
+                date_ok = (
+                    meta.get('fx_flow_date') == frow['flow_date']
+                    or (meta.get('fx_flow_date') is None and meta.get('fx_quote_date') == frow['flow_date'])
+                )
+                if not (rate_ok and date_ok):
+                    fx_gap_count += 1
+        pending_effect_count = 0
+        effects_available = False
+        today_bj_iso = datetime.now(BEIJING).date().isoformat()
+        try:
+            with readonly(self.settings.effects_db_path) as effects_c:
+                latest_by_key = {}
+                prev_applied_account = {}
+                for row in objects(
+                    effects_c,
+                    'SELECT effect_kind, record_id, account, state, source_json, targets_json, version '
+                    'FROM cash_flow_effects ORDER BY version ASC',
+                ):
+                    key = (row['effect_kind'], row['record_id'])
+                    src = detail_json(row.get('source_json')) or {}
+                    if row['state'] in {'applied', 'record_only'}:
+                        prev_acct = str(src.get('account') or row.get('account') or '')
+                        if prev_acct:
+                            prev_applied_account[key] = prev_acct
+                    latest_by_key[key] = (row, src)
+                for key, (row, src) in latest_by_key.items():
+                    st = str(row.get('state') or '')
+                    if st in {'applied', 'record_only'} or st.startswith('superseded'):
+                        continue
+                    touched = {str(row.get('account') or ''), str(src.get('account') or '')}
+                    if key in prev_applied_account:
+                        touched.add(prev_applied_account[key])
+                    raw_targets = row.get('targets_json')
+                    if raw_targets:
+                        try:
+                            parsed_targets = json.loads(raw_targets)
+                            if isinstance(parsed_targets, list):
+                                for t in parsed_targets:
+                                    if isinstance(t, dict) and t.get('account'):
+                                        touched.add(str(t['account']))
+                        except (ValueError, TypeError):
+                            pass
+                    if account not in touched:
+                        continue
+                    # Future-dated scheduled effects do not block today's NAV
+                    flow_date_str = str(src.get('flow_date') or '')[:10]
+                    if st == 'scheduled' and len(flow_date_str) == 10 and flow_date_str > today_bj_iso:
+                        continue
+                    # Do NOT double-count a pending_fx record that scan() also marked blocked
+                    if row['effect_kind'] == 'cash_flow' and row['record_id'] in pending_fx_ids and st == 'blocked':
+                        continue
+                    pending_effect_count += 1
+                effects_available = True
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            effects_available = False
+        total = pending_fx_count + fx_gap_count + pending_effect_count
+        return {
+            'account': account,
+            'pending_fx_count': pending_fx_count,
+            'fx_gap_count': fx_gap_count,
+            'pending_effect_count': pending_effect_count,
+            'total_blocker_count': total,
+            'nav_paused': total > 0,
+            'effects_available': effects_available,
+        }
 
     def _overview(self, c, account):
         records = self._navs(c, account)
@@ -356,15 +569,20 @@ class WebRepository:
         meta = self._meta(c, account)
         sync = self._sync(c, account)
         reference = self._reference(latest)
+        latest_finality = (
+            latest['details'].get('finality')
+            if latest and isinstance(latest['details'].get('finality'), dict)
+            else {}
+        )
         context = {'nav_date': latest['date'] if latest else None, 'valuation_as_of_utc': timestamp(reference),
                    'valuation_as_of_bj': beijing(reference), 'finality_status': latest['finality_status'] if latest else None,
-                   'run_id': (latest['details'].get('finality') or {}).get('run_id') if latest else None,
-                   'writer': (latest['details'].get('finality') or {}).get('writer') if latest else None, **sync}
+                   'run_id': latest_finality.get('run_id') if latest else None,
+                   'writer': latest_finality.get('writer') if latest else None, **sync}
         allocation = None
         projected = None
         if latest:
             details = detail_json(latest.get('details_json'))
-            projected = {key: latest[key] for key in ['date', *NAV_FIELDS]}
+            projected = {key: latest[key] for key in ['date', *NAV_FIELDS, 'daily_nav_change']}
             reasons = latest['metric_null_reasons']
             valid = [r for r in records if dec(r['nav']) is not None and dec(r['nav']) > 0]
             start = meta['start_year']
@@ -384,13 +602,25 @@ class WebRepository:
             if projected['cumulative_appreciation'] is None:
                 reasons['cumulative_appreciation'] = reason('MISSING_INITIAL_VALUE_ANCHOR')
             snapshots = self._snapshots(c, account)['snapshots']
+            total_val = dec(latest['total_value'])
             if any(r['as_of'] == latest['date'] for r in snapshots):
-                allocation = self._allocation(self._holdings(c, account, latest['date']), dec(latest['total_value']))
+                allocation = self._allocation(self._holdings(c, account, latest['date']), total_val)
                 for field, kind in (('option_net_value', 'option'), ('pending_asset_value', 'pending_asset')):
                     matches = [r['market_value_cny'] for r in allocation['by_category'] if r['category'] == kind]
                     projected[field] = matches[0] if matches else '0.00'
+                # Unconditionally align KPI cash_value / cash_weight with by_category[cash_and_mmf]
+                cash_cat = next((r for r in allocation['by_category'] if r['category'] == 'cash_and_mmf'), None)
+                if cash_cat is not None:
+                    projected['cash_value'] = cash_cat['market_value_cny']
+                    projected['cash_weight'] = cash_cat['weight']
+                else:
+                    projected['cash_value'] = '0.00'
+                    projected['cash_weight'] = '0.000000' if total_val and total_val > 0 else None
+                pend_cat = next((r for r in allocation['by_category'] if r['category'] == 'pending_asset'), None)
+                projected['pending_asset_weight'] = pend_cat['weight'] if pend_cat is not None else ('0.000000' if total_val and total_val > 0 else None)
             else:
-                options = (details or {}).get('options') or {}
+                raw_opts = (details or {}).get('options')
+                options = raw_opts if isinstance(raw_opts, dict) else {}
                 option = dec(options.get('net_value_cny_exact', options.get('net_value_cny', '0.00'))) if details is not None else None
                 pending = dec(details.get('pending_asset_value_cny_exact', details.get('pending_asset_value_cny', '0.00'))) if details is not None else None
                 projected.update(option_net_value=number(option), pending_asset_value=number(pending))
@@ -403,9 +633,12 @@ class WebRepository:
                                   fund=fund, option=option, pending_asset=pending)
                 else:
                     values['non_cash_other'] = stock
-                total = dec(latest['total_value'])
+                total = total_val
+                projected['cash_value'] = number(cash)
+                projected['cash_weight'] = number(cash / total, 6) if cash is not None and total and total > 0 else None
+                projected['pending_asset_weight'] = number(pending / total, 6) if pending is not None and total and total > 0 else None
                 allocation = {'source': 'nav_history', 'as_of': latest['date'], 'total_value': number(total),
-                              'unsplit_non_cash': not split, 'by_broker': [], 'by_category': [
+                              'unsplit_non_cash': not split, 'by_broker': [], 'top_holdings': [], 'by_category': [
                                   {'category': k, 'label': LABELS[k], 'market_value_cny': number(v),
                                    'weight': number(v/total, 6) if v is not None and total and total > 0 else None,
                                    'unpriced_count': 0} for k, v in values.items()]}
@@ -418,7 +651,8 @@ class WebRepository:
                 'gap_meta': latest['gap_meta'] if latest else None,
                 'metric_null_reasons': latest['metric_null_reasons'] if latest else {},
                 'allocation_breakdown': allocation, 'post_snapshot_holdings_update': post,
-                'holdings_changed_after_snapshot': post['detected'], 'quality_summary': self._quality_summary(c, account)}
+                'holdings_changed_after_snapshot': post['detected'], 'quality_summary': self._quality_summary(c, account),
+                'nav_blockers': self._nav_blockers(c, account)}
 
     def _nav_history(self, c, account, range='ytd', include_full_table=True):
         records = self._navs(c, account)
@@ -433,9 +667,9 @@ class WebRepository:
         anchor = anchors[-1] if anchors else valid[0] if valid else None
         series = []
         for r in selected:
-            series.append({k: r[k] for k in ('date', 'nav', 'total_value', 'pnl', 'cash_flow')} | r['gap_meta'] | {
+            series.append({k: r[k] for k in ('date', 'nav', 'total_value', 'pnl', 'cash_flow', 'daily_nav_change')} | r['gap_meta'] | {
                 'period_return_pct': number((dec(r['nav'])/dec(anchor['nav'])-1)*100, 4) if anchor and dec(r['nav']) is not None and (len(selected) > 1 or r['date'] > anchor['date']) else None})
-        fields = ['date', *NAV_FIELDS, 'finality_status', 'has_holdings_snapshot', 'gap_meta', 'metric_null_reasons']
+        fields = ['date', *NAV_FIELDS, 'daily_nav_change', 'finality_status', 'has_holdings_snapshot', 'gap_meta', 'metric_null_reasons']
         return {'success': True, 'composite_nav_supported': False, 'account': account,
                 'requested_range': range, 'effective_range': 'all' if fallback else range,
                 'range_fallback_reason': 'MISSING_PRIOR_YEAR_ANCHOR' if fallback else None,
@@ -445,16 +679,24 @@ class WebRepository:
     def _cash_flows(self, c, account, year=None, flow_type=None):
         rows = objects(c, 'SELECT * FROM cash_flow WHERE account=?', (account,))
         years = sorted({int(r['flow_date'][:4]) for r in rows}, reverse=True)
+        pending_fx_ids = {
+            r['record_id'] for r in rows
+            if any(r[k] is None for k in ('flow_type', 'exchange_rate', 'cny_amount'))
+        }
         effects = {}
+        versions_by_record = defaultdict(list)
         active = c.execute("SELECT status FROM accounts WHERE account_id=?", (account,)).fetchone()[0] == "active"
         available = False
         try:
             with readonly(self.settings.effects_db_path) as effects_c:
                 previous_by_record = {}
+                last_non_deleted_signed = {}
+                last_non_deleted_remark = {}
                 for effect in objects(effects_c, "SELECT * FROM cash_flow_effects WHERE account=? AND effect_kind='cash_flow' ORDER BY version ASC", (account,)):
                     source = {}
                     inputs = {'requires_external_action': False, 'requires_futu_posting': False, 'operation_legs': []}
                     valid_inputs = False
+                    previous = previous_by_record.get(effect['record_id'])
                     try:
                         raw_source = json.loads(effect.get('source_json') or '{}')
                         raw_confirmation = json.loads(effect.get('confirmation_json') or '{}')
@@ -462,22 +704,103 @@ class WebRepository:
                         effect['confirmation'] = raw_confirmation if isinstance(raw_confirmation, dict) else {}
                         if not isinstance(raw_source, dict) or not isinstance(raw_confirmation, dict):
                             raise ValueError('invalid effect source or confirmation')
-                        inputs = effect_inputs(effect, previous_by_record.get(effect['record_id']))
+                        inputs = effect_inputs(effect, previous)
                         valid_inputs = True
                     except (ValueError, TypeError):
                         pass
+                    versions_by_record[effect['record_id']].append(effect)
+                    outcome = effect_outcome(effect, previous=previous)
+                    is_deleted = bool(source.get('deleted', False))
+                    raw_remark = str(source.get('remark') or '').strip() or None
+                    signed_amount = None
+                    if not is_deleted:
+                        if dec(source.get('signed_amount')) is not None:
+                            signed_amount = number(source.get('signed_amount'))
+                            last_non_deleted_signed[effect['record_id']] = signed_amount
+                        if raw_remark is not None:
+                            last_non_deleted_remark[effect['record_id']] = raw_remark
+                        remark = raw_remark
+                    else:
+                        prev_source = (previous or {}).get('source') or {}
+                        prev_signed = dec(prev_source.get('signed_amount'))
+                        if prev_signed is not None and prev_signed != ZERO:
+                            signed_amount = number(prev_signed)
+                        else:
+                            for leg in inputs.get('operation_legs') or ():
+                                leg_delta = dec(leg.get('delta'))
+                                if leg_delta is not None and leg_delta != ZERO:
+                                    signed_amount = number(-leg_delta)
+                                    break
+                        if signed_amount is None:
+                            signed_amount = last_non_deleted_signed.get(effect['record_id'])
+                        remark = (
+                            raw_remark
+                            or (str(prev_source.get('remark') or '').strip() or None)
+                            or last_non_deleted_remark.get(effect['record_id'])
+                        )
+                    signed_dec = dec(signed_amount)
+                    effect_flow_type = (
+                        'DEPOSIT' if signed_dec is not None and signed_dec > ZERO
+                        else 'WITHDRAW' if signed_dec is not None and signed_dec < ZERO
+                        else None
+                    )
+                    display_amount = number(abs(signed_dec)) if signed_dec is not None else None
                     if valid_inputs and (effect['state'] == 'applied' or managed_futu_posting_terminal(effect)):
                         previous_by_record[effect['record_id']] = effect
-                    effects[effect['record_id']] = {**{k: effect[k] for k in ('record_id', 'effect_id', 'state', 'mode')},
-                        'broker': source.get('broker'), 'currency': source.get('currency'),
-                        'flow_date': source.get('flow_date'), 'deleted': source.get('deleted', False),
-                        **inputs, 'can_confirm_effect': active and valid_inputs and effect['state'] in {'pending', 'blocked', 'previewed', 'stale'}}
+                    is_pending_fx_blocked = (
+                        effect['record_id'] in pending_fx_ids and effect['state'] == 'blocked'
+                    )
+                    effects[effect['record_id']] = {
+                        **{k: effect[k] for k in ('record_id', 'effect_id', 'state', 'mode')},
+                        'account': account,
+                        'version': effect.get('version'),
+                        'target_source': effect.get('target_source'),
+                        **outcome,
+                        'updated_at_bj': beijing(effect.get('updated_at'), naive_tz=BEIJING),
+                        'broker': source.get('broker'),
+                        'currency': source.get('currency'),
+                        'flow_date': source.get('flow_date'),
+                        'deleted': is_deleted,
+                        'signed_amount': signed_amount,
+                        'flow_type': effect_flow_type,
+                        'display_amount': display_amount,
+                        'remark': remark,
+                        **inputs,
+                        'can_confirm_effect': (
+                            active
+                            and valid_inputs
+                            and not is_pending_fx_blocked
+                            and effect['state'] in {'pending', 'blocked', 'previewed', 'stale'}
+                        ),
+                    }
                 available = True
+                today_bj = datetime.now(BEIJING).date()
+                all_latest_values = list(effects.values())
+                for eff_item in all_latest_values:
+                    if eff_item.get('requires_futu_posting'):
+                        anomalies = detect_futu_posting_anomalies(
+                            {
+                                'account': account,
+                                'record_id': eff_item['record_id'],
+                                'broker': eff_item.get('broker'),
+                                'currency': eff_item.get('currency'),
+                                'flow_date': eff_item.get('flow_date'),
+                                'signed_amount': eff_item.get('signed_amount'),
+                            },
+                            all_latest_values,
+                            today=today_bj,
+                        )
+                        eff_item['futu_anomaly_reasons'] = anomalies
+                        eff_item['requires_futu_voucher'] = bool(anomalies)
+                    else:
+                        eff_item['futu_anomaly_reasons'] = []
+                        eff_item['requires_futu_voucher'] = False
         except (sqlite3.Error, OSError, ValueError, TypeError):
             effects = {}
+        fx_meta_map = self._fx_confirmations_by_record()
         items = []
         for row in sorted(rows, key=lambda r: (r['flow_date'], r['record_id']), reverse=True):
-            pending = any(row[k] is None for k in ('flow_type', 'exchange_rate', 'cny_amount'))
+            pending = row['record_id'] in pending_fx_ids
             if year is not None and int(row['flow_date'][:4]) != year:
                 continue
             if flow_type and (pending if flow_type == 'PENDING' else row['flow_type'] == flow_type) is False:
@@ -486,20 +809,77 @@ class WebRepository:
             item.update({k: number(row[k]) for k in ('amount', 'exchange_rate', 'cny_amount')})
             eff = effects.get(row['record_id'])
             blocked = 'ACCOUNT_ARCHIVED' if not active else ('EFFECT_APPLYING_IN_PROGRESS' if eff and eff['state'] in {'applying', 'compensation_pending'} else None)
+            rev_base = deletion_reversal_baseline(versions_by_record.get(row['record_id'], []))
+            if rev_base is not None:
+                rev_src = rev_base.get('source') or {}
+                rev_legs = cash_flow_operations({**rev_src, 'deleted': True, 'signed_amount': '0.00'}, rev_src)
+                delete_requires_reversal = any(
+                    holding_broker_scope(leg_src.get('broker')) != 'futu' and leg_delta != 0
+                    for leg_src, leg_delta in rev_legs
+                )
+            else:
+                delete_requires_reversal = False
+            is_cny = str(row.get('currency') or '').upper() == 'CNY'
+            raw_fx_meta = fx_meta_map.get(row['record_id']) or {}
+            if is_cny:
+                fx_source = 'cny_fixed'
+                fx_quote_date = None
+                fx_flow_date = row['flow_date']
+                fx_fetched_at = None
+                fx_used_prior = False
+                fx_evidence_type = None
+            elif pending:
+                fx_source = None
+                fx_quote_date = None
+                fx_flow_date = None
+                fx_fetched_at = None
+                fx_used_prior = False
+                fx_evidence_type = None
+            else:
+                rate_matches = (
+                    raw_fx_meta.get('exchange_rate') is None
+                    or dec(raw_fx_meta.get('exchange_rate')) == dec(row['exchange_rate'])
+                )
+                date_matches = (
+                    raw_fx_meta.get('fx_flow_date') is None
+                    or raw_fx_meta.get('fx_flow_date') == row['flow_date']
+                )
+                matched_meta = raw_fx_meta if (raw_fx_meta and rate_matches and date_matches) else {}
+                fx_source = matched_meta.get('fx_source')
+                fx_quote_date = matched_meta.get('fx_quote_date')
+                fx_flow_date = matched_meta.get('fx_flow_date')
+                fx_fetched_at = matched_meta.get('fx_fetched_at')
+                fx_used_prior = bool(matched_meta.get('fx_used_prior_quote_date', False))
+                fx_evidence_type = matched_meta.get('fx_evidence_type')
             item.update(is_pending_reconcile=pending, latest_effect=eff, updated_at_utc=row['updated_at_utc'],
                         can_modify=blocked is None, modify_blocked_reason=blocked,
-                        can_confirm_effect=bool(eff and eff['can_confirm_effect']))
+                        can_confirm_effect=bool(eff and eff['can_confirm_effect'] and not pending),
+                        delete_requires_reversal_choice=delete_requires_reversal,
+                        fx_source=fx_source,
+                        fx_quote_date=fx_quote_date,
+                        fx_flow_date=fx_flow_date,
+                        fx_fetched_at=fx_fetched_at,
+                        fx_used_prior_quote_date=fx_used_prior,
+                        fx_evidence_type=fx_evidence_type)
             item['metric_null_reasons'] = {k: reason('PENDING_RECONCILIATION') for k in ('exchange_rate', 'cny_amount') if item[k] is None}
             items.append(item)
         completed = [r for r in items if not r['is_pending_reconcile']]
         deposit = sum((dec(r['cny_amount']) for r in completed if r['flow_type'] == 'DEPOSIT'), ZERO)
         withdraw = sum((dec(r['cny_amount']) for r in completed if r['flow_type'] == 'WITHDRAW'), ZERO)
+        pending_effects = [
+            e for e in effects.values()
+            if e['state'] not in {'applied', 'record_only'}
+            and not e['state'].startswith('superseded')
+            and not (e['record_id'] in pending_fx_ids and e['state'] == 'blocked')
+        ]
+        nav_blockers = self._nav_blockers(c, account)
         return {'success': True, 'account': account, 'timezone': 'Asia/Shanghai', 'available_years': years,
                 'effects_available': available, 'summary_scope': 'filtered' if year or flow_type else 'all',
                 'summary': {'completed_count': len(completed), 'pending_reconcile_count': len(items)-len(completed),
                             'total_deposit_cny': number(deposit), 'total_withdraw_cny': number(withdraw), 'net_cny': number(deposit+withdraw)},
                 'known_brokers': sorted({r['broker'] for r in rows if r['broker']} | {r['broker'] for r in objects(c, 'SELECT broker FROM holdings WHERE account=?', (account,)) if r['broker']}),
-                'pending_effects': [e for e in effects.values() if e['state'] not in {'applied', 'record_only'} and not e['state'].startswith('superseded')],
+                'pending_effects': pending_effects,
+                'nav_blockers': nav_blockers,
                 'items': items}
 
     def _quality_summary(self, c, account):

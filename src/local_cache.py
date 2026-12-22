@@ -18,7 +18,7 @@ from .models import AssetType, PriceCache, DATETIME_FORMAT
 
 
 def _cache_file(name: str) -> Path:
-    return config.get_data_dir() / name
+    return config.peek_data_dir() / name
 
 
 # 默认缓存文件路径

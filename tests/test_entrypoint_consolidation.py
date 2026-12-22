@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
+from scripts import mino
 from scripts import nav_history_repair
-from scripts import pm
 from scripts.migrate_schema import parse_docs_schema, run_schema_check, schema_expectations
 from src.feishu.contracts import TABLE_CONTRACTS
 
@@ -120,11 +120,11 @@ def test_nav_history_repair_rejects_conflicting_write_flags():
     assert exc.value.code == 2
 
 
-def test_pm_cash_flow_reconcile_apply_requires_confirm():
-    with pytest.raises(SystemExit) as exc:
-        pm.main(["cash-flow", "reconcile", "--apply"])
-
-    assert "requires --confirm" in str(exc.value)
+def test_mino_cash_flow_reconcile_apply_requires_confirm(capsys):
+    rc = mino.main(["admin", "audit", "cash-flow", "reconcile", "--apply", "--json"])
+    assert rc != 0
+    out = capsys.readouterr().out
+    assert "requires --confirm" in out or "CONFIRMATION_REQUIRED" in out
 
 
 def test_schema_expectations_are_available_from_migrate_schema():

@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_sqlite_storage_contract import _make_sqlite_storage
-from test_futu_sync_evidence import _Provider, _fx
+from tests.test_sqlite_storage_contract import _make_sqlite_storage
+from tests.test_futu_sync_evidence import _Provider, _fx
 from src.app.futu_balance_sync_service import FutuBalanceSyncService, FutuPortfolioSnapshot, FutuOpenApiBalanceProvider
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore, futu_holdings_digest
 from src.app.futu_sync_reconciler import FutuSyncReconciler
@@ -19,7 +19,7 @@ def _setup(tmp_path, *, kind='DRVT', market='HK', cost=None, activity=None, back
     if backend == 'sqlite':
         storage = _make_sqlite_storage(tmp_path)
     else:
-        from test_shadow_cost_precision_regression import MemoryFeishu
+        from tests.test_shadow_cost_precision_regression import MemoryFeishu
         from src.feishu_storage import FeishuStorage
         storage = FeishuStorage(client=MemoryFeishu())
     currency = 'HKD' if market == 'HK' else 'USD'
@@ -548,9 +548,9 @@ def test_cash_transaction_failure_keeps_committed_positions_and_warning(tmp_path
 
 def test_cli_http_lynx_and_receipt_do_not_export_private_cost_decisions(tmp_path,monkeypatch,capsys):
     from argparse import Namespace
-    from scripts import pm
+    from src.cli import admin_ops as pm
     from src.service.http import create_app
-    from test_service_http import _client
+    from tests.test_service_http import _client
     from src.service.lynx_http import _lossless_futu_sync_payload, _snapshot_sqlite_futu_decimal_rows
     from src.app.futu_sync_receipt_service import FutuSyncReceiptService
     storage,service,source,store=_setup(tmp_path)
@@ -595,7 +595,7 @@ def test_changed_baseline_stops_before_write_and_keeps_private_decision(tmp_path
 def _r2_quality_source(tmp_path,monkeypatch,service,snapshot):
     from dataclasses import replace
     from src import config
-    from test_pm_quality import _configure,_receipt
+    from tests.test_pm_quality import _configure,_receipt
     monkeypatch.setattr(config,'_cached_config',None)
     _configure(monkeypatch,tmp_path)
     metadata=_receipt()['source_metadata']

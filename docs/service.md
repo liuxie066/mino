@@ -9,7 +9,7 @@ older Python/Skill callers.
 ## Run
 
 ```bash
-pm config doctor --json
+mino admin config doctor --json
 python scripts/service.py start
 python scripts/service.py status
 python scripts/service.py stop
@@ -20,7 +20,7 @@ Default URL: `http://127.0.0.1:8765`.
 
 ## Local holdings change observation
 
-`pm holdings changes init/scan/status` are local workflow commands and add no
+`mino admin audit holdings changes init/scan/status` are local workflow commands and add no
 public HTTP/OM contract. Observation uses a strict fresh Agent read, a shared
 target lock and OperationStateStore for baselines/cases/receipts. Both listener
 entrypoints can run its opt-in worker; HTTP API startup does not enable it.
@@ -33,8 +33,8 @@ The read-only capital facts endpoint exposes deterministic MTD/YTD inputs for
 same-host consumers such as options-monitor:
 
 ```bash
-curl 'http://127.0.0.1:8765/analysis/capital-facts?account=lx&period=mtd&as_of_month=2026-06'
-curl 'http://127.0.0.1:8765/analysis/capital-facts?account=lx&period=ytd&as_of_month=2026-06'
+curl 'http://127.0.0.1:8765/analysis/capital-facts?account=demo&period=mtd&as_of_month=2026-06'
+curl 'http://127.0.0.1:8765/analysis/capital-facts?account=demo&period=ytd&as_of_month=2026-06'
 ```
 
 `as_of_month` is required. MTD uses the last NAV in the previous calendar month
@@ -75,7 +75,7 @@ systemd unit:
 
 ```bash
 sudo scripts/install.sh --apply --enable-api-service
-systemctl status portfolio-management-api.service
+systemctl status mino-api.service
 ```
 
 The generated unit runs `scripts/serve.py --host 127.0.0.1 --port 8765`, restarts
@@ -84,18 +84,18 @@ on failure, and is independent from the NAV/Futu timers. It never adds
 options-monitor Copilot reader. When enabling the optional Lynx API on Linux,
 pass `--enable-lynx-api` to `scripts/install_linux.py` (or configure
 `service.lynx_api.enabled: true` in `config.yaml`) so the unit loads encrypted
-credential `pm-lynx-api-token` (plus optional rotation/read credentials).
+credential `mino-lynx-api-token` (plus optional rotation/read credentials).
 
 Config keys:
 
-- `service.host` / `PORTFOLIO_SERVICE_HOST`
-- `service.port` / `PORTFOLIO_SERVICE_PORT`
-- `service.url` / `PORTFOLIO_SERVICE_URL`
-- `service.backup_quiesce.enabled` / `PM_BACKUP_ONLINE_QUIESCE_ENABLED`
-- `service.lynx_api.enabled` / `PM_LYNX_API_ENABLED`
-- `service.lynx_api.bind_host` / `PM_LYNX_API_BIND_HOST`
-- `service.lynx_api.bind_port` / `PM_LYNX_API_BIND_PORT`
-- `service.lynx_api.allowed_cidrs` / `PM_LYNX_API_ALLOWED_CIDRS` (default: `127.0.0.1/32`, `::1/128`, `100.64.0.0/10`)
+- `service.host` / `MINO_SERVICE_HOST`
+- `service.port` / `MINO_SERVICE_PORT`
+- `service.url` / `MINO_SERVICE_URL`
+- `service.backup_quiesce.enabled` / `MINO_BACKUP_ONLINE_QUIESCE_ENABLED`
+- `service.lynx_api.enabled` / `MINO_LYNX_API_ENABLED`
+- `service.lynx_api.bind_host` / `MINO_LYNX_API_BIND_HOST`
+- `service.lynx_api.bind_port` / `MINO_LYNX_API_BIND_PORT`
+- `service.lynx_api.allowed_cidrs` / `MINO_LYNX_API_ALLOWED_CIDRS` (default: `127.0.0.1/32`, `::1/128`, `100.64.0.0/10`)
 
 ## Lynx API (`/api/lynx/v1/*`)
 
@@ -110,9 +110,9 @@ The Lynx contract is versioned separately from OM V1:
   `Cache-Control: no-store`.
 - Authentication: CIDR allowlist check (`403 REMOTE_CIDR_DENIED`) followed by
   constant-time (`hmac.compare_digest`) Bearer token validation via systemd
-  encrypted credentials (`pm-lynx-api-token`, optional
-  `pm-lynx-api-secondary-token`, `pm-lynx-api-read-token`,
-  `pm-lynx-api-read-secondary-token`) or macOS Keychain.
+  encrypted credentials (`mino-lynx-api-token`, optional
+  `mino-lynx-api-secondary-token`, `mino-lynx-api-read-token`,
+  `mino-lynx-api-read-secondary-token`) or macOS Keychain.
 
 Route categories and side-effect boundaries:
 
@@ -177,7 +177,7 @@ Route categories and side-effect boundaries:
 ## Online Backup Quiesce Barrier (`/internal/backup-quiesce/*`)
 
 Loopback-only internal coordination endpoints used by
-`pm storage backup --mode consistent-recovery --quiesce-mode online` when
+`mino admin storage backup --mode consistent-recovery --quiesce-mode online` when
 `service.backup_quiesce.enabled: true`:
 
 - `GET /internal/backup-quiesce/status`
@@ -187,7 +187,7 @@ Loopback-only internal coordination endpoints used by
 - `POST /internal/backup-quiesce/release`
 
 While the online quiesce lease is active, `backup_consistent_recovery` acquires
-`${PM_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` across all writers before
+`${MINO_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` across all writers before
 taking same-point SQLite online backups and evidence copies.
 
 ## Read Endpoints
@@ -199,7 +199,7 @@ taking same-point SQLite online backups and evidence copies.
 - `GET /cash?account=alice`
 - `GET /nav?account=alice&days=30`
 - `GET /distribution?account=alice`
-- `GET /distribution?accounts=lx,sy&group_cash=true` merges rows with the same asset code and collapses cash/MMF into one `现金及等价物` row; `group_cash=true` implies asset-level distribution.
+- `GET /distribution?accounts=acct-a,acct-b&group_cash=true` merges rows with the same asset code and collapses cash/MMF into one `现金及等价物` row; `group_cash=true` implies asset-level distribution.
 - `GET /report/full?account=alice&price_timeout=30`
 - `GET /report/{daily|monthly|yearly}?account=alice&price_timeout=30`
 - `POST /analysis/valuation-evidence` is a bounded query body for one multi-account valuation snapshot. It accepts `accounts`, optional `supplemental_codes`, `price_timeout`, and `holdings_scope`; returns holdings plus native/CNY quote and explicit FX provenance as `portfolio.valuation_evidence.v1`.
@@ -233,7 +233,7 @@ clean local quote, FX, or holdings-index caches:
 ```bash
 curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
   -H 'Content-Type: application/json' \
-  -d '{"accounts":["lx","sy"],"holdings_scope":"non_futu","price_timeout":30}'
+  -d '{"accounts":["acct-a","acct-b"],"holdings_scope":"non_futu","price_timeout":30}'
 ```
 
 ## Write Endpoints
@@ -282,7 +282,7 @@ Request:
 
 ```json
 {
-  "account": "lx",
+  "account": "demo",
   "dry_run": true,
   "confirm": false,
   "allow_empty_stock_snapshot": false
@@ -306,7 +306,7 @@ return `receipt.status=skipped`. Delivery failure is reported as
 `receipt.status=failed` without changing the holdings sync `success` value.
 The canonical receipt identity is `feishu.agent.app_id` plus
 `feishu.agent.open_id`; Linux services receive its App Secret only from the
-`pm-feishu-agent-app-secret` systemd credential. The same Agent identity owns
+`mino-feishu-agent-app-secret` systemd credential. The same Agent identity owns
 all Base reads/writes. `feishu.listener.*` is reserved for holdings/cash-flow
 subscription and long-connection ingress and never supplies receipt or Base
 worker authority. Old `feishu.bitable.*`, `feishu.conversation.*`,
@@ -317,7 +317,7 @@ Every full holdings sync is serialized per account from the Futu snapshot read
 through sync-evidence persistence. Receipt delivery happens after that lock is
 released.
 
-Run this endpoint or `pm futu sync` before `daily-nav-job`. Keeping the commands independent ensures holdings still refresh when NAV recording skips an existing date. Production ordering is owned by `scripts/portfolio_scheduled_job.sh`, not by `DailyNavJobService`.
+Run this endpoint or `mino admin audit futu sync` before `daily-nav-job`. Keeping the commands independent ensures holdings still refresh when NAV recording skips an existing date. Production ordering is owned by `scripts/mino_scheduled_job.sh`, not by `DailyNavJobService`.
 
 ## NAV Record
 
@@ -472,7 +472,7 @@ requires an infrastructure-level constraint.
 
 ## Client Rules
 
-- `scripts/pm.py` should prefer the local service and fall back to
+- `scripts/mino.py` should prefer the local service and fall back to
   `PortfolioService` directly.
 - `scripts/publish_daily_report.py` should prefer
   `PortfolioServiceClient.daily_report_bundle()` and fall back to the
@@ -482,8 +482,11 @@ requires an infrastructure-level constraint.
 
 ### Daily NAV business scope
 
-`nav.accounts` (default `[lx, sy]`) applies to CLI, HTTP `/daily-nav-job`, direct
-service jobs and valuation replay. An explicit out-of-scope selection returns
+`nav.accounts` must be explicitly configured as a non-empty account list (legacy
+implicit defaults are no longer assumed) and applies to CLI, HTTP `/daily-nav-job`,
+direct service jobs and valuation replay. `futu.profiles` is configured separately
+for broker-synced accounts; manual-only accounts may configure `nav.accounts` with
+`futu.profiles: {}`. An explicit out-of-scope selection returns
 `NAV_ACCOUNT_SCOPE_REJECTED` at the receipt-facing service boundary (the internal
 job raises `ValueError`) before synchronization, writes or notifications. The
 `include_disabled_accounts` flag only affects registered disabled accounts within
@@ -514,8 +517,8 @@ from current holdings is explicitly marked as inferred; it is not reconstructed.
 
 The account list, overview and holdings include the recorded online/manual
 sync timestamps in UTC and Beijing time. `sync_status.futu_refresh` optionally
-reads `PM_OPERATION_STATE_DB_PATH` (default
-`${PM_DATA_DIR}/pm_operation_state.sqlite3`). Pending/running entries produce
+reads `MINO_OPERATION_STATE_DB_PATH` (default
+`${MINO_DATA_DIR}/mino_operation_state.sqlite3`). Pending/running entries produce
 `syncing` (including the first running attempt), unresolved failures/retries
 produce `error`, and completed failures are ignored. A pending attempt after a
 previous claim is a retry; a running attempt is a retry only after the first
@@ -542,7 +545,7 @@ stopped along with all other live database readers.
 
 Mino keeps every business GET on short-lived SQLite `mode=ro` connections, even while
 8765 is unavailable or backup quiesce is active. `web.api_base_url` (environment:
-`PM_WEB_API_BASE_URL`, default `http://127.0.0.1:8765`) must specify a numeric
+`MINO_WEB_API_BASE_URL`, default `http://127.0.0.1:8765`) must specify a numeric
 loopback HTTP address with an explicit port different from the Web port. The
 stdlib transport ignores environment proxies, never follows redirects and uses
 3-second connect / 15-second socket timeouts.
@@ -582,7 +585,7 @@ NAV rather than backend-unavailable errors. Imported cash-flow edits preserve a
 nonempty source (missing sources become `manual`) consistently in storage and FX
 fingerprints. Unchanged FX evidence is reused; changed evidence is re-signed with
 full operator context. Successfully deleting a never-discovered row requires no
-delete effect. Linux installation validates `PM_WEB_API_BASE_URL` from its target
+delete effect. Linux installation validates `MINO_WEB_API_BASE_URL` from its target
 environment file; a YAML null value uses the default, while an explicitly empty
 environment override fails closed.
 
@@ -609,3 +612,15 @@ environment override fails closed.
 股票、基金、货基、债券、其他及加密资产数量不得为负；现金保留现有负余额规则，
 期权保留负整数卖方持仓。资产区域下拉限定为中国资产、美国资产、港股资产、现金、另类资产，
 或未设置；历史旧区域值编辑其他字段时保留，可主动选择有效值替换。
+
+V8 Web writes also expose `POST /api/accounts/{account}/cash-flows/{record_id}/delete-preview`
+and `POST /api/accounts/{account}/cash-flows/reconcile-fx`, forwarded to the matching
+internal routes. The six-field cash-flow form resolves historical FX automatically;
+a missing quote keeps the original currency and null rate/CNY amount, blocks only
+the affected account's official NAV, and preserves quote date/source evidence when
+backfilled. SQLite `mino admin audit cash-flow effects scan` retries pending FX
+for the selected account before its single effects scan.
+
+Web read-only views retain degraded availability when a legacy operation database
+has not been migrated; migrate first with `mino admin migrate-legacy --apply --confirm`.
+CLI/API writes fail closed rather than silently creating a separate operation database.

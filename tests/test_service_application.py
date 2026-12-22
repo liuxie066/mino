@@ -1766,7 +1766,9 @@ def test_portfolio_service_daily_nav_job_sends_one_receipt(monkeypatch, tmp_path
 def test_portfolio_service_nav_receipt_failure_does_not_change_job_success(
     monkeypatch,
     tmp_path,
+    nav_scope_config,
 ):
+    nav_scope_config(["lx", "sy"])
     class FakeDailyNavJobService:
         def __init__(self, **_kwargs):
             pass
@@ -1797,7 +1799,9 @@ def test_portfolio_service_nav_receipt_failure_does_not_change_job_success(
 def test_portfolio_service_converts_job_exception_and_sends_failure_receipt(
     monkeypatch,
     tmp_path,
+    nav_scope_config,
 ):
+    nav_scope_config(["lx", "sy"])
     sent = []
 
     class FailingDailyNavJobService:
@@ -1836,7 +1840,9 @@ def test_portfolio_service_converts_job_exception_and_sends_failure_receipt(
 def test_portfolio_service_does_not_resend_when_outbox_mark_is_unknown(
     monkeypatch,
     tmp_path,
+    nav_scope_config,
 ):
+    nav_scope_config(["lx", "sy"])
     sent = []
 
     class FakeDailyNavJobService:

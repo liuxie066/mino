@@ -1,14 +1,18 @@
 # Daily NAV date and read consistency
 
-Daily settlement scope is `nav.accounts`, default `[lx, sy]`. Explicit accounts
-outside that scope are refused before the job touches calendar, valuation or
-write/notification workflows; disabled-account overrides and valuation replay do
-not bypass scope. The normal and morning-resume scheduled entry points use
-`--accounts lx,sy`; both Futu syncs still run before normal NAV, and either sync
-failure blocks the complete NAV group. Resume retains the confirmed captures and
-does not resync. A default discovery result is intersected with the configured
-scope, and `complete_account_scope` distinguishes a subset from the full scope.
-HB history and independent historical maintenance remain available.
+Daily settlement scope is explicitly configured in `nav.accounts` (legacy
+implicit defaults are no longer assumed; omitted or empty `nav.accounts` fails
+closed). Explicit accounts outside that scope are refused before the job touches
+calendar, valuation or write/notification workflows; disabled-account overrides
+and valuation replay do not bypass scope. The normal and morning-resume
+scheduled entry points resolve `nav.accounts` and `futu.profiles` independently
+via `mino admin config scheduled-scope --shell-kv`; configured Futu syncs still
+run before normal NAV (skipped for manual-only deployments where `futu.profiles`
+is empty), and any sync failure blocks the complete NAV group. Resume retains
+the confirmed captures and does not resync. A default discovery result is
+intersected with the configured scope, and `complete_account_scope`
+distinguishes a subset from the full scope. Historical non-scheduled accounts
+and independent historical maintenance remain available.
 
 
 ## Goal, scope, and acceptance

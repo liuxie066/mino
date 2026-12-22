@@ -10,18 +10,18 @@ set -euo pipefail
 unset PYTHONPATH
 unset PYTHONHOME
 
-REPO_URL="${PORTFOLIO_REPO_URL:-https://github.com/liuxie066/portfolio-management.git}"
-REF="${PORTFOLIO_REF:-latest}"
+REPO_URL="${MINO_REPO_URL:-https://github.com/liuxie066/mino.git}"
+REF="${MINO_REF:-latest}"
 SOURCE=false
 RELEASE_TMP=""
-APP_DIR="${PORTFOLIO_APP_DIR:-}"
-CONFIG_DIR="${PORTFOLIO_CONFIG_DIR:-}"
-DATA_DIR="${PORTFOLIO_DATA_DIR:-}"
-REPORTS_DIR="${PORTFOLIO_REPORTS_DIR:-}"
-SYSTEMD_DIR="${PORTFOLIO_SYSTEMD_DIR:-/etc/systemd/system}"
-LAUNCHER="${PORTFOLIO_LAUNCHER:-}"
+APP_DIR="${MINO_APP_DIR:-}"
+CONFIG_DIR="${MINO_CONFIG_DIR:-}"
+DATA_DIR="${MINO_DATA_DIR:-}"
+REPORTS_DIR="${MINO_REPORTS_DIR:-}"
+SYSTEMD_DIR="${MINO_SYSTEMD_DIR:-/etc/systemd/system}"
+LAUNCHER="${MINO_LAUNCHER:-}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-RUN_USER="${SUDO_USER:-${USER:-portfolio}}"
+RUN_USER="${SUDO_USER:-${USER:-mino}}"
 APPLY=false
 ENABLE_TIMER=false
 ENABLE_WEB_SERVICE=false
@@ -31,7 +31,7 @@ ENABLE_HOLDINGS_EVENT_LISTENER=false
 OVERWRITE_CONFIG=false
 PIP_INDEX_URL_VALUE="${PIP_INDEX_URL:-}"
 WHEEL_DIR=""
-EXTRA_REQUIREMENTS=""
+EXTRA_REQUIREMENTS="${MINO_EXTRA_REQUIREMENTS:-}"
 SCRIPT_DIR=""
 SCRIPT_REPO_ROOT=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
@@ -43,7 +43,7 @@ fi
 
 usage() {
   cat <<'USAGE'
-portfolio-management installer
+Mino installer
 
 Usage:
   scripts/install.sh [options]
@@ -52,12 +52,12 @@ Options:
   --apply                 Verify config/credentials, then write env/systemd/launcher files.
   --enable-timer          Enable morning NAV, evening Futu, Cash Flow, and receipt timers.
   --enable-web-service     Enable the read-only Web dashboard after auth init.
-  --enable-api-service     Enable and start the loopback-only portfolio HTTP API.
+  --enable-api-service     Enable and start the loopback-only Mino HTTP API.
   --enable-quality-timer   Enable the independent 15-minute quality refresh timer.
   --enable-holdings-event-listener
                            Enable the Feishu holdings long-connection service.
   --overwrite-config      Disabled safety flag; config.yaml is never overwritten.
-  --repo URL              GitHub repository URL.
+  --repo URL              GitHub repository URL (default: https://github.com/liuxie066/mino.git).
   --ref REF               Release tag (default: latest stable release).
   --source                Use a full Git checkout for development or existing source deployments.
                           With --source, --ref also accepts branches/commits (default: main).
@@ -66,7 +66,7 @@ Options:
   --data-dir PATH         Runtime data directory.
   --reports-dir PATH      Report output directory.
   --systemd-dir PATH      systemd unit directory.
-  --launcher PATH         pm launcher path.
+  --launcher PATH         mino launcher path.
   --python PATH           Python executable used to create the venv.
   --run-user USER         systemd service user.
   --pip-index-url URL     Optional pip index URL.
@@ -78,8 +78,8 @@ Options:
   -h, --help              Show this help.
 
 Defaults:
-  root Linux: code=/opt/portfolio-management/current, launcher=/usr/local/bin/pm
-  user Linux: code=~/.portfolio-management/current, launcher=~/.local/bin/pm
+  root Linux: code=/opt/mino/current, config=/etc/mino, data=/var/lib/mino/data, launcher=/usr/local/bin/mino
+  user Linux: code=~/.mino/current, config=~/.mino, data=~/.mino/data, launcher=~/.local/bin/mino
 
 By default this downloads the runtime release and verifies SHA256SUMS, prepares
 its Python environment, then prints the system install plan. Runtime packages
@@ -87,12 +87,10 @@ exclude tests, development records and release tooling. Add --apply to write
 system files. Full Git checkouts require --source; existing source deployments
 are never converted or cleaned automatically.
 
-When /etc/options-monitor/options-monitor.env exists, the installer scans only
-legacy Feishu role key names as migration evidence and copies no values. The
-explicit feishu.agent/feishu.listener mapping and encrypted credentials
-pm-feishu-agent-app-secret and pm-feishu-listener-app-secret must already be
-prepared. The installer never imports, copies from the source, creates,
-decrypts, or prints secret values.
+When upgrading from a legacy portfolio-management installation, stop and disable
+all portfolio-*.service/.timer units first, then run `mino admin migrate-legacy --preview`.
+Encrypted credentials mino-feishu-agent-app-secret and mino-feishu-listener-app-secret
+must be provisioned separately; the installer never copies, decrypts, or prints secrets.
 USAGE
 }
 
@@ -139,37 +137,37 @@ if [[ -z "$APP_DIR" ]]; then
   if [[ -n "$SCRIPT_REPO_ROOT" ]]; then
     APP_DIR="$SCRIPT_REPO_ROOT"
   elif [[ "$(uname -s)" == "Linux" && "$(id -u)" -eq 0 ]]; then
-    APP_DIR="/opt/portfolio-management/current"
+    APP_DIR="/opt/mino/current"
   else
-    APP_DIR="$HOME/.portfolio-management/current"
+    APP_DIR="$HOME/.mino/current"
   fi
 fi
 if [[ -z "$CONFIG_DIR" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
-    CONFIG_DIR="/etc/portfolio-management"
+    CONFIG_DIR="/etc/mino"
   else
-    CONFIG_DIR="$HOME/.portfolio-management"
+    CONFIG_DIR="$HOME/.mino"
   fi
 fi
 if [[ -z "$DATA_DIR" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
-    DATA_DIR="/var/lib/portfolio-management/.data"
+    DATA_DIR="/var/lib/mino/data"
   else
-    DATA_DIR="$HOME/.portfolio-management/.data"
+    DATA_DIR="$HOME/.mino/data"
   fi
 fi
 if [[ -z "$REPORTS_DIR" ]]; then
   if [[ "$(id -u)" -eq 0 ]]; then
-    REPORTS_DIR="/var/lib/portfolio-management/reports"
+    REPORTS_DIR="/var/lib/mino/reports"
   else
-    REPORTS_DIR="$HOME/.portfolio-management/reports"
+    REPORTS_DIR="$HOME/.mino/reports"
   fi
 fi
 if [[ -z "$LAUNCHER" ]]; then
   if [[ "$(uname -s)" == "Linux" && "$(id -u)" -eq 0 ]]; then
-    LAUNCHER="/usr/local/bin/pm"
+    LAUNCHER="/usr/local/bin/mino"
   else
-    LAUNCHER="$HOME/.local/bin/pm"
+    LAUNCHER="$HOME/.local/bin/mino"
   fi
 fi
 
@@ -213,7 +211,7 @@ prepare_release() {
   fi
   RELEASE_TMP="$(mktemp -d)"
   trap 'rm -rf "$RELEASE_TMP"' EXIT
-  local archive="portfolio-management-${REF#v}.tar.gz"
+  local archive="mino-${REF#v}.tar.gz"
   log "Downloading runtime release $REF"
   curl -fsSL "$release_url/download/$REF/$archive" -o "$RELEASE_TMP/$archive"
   curl -fsSL "$release_url/download/$REF/SHA256SUMS" -o "$RELEASE_TMP/SHA256SUMS"
@@ -235,7 +233,7 @@ if expected != hashlib.sha256(archive.read_bytes()).hexdigest():
     raise SystemExit("Runtime release checksum mismatch")
 with tarfile.open(archive) as source:
     source.extractall(staging / "unpacked", filter="data")
-root = staging / "unpacked" / f"portfolio-management-{version}"
+root = staging / "unpacked" / f"mino-{version}"
 if (root / "VERSION").read_text().strip() != version:
     raise SystemExit("Runtime release version mismatch")
 shutil.copytree(root, destination, dirs_exist_ok=True)
@@ -247,9 +245,9 @@ for path in sorted(root.rglob("*")):
         raise SystemExit("Runtime package source links are not supported")
     if path.is_file():
         files[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
-receipt = {"schema": "pm_prepared_release.v1", "status": "source_verified",
+receipt = {"schema": "mino_prepared_release.v1", "status": "source_verified",
            "version": version, "package_sha256": expected, "files": files}
-Path(destination, ".pm-prepared-release.json").write_text(json.dumps(receipt, sort_keys=True))
+Path(destination, ".mino-prepared-release.json").write_text(json.dumps(receipt, sort_keys=True))
 PY
 }
 
@@ -377,20 +375,21 @@ cat <<EOF
 
 Next:
   create and review $CONFIG_DIR/config.yaml with canonical non-secret Agent/Listener routing
-  provision both role-named encrypted credentials
+  provision role-named encrypted credentials (mino-feishu-agent-app-secret, mino-feishu-listener-app-secret)
+  if migrating from legacy portfolio-management: stop/disable portfolio-* units and run $LAUNCHER admin migrate-legacy --preview
   rerun this installer with --apply
-  sudo systemctl start portfolio-feishu-preflight.service
-  $LAUNCHER daily-job --json --no-service
+  sudo systemctl start mino-feishu-preflight.service
+  $LAUNCHER admin job daily-job --json --no-service
 
 To enable the timer later:
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-timer --dir $APP_DIR
 
-To enable the loopback portfolio API later:
+To enable the loopback Mino API later:
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-api-service --dir $APP_DIR
 
 To enable the read-only Web dashboard after configuring web (prepare state, init auth, enable):
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --dir $APP_DIR
-  sudo -u "$RUN_USER" $LAUNCHER web auth init
+  sudo -u "$RUN_USER" $LAUNCHER admin auth init
   sudo $APP_DIR/scripts/install.sh$SOURCE_OPTION --apply --enable-web-service --dir $APP_DIR
 
 To enable quality artifact refresh later:

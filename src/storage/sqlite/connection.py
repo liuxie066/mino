@@ -281,6 +281,11 @@ class SqliteConnectionManager:
         self.busy_timeout_ms = int(busy_timeout_ms)
 
     @property
+    def explicit_data_dir(self) -> Optional[Path]:
+        """The caller's data directory, without resolving locks or creating it."""
+        return self._explicit_data_dir
+
+    @property
     def resolved_db_path(self) -> Path:
         return self.db_path.resolve()
 

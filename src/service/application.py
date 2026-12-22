@@ -1393,6 +1393,21 @@ class PortfolioService:
             **kwargs,
         )
 
+    def reconcile_pending_cash_flow_fx(
+        self,
+        *,
+        account: Optional[str] = None,
+        actor: str = "fx_backfill",
+        run_scan: bool = True,
+        deadline_monotonic: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return self.cash_flow_api_service().reconcile_pending_fx(
+            account=account,
+            actor=actor,
+            run_scan=run_scan,
+            deadline_monotonic=deadline_monotonic,
+        )
+
     def sync_status_service(self, **kwargs: Any):
         from src.app.sync_status_service import SyncStatusService
 

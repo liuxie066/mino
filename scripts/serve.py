@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the portfolio-management HTTP service (single-process loopback + optional Lynx dual-socket)."""
+"""Run the Mino HTTP service (single-process loopback + optional Lynx dual-socket)."""
 from __future__ import annotations
 
 import argparse
@@ -21,8 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     from src import config
 
     parser = argparse.ArgumentParser(
-        prog="portfolio-service",
-        description="Run portfolio-management HTTP service",
+        prog="mino-service",
+        description="Run Mino HTTP service",
     )
     parser.add_argument(
         "--host",

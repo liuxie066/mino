@@ -220,7 +220,7 @@ class CashFlowEffectStore:
         if not self.db_path.exists():
             raise RuntimeError(
                 "cash-flow effect database is not initialized: "
-                f"{self.db_path}; run `pm cash-flow effects init --cutover-date YYYY-MM-DD --confirm`"
+                f"{self.db_path}; run `mino admin audit cash-flow effects init --cutover-date YYYY-MM-DD --confirm`"
             )
         self._validate_database()
 

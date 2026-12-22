@@ -1,17 +1,18 @@
-# portfolio-management canonical config.
-# Production deployments should copy this to /etc/portfolio-management/config.yaml
-# and set PORTFOLIO_CONFIG_FILE=/etc/portfolio-management/config.yaml.
+# Mino canonical config.
+# Default user path: ~/.mino/config.yaml
+# Linux production deployments should copy this to /etc/mino/config.yaml
+# and set MINO_CONFIG_FILE=/etc/mino/config.yaml.
 
-account: lx
+account: demo
 initial_value: 0
 start_year: 2024
 
 data:
-  dir: .data
+  dir: ~/.mino/data
 
 storage:
-  # Supported backends: feishu (legacy default), sqlite (local WAL primary DB)
-  backend: feishu
+  # Supported backends: sqlite (local WAL primary DB, recommended), feishu (legacy default)
+  backend: sqlite
   sqlite:
     # Empty uses <data.dir>/portfolio.sqlite3
     path: ""
@@ -19,11 +20,12 @@ storage:
 notifications:
   feishu:
     # Optional IM receipt delivery; defaults to true on feishu backend and false on sqlite
-    enabled: true
+    enabled: false
 
 nav:
-  # Business daily-job/parity scope; does not delete or hide historical accounts.
-  accounts: [lx, sy]
+  # Explicit business daily-job/parity scope (required for scheduled NAV jobs;
+  # does not delete or hide historical accounts; separated from futu.profiles).
+  accounts: [demo]
   disable_runtime_validation: false
 
 service:
@@ -31,11 +33,11 @@ service:
   port: 8765
   url: ""
   # Enable loopback /internal/backup-quiesce/* for online consistent-recovery backups
-  # (must be set true before enabling the default online portfolio-sqlite-backup.timer).
+  # (must be set true before enabling the default online mino-sqlite-backup.timer).
   backup_quiesce:
     enabled: false
   # Optional private-network Lynx API (/api/lynx/v1/*); Bearer tokens are delivered
-  # only through systemd encrypted credentials (pm-lynx-api-token) or macOS Keychain.
+  # only through systemd encrypted credentials (mino-lynx-api-token) or macOS Keychain.
   # Do not define token/secondary_token/read_token/read_secondary_token/tokens/read_tokens
   # keys (not even empty placeholders) in config.yaml.
   lynx_api:
@@ -48,16 +50,16 @@ service:
       - 100.64.0.0/10
 
 quality:
-  # Use a PM-specific secret in production; never reuse the OM read token.
+  # Use a dedicated read token in production; never reuse the OM read token.
   read_token: ""
-  instance_id: portfolio-management-local
-  accounts: [lx, sy]
+  instance_id: mino-local
+  accounts: [demo]
   # Set true only in the approved producer-onboarding change. Once true,
   # official NAV writes fail closed on current local evidence.
   onboarded: false
 
 report:
-  account_label: lx
+  account_label: demo
   reports_dir: reports
   publish_root: ../prototypes
   sync_futu_cash_mmf: false
@@ -65,17 +67,12 @@ report:
   disable_nav_runtime_validation: false
 
 futu:
-  # Cash effects and scheduled stock sync use this same explicit mapping.
+  # Cash effects and scheduled stock sync use this explicit mapping separately
+  # from nav.accounts. Manual-only deployments may leave profiles empty ({}).
   profiles:
-    lx:
+    demo:
       host: 127.0.0.1
       port: 11111
-      acc_id:
-      trd_env: REAL
-      trd_market: HK
-    sy:
-      host: 127.0.0.1
-      port: 11112
       acc_id:
       trd_env: REAL
       trd_market: HK
@@ -83,7 +80,7 @@ futu:
 holdings:
   change_monitor:
     enabled: false
-    # Explicit PM accounts; initialize a silent baseline before enabling.
+    # Explicit accounts; initialize a silent baseline before enabling.
     accounts: []
     coalesce_seconds: 2
     reconcile_interval_seconds: 60
@@ -91,7 +88,7 @@ holdings:
 
 cash_flow:
   effects:
-    # Set once during `pm cash-flow effects init`; changing it later is refused.
+    # Set once during `mino admin storage init` or `mino admin audit cash-flow effects init`; changing it later is refused.
     cutover_date:
     # Relative paths are resolved inside data.dir.
     db_path: cash_flow_effects.sqlite3

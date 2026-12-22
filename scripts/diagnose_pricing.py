@@ -13,8 +13,8 @@ Notes:
 - It relies on existing storage/price_fetcher abstractions.
 
 Usage:
-  python scripts/diagnose_pricing.py --account lx
-  python scripts/diagnose_pricing.py --account lx --json
+  python scripts/diagnose_pricing.py --account demo
+  python scripts/diagnose_pricing.py --account demo --json
 """
 
 from __future__ import annotations
@@ -22,12 +22,11 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
-from datetime import datetime
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Diagnose pricing (cache vs realtime vs fallback) for current holdings")
-    p.add_argument("--account", default="lx", help="Account to diagnose")
+    p.add_argument("--account", default=None, help="Account to diagnose (required unless configured in 'account')")
     p.add_argument("--json", action="store_true", help="Output JSON")
     p.add_argument("--force-refresh", action="store_true", help="Force refresh prices (ignore cache)")
     p.add_argument("--skip-us", action="store_true", help="Skip US quotes")
@@ -38,14 +37,22 @@ def main() -> None:
     args = parse_args()
 
     # Lazy imports so `--help` works even if dependencies are missing in some environments
+    from src import config
     from src.price_fetcher import PriceFetcher
     from src.storage import create_storage
     from src.time_utils import bj_now
 
+    account = str(args.account or "").strip()
+    if not account:
+        configured = config.get("account")
+        account = str(configured).strip() if configured not in (None, "") else ""
+    if not account:
+        raise SystemExit("error: --account is required when 'account' is not configured")
+
     storage = create_storage()
     fetcher = PriceFetcher(storage=storage)
 
-    holdings = storage.get_holdings(account=args.account)
+    holdings = storage.get_holdings(account=account)
     codes = [h.asset_id for h in holdings]
     name_map = {h.asset_id: h.asset_name for h in holdings}
 
@@ -99,7 +106,7 @@ def main() -> None:
         })
 
     payload = {
-        "account": args.account,
+        "account": account,
         "as_of_bj": bj_now().isoformat(),
         "summary": {
             "total": len(holdings),
@@ -115,7 +122,7 @@ def main() -> None:
         return
 
     # text output
-    print(f"[pricing-diagnose] account={args.account} as_of={payload['as_of_bj']}")
+    print(f"[pricing-diagnose] account={account} as_of={payload['as_of_bj']}")
     print("summary:", payload["summary"])
     if payload["sources"]:
         print("sources:", payload["sources"])
