@@ -132,7 +132,7 @@ class CashFlowSummaryService:
                 )
                 if resolved_dir is not None:
                     operation_store = OperationStateStore(
-                        resolved_dir / "pm_operation_state.sqlite3"
+                        resolved_dir / "mino_operation_state.sqlite3"
                     )
                 else:
                     operation_store = OperationStateStore()

@@ -27,9 +27,9 @@ from scripts import (
     export_om_openapi,
     install_linux,
     install_macos,
-    pm as pm_cli,
     serve as serve_cli,
 )
+from src.cli.main import build_parser_and_registry as mino_build_parser
 from scripts.build_release_package import build as build_release_package
 from src.app.cash_flow_effect_store import (
     CashFlowEffectStore,
@@ -101,7 +101,7 @@ def extracted_release_runtime(tmp_path_factory) -> Path:
     extract_root.mkdir()
     with tarfile.open(archive) as tar:
         tar.extractall(extract_root, filter="data")
-    runtime = extract_root / f"portfolio-management-{version}"
+    runtime = extract_root / f"mino-{version}"
     assert runtime.is_dir()
     assert not (runtime / "tests").exists()
     assert not (runtime / "scripts" / "export_lynx_openapi.py").exists()
@@ -262,7 +262,7 @@ def _seed_live_sqlite_runtime(data_dir: Path, mmf_dir: Path, *, legacy_v2=False)
         effect_kind="broker_cash_reconciliation",
     )
 
-    op_store = OperationStateStore(data_dir / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(data_dir / "mino_operation_state.sqlite3")
     op_store.accept_futu_refresh(account="lx", request_id="cross-window-req-001")
 
     futu_store = FutuSyncEvidenceStore(root=data_dir / "futu_sync_receipts")
@@ -358,8 +358,8 @@ def _write_runtime_pm_launcher(launcher: Path, runtime: Path, config_file: Path)
         f"""#!/usr/bin/env bash
 set -euo pipefail
 export PYTHONPATH="{runtime}"
-export PORTFOLIO_CONFIG_FILE="{config_file}"
-exec "{sys.executable}" "{runtime / 'scripts' / 'pm.py'}" "$@"
+export MINO_CONFIG_FILE="{config_file}"
+exec "{sys.executable}" "{runtime / 'scripts' / 'mino.py'}" "$@"
 """,
         encoding="utf-8",
     )
@@ -386,6 +386,7 @@ def _verify_and_restore_bundle_to_empty_dir(
     verify_proc = subprocess.run(
         [
             str(launcher),
+            "admin",
             "storage",
             "restore",
             "--from",
@@ -402,6 +403,7 @@ def _verify_and_restore_bundle_to_empty_dir(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert verify_proc.returncode == 0, verify_proc.stdout + verify_proc.stderr
     assert json.loads(verify_proc.stdout)["success"] is True
@@ -412,6 +414,7 @@ def _verify_and_restore_bundle_to_empty_dir(
     apply_proc = subprocess.run(
         [
             str(launcher),
+            "admin",
             "storage",
             "restore",
             "--from",
@@ -429,6 +432,7 @@ def _verify_and_restore_bundle_to_empty_dir(
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     restore_elapsed = time.monotonic() - restore_started
     restore_finished_utc = datetime.now(timezone.utc).isoformat()
@@ -438,7 +442,7 @@ def _verify_and_restore_bundle_to_empty_dir(
 
     # Verify restored permissions, integrity, stale quality cleared, and cross-window inbox preserved
     assert not (restore_data / "quality" / "status.v1.json").exists()
-    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "pm_operation_state.sqlite3"):
+    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "mino_operation_state.sqlite3"):
         db_file = restore_data / db_name
         assert db_file.is_file()
         assert stat.S_IMODE(db_file.stat().st_mode) == 0o600
@@ -449,7 +453,7 @@ def _verify_and_restore_bundle_to_empty_dir(
         finally:
             conn.close()
 
-    restored_op = OperationStateStore(restore_data / "pm_operation_state.sqlite3")
+    restored_op = OperationStateStore(restore_data / "mino_operation_state.sqlite3")
     restored_req = restored_op.get_futu_refresh(
         account="lx",
         request_id=seeded["request_id"],
@@ -458,12 +462,12 @@ def _verify_and_restore_bundle_to_empty_dir(
     assert restored_req["request_id"] == seeded["request_id"]
 
     # Post-restore read commands succeed from the shipped runtime archive with zero Feishu creds
-    restored_env = {**base_env, "PM_DATA_DIR": str(restore_data)}
+    restored_env = {**base_env, "MINO_DATA_DIR": str(restore_data)}
     for cli_args in (
-        ["config", "doctor", "--json"],
-        ["accounts", "--no-service", "--json"],
-        ["holdings", "--account", "lx", "--no-service", "--json"],
-        ["nav", "--account", "lx", "--no-service", "--json"],
+        ["admin", "config", "doctor", "--json"],
+        ["account", "list", "--json"],
+        ["holding", "list", "--account", "lx", "--json"],
+        ["performance", "nav", "--account", "lx", "--json"],
     ):
         proc = subprocess.run(
             [str(launcher), *cli_args],
@@ -472,6 +476,7 @@ def _verify_and_restore_bundle_to_empty_dir(
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         assert proc.returncode == 0, f"{cli_args} failed: {proc.stdout}\n{proc.stderr}"
         parsed = json.loads(proc.stdout)
@@ -528,55 +533,58 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
     base_env = {
         **os.environ,
         "PYTHONPATH": str(runtime),
-        "PORTFOLIO_CONFIG_FILE": str(config_file),
-        "PORTFOLIO_PM_BIN": str(launcher),
-        "PM_DATA_DIR": str(source_data),
-        "PM_BACKUP_DIR": str(backup_root),
+        "MINO_CONFIG_FILE": str(config_file),
+        "MINO_BIN": str(launcher),
+        "MINO_DATA_DIR": str(source_data),
+        "MINO_BACKUP_DIR": str(backup_root),
         "FUTU_MMF_FUNDING_DIR": str(mmf_dir),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     for key in list(base_env):
-        if key.startswith(("FEISHU_", "PM_LYNX_")):
+        if key.startswith(("FEISHU_", "MINO_LYNX_", "PM_LYNX_", "PM_DATA_DIR", "PORTFOLIO_CONFIG_FILE")):
             base_env.pop(key)
 
-    # 1. Maintenance-window backup via shipped portfolio_scheduled_job.sh
+    # 1. Maintenance-window backup via shipped mino_scheduled_job.sh
     maint_started_utc = datetime.now(timezone.utc).isoformat()
     maint_started = time.monotonic()
     maint_proc = subprocess.run(
-        [str(runtime / "scripts" / "portfolio_scheduled_job.sh"), "sqlite-backup"],
+        [str(runtime / "scripts" / "mino_scheduled_job.sh"), "sqlite-backup"],
         cwd=runtime,
-        env={**base_env, "PM_BACKUP_QUIESCE_MODE": "maintenance", "PM_BACKUP_TIMEOUT": "30"},
+        env={**base_env, "MINO_BACKUP_QUIESCE_MODE": "maintenance", "MINO_BACKUP_TIMEOUT": "30"},
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     maint_elapsed = time.monotonic() - maint_started
     maint_finished_utc = datetime.now(timezone.utc).isoformat()
     assert maint_proc.returncode == 0, maint_proc.stdout + maint_proc.stderr
-    maint_payload = json.loads(maint_proc.stdout)
-    assert maint_payload["success"] is True
+    maint_env = json.loads(maint_proc.stdout)
+    assert maint_env["success"] is True
+    maint_payload = maint_env["data"]
     assert maint_payload["mode"] == "consistent-recovery"
     assert maint_elapsed > 0.0
     maint_bundle_dir = Path(maint_payload["out_dir"])
     assert maint_bundle_dir.is_dir()
 
-    # 2. Online-quiesce backup via shipped portfolio_scheduled_job.sh + loopback quiesce server
+    # 2. Online-quiesce backup via shipped mino_scheduled_job.sh + loopback quiesce server
     server, service_url, quiesce_events = _start_quiesce_stub_server()
     try:
         online_started_utc = datetime.now(timezone.utc).isoformat()
         online_started = time.monotonic()
         online_proc = subprocess.run(
-            [str(runtime / "scripts" / "portfolio_scheduled_job.sh"), "sqlite-backup"],
+            [str(runtime / "scripts" / "mino_scheduled_job.sh"), "sqlite-backup"],
             cwd=runtime,
             env={
                 **base_env,
-                "PORTFOLIO_SERVICE_URL": service_url,
-                "PM_BACKUP_QUIESCE_MODE": "online",
-                "PM_BACKUP_TIMEOUT": "30",
+                "MINO_SERVICE_URL": service_url,
+                "MINO_BACKUP_QUIESCE_MODE": "online",
+                "MINO_BACKUP_TIMEOUT": "30",
             },
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         online_elapsed = time.monotonic() - online_started
         online_finished_utc = datetime.now(timezone.utc).isoformat()
@@ -585,8 +593,9 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
         server.server_close()
 
     assert online_proc.returncode == 0, online_proc.stdout + online_proc.stderr
-    online_payload = json.loads(online_proc.stdout)
-    assert online_payload["success"] is True
+    online_env = json.loads(online_proc.stdout)
+    assert online_env["success"] is True
+    online_payload = online_env["data"]
     assert online_payload["mode"] == "consistent-recovery"
     assert online_elapsed > 0.0
     assert quiesce_events[0] == "acquire"
@@ -608,6 +617,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
         bad_hash_proc = subprocess.run(
             [
                 str(launcher),
+                "admin",
                 "storage",
                 "restore",
                 "--from",
@@ -624,6 +634,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
             capture_output=True,
             text=True,
             check=False,
+            timeout=30,
         )
         assert json.loads(bad_hash_proc.stdout)["success"] is False
 
@@ -634,6 +645,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
     tamper_proc = subprocess.run(
         [
             str(launcher),
+            "admin",
             "storage",
             "restore",
             "--from",
@@ -650,6 +662,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert json.loads(tamper_proc.stdout)["success"] is False
     mmf_path.write_bytes(original_mmf_bytes)
@@ -661,6 +674,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
     non_empty_proc = subprocess.run(
         [
             str(launcher),
+            "admin",
             "storage",
             "restore",
             "--from",
@@ -678,6 +692,7 @@ def test_release_package_full_empty_dir_recovery_drill_with_mmf_and_cross_window
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert json.loads(non_empty_proc.stdout)["success"] is False
 
@@ -767,18 +782,19 @@ def test_release_package_cli_with_explicit_deployment_env_in_clean_shell(
     clean_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(tmp_path),
-        "PORTFOLIO_CONFIG_FILE": str(ext_cfg),
-        "PM_DATA_DIR": str(ext_data),
-        "PM_REPORTS_DIR": str(ext_reports),
+        "MINO_CONFIG_FILE": str(ext_cfg),
+        "MINO_DATA_DIR": str(ext_data),
+        "MINO_REPORTS_DIR": str(ext_reports),
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     init_proc = subprocess.run(
-        [sys.executable, str(runtime / "scripts" / "pm.py"), "storage", "init", "--backend", "sqlite", "--cutover-date", "2026-01-01", "--confirm", "--json"],
+        [sys.executable, str(runtime / "scripts" / "mino.py"), "admin", "storage", "init", "--backend", "sqlite", "--cutover-date", "2026-01-01", "--confirm", "--json"],
         cwd=runtime,
         env={**clean_env, "PYTHONPATH": str(runtime)},
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert init_proc.returncode == 0, init_proc.stdout + init_proc.stderr
     assert json.loads(init_proc.stdout)["success"] is True
@@ -786,16 +802,18 @@ def test_release_package_cli_with_explicit_deployment_env_in_clean_shell(
     assert not (runtime / ".data" / "portfolio.sqlite3").exists()
 
     doctor_proc = subprocess.run(
-        [sys.executable, str(runtime / "scripts" / "pm.py"), "config", "doctor", "--json"],
+        [sys.executable, str(runtime / "scripts" / "mino.py"), "admin", "config", "doctor", "--json"],
         cwd=runtime,
         env={**clean_env, "PYTHONPATH": str(runtime)},
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert doctor_proc.returncode == 0, doctor_proc.stdout + doctor_proc.stderr
-    doctor_payload = json.loads(doctor_proc.stdout)
-    assert doctor_payload["success"] is True
+    doctor_env = json.loads(doctor_proc.stdout)
+    assert doctor_env["success"] is True
+    doctor_payload = doctor_env["data"]
     assert doctor_payload["storage_backend"] == "sqlite"
     assert Path(doctor_payload["config_file"]).resolve() == ext_cfg.resolve()
     assert Path(doctor_payload["sqlite_db_path"]).resolve() == (ext_data / "portfolio.sqlite3").resolve()
@@ -818,8 +836,8 @@ def test_systemd_and_launchd_templates_match_real_cli_parsers_and_have_no_secret
     tmp_path: Path,
     monkeypatch,
 ):
-    """Every pm/serve.py/scheduled-job command in Linux & macOS templates must parse against real parsers."""
-    pm_parser = pm_cli.build_parser()
+    """Every mino/serve.py/scheduled-job command in Linux & macOS templates must parse against real parsers."""
+    pm_parser, _ = mino_build_parser()
     serve_parser = serve_cli.build_parser()
 
     # Linux templates
@@ -829,7 +847,7 @@ def test_systemd_and_launchd_templates_match_real_cli_parsers_and_have_no_secret
         "--data-dir", str(tmp_path / "state"),
         "--reports-dir", str(tmp_path / "reports"),
         "--systemd-dir", str(tmp_path / "systemd"),
-        "--launcher", str(tmp_path / "bin" / "pm"),
+        "--launcher", str(tmp_path / "bin" / "mino"),
         "--run-user", "portfolio",
     ])
     paths = install_linux.build_paths(linux_args)
@@ -864,7 +882,7 @@ def test_systemd_and_launchd_templates_match_real_cli_parsers_and_have_no_secret
                 pm_parser.parse_args(tokens[1:])
             elif len(tokens) >= 2 and tokens[1].endswith("scripts/serve.py"):
                 serve_parser.parse_args(tokens[2:])
-            elif tokens[0].endswith("scripts/portfolio_scheduled_job.sh"):
+            elif tokens[0].endswith("scripts/mino_scheduled_job.sh"):
                 assert tokens[1] in {"morning", "evening", "morning-resume", "sqlite-backup"}
             else:
                 pytest.fail(f"unexpected Linux ExecStart command: {tokens}")
@@ -876,10 +894,10 @@ def test_systemd_and_launchd_templates_match_real_cli_parsers_and_have_no_secret
     (mac_app / ".venv/bin").mkdir(parents=True)
     (mac_app / "scripts").mkdir()
     for rel in (
-        "pm",
-        "scripts/pm.py",
+        "mino",
+        "scripts/mino.py",
         "scripts/serve.py",
-        "scripts/portfolio_scheduled_job.sh",
+        "scripts/mino_scheduled_job.sh",
         "scripts/macos_preflight.sh",
         ".venv/bin/python",
         ".venv/pyvenv.cfg",
@@ -914,11 +932,11 @@ def test_systemd_and_launchd_templates_match_real_cli_parsers_and_have_no_secret
         ET.fromstring(blob)
         job = plistlib.loads(blob)
         tokens = _strip_exec_wrappers(list(job["ProgramArguments"]))
-        if tokens[0] == str(mac_app / "pm"):
+        if tokens[0] == str(mac_app / "mino"):
             pm_parser.parse_args(tokens[1:])
         elif len(tokens) >= 2 and tokens[1].endswith("scripts/serve.py"):
             serve_parser.parse_args(tokens[2:])
-        elif tokens[0].endswith("scripts/portfolio_scheduled_job.sh"):
+        elif tokens[0].endswith("scripts/mino_scheduled_job.sh"):
             assert tokens[1] in {"morning", "evening", "morning-resume", "sqlite-backup"}
         elif tokens[:1] == ["/bin/bash"] and tokens[1].endswith("scripts/macos_preflight.sh"):
             pass
@@ -943,28 +961,28 @@ def test_pr6_docs_and_openapi_contracts_stay_aligned():
     schema_doc = (ROOT / "docs" / "schema.md").read_text(encoding="utf-8")
 
     assert "no automatic write-back\n  sync to Feishu" in migrations_doc
-    assert "pm storage cutover-baseline" in migrations_doc
-    assert "pm storage verify-t0" in migrations_doc
-    assert "pm storage diff-baseline" in migrations_doc
-    assert "pm cash-flow effects resolve-legacy-applying" in migrations_doc
-    assert "pm cash-flow effects recover" in runbook_doc
+    assert "mino admin storage cutover-baseline" in migrations_doc
+    assert "mino admin storage verify-t0" in migrations_doc
+    assert "mino admin storage diff-baseline" in migrations_doc
+    assert "mino admin audit cash-flow effects resolve-legacy-applying" in migrations_doc
+    assert "mino admin audit cash-flow effects recover" in runbook_doc
     assert "no automatic write-back to Feishu" in runbook_doc
-    assert "portfolio-sqlite-backup.timer" in deploy_linux_doc
-    assert "pm-lynx-api-token" in deploy_linux_doc
+    assert "mino-sqlite-backup.timer" in deploy_linux_doc
+    assert "mino-lynx-api-token" in deploy_linux_doc
     assert "export_lynx_openapi --check" in deploy_linux_doc
-    assert "com.liuxie.portfolio-management.sqlite-backup" in deploy_mac_doc
-    assert "pm-lynx-api-token" in deploy_mac_doc
+    assert "com.liuxie.mino.sqlite-backup" in deploy_mac_doc
+    assert "mino-lynx-api-token" in deploy_mac_doc
     assert "/api/lynx/v1/*" in service_doc
     assert "/internal/backup-quiesce/*" in service_doc
     assert "SQLite Primary Storage Schema (v1)" in schema_doc
     assert "effect_apply_receipts" in schema_doc
-    assert "PORTFOLIO_CONFIG_FILE" in deploy_mac_doc
-    assert "PM_DATA_DIR" in deploy_mac_doc
-    assert "PORTFOLIO_CONFIG_FILE" in migrations_doc
-    assert "--data-dir \"${PM_DATA_DIR}\"" in migrations_doc
-    assert "PORTFOLIO_CONFIG_FILE" in runbook_doc
+    assert "MINO_CONFIG_FILE" in deploy_mac_doc
+    assert "MINO_DATA_DIR" in deploy_mac_doc
+    assert "MINO_CONFIG_FILE" in migrations_doc
+    assert "--data-dir \"${MINO_DATA_DIR}\"" in migrations_doc
+    assert "MINO_CONFIG_FILE" in runbook_doc
     assert "service.backup_quiesce.enabled: true" in migrations_doc
-    assert "PM_BACKUP_ONLINE_QUIESCE_ENABLED=true" in migrations_doc
+    assert "MINO_BACKUP_ONLINE_QUIESCE_ENABLED=true" in migrations_doc
     assert "ONLINE_QUIESCE_NOT_ENABLED" in migrations_doc
     assert "manifest.json" in migrations_doc
     quality_workflow = (ROOT / ".github" / "workflows" / "quality-contract.yml").read_text(encoding="utf-8")
@@ -985,7 +1003,7 @@ def test_migrations_doc_shadow_and_staging_paths_pass_real_isolation_validator(
     )
 
     migrations_doc = (ROOT / "docs" / "migrations.md").read_text(encoding="utf-8")
-    assert "${PM_DATA_DIR}/migration/shadow-effects" not in migrations_doc
+    assert "${MINO_DATA_DIR}/migration/shadow-effects" not in migrations_doc
 
     normalized_doc = migrations_doc.replace("\\\n", " ")
     shadow_outs = re.findall(r'--shadow-effects-out\s+"([^"]+)"', normalized_doc)
@@ -1013,7 +1031,7 @@ def test_migrations_doc_shadow_and_staging_paths_pass_real_isolation_validator(
 
     def _expand(template: str) -> Path:
         return Path(
-            template.replace("${PM_DATA_DIR}", str(live_data)).replace(
+            template.replace("${MINO_DATA_DIR}", str(live_data)).replace(
                 "${PM_MIGRATION_DIR}", str(migration_dir)
             )
         )
@@ -1024,7 +1042,7 @@ def test_migrations_doc_shadow_and_staging_paths_pass_real_isolation_validator(
         validated = _validate_isolated_shadow_output_path(
             expanded_shadow,
             resolved_effects=live_data / "cash_flow_effects.sqlite3",
-            resolved_op=live_data / "pm_operation_state.sqlite3",
+            resolved_op=live_data / "mino_operation_state.sqlite3",
             resolved_sqlite=expanded_staging,
             resolved_data=live_data,
         )
@@ -1036,7 +1054,7 @@ def test_migrations_doc_shadow_and_staging_paths_pass_real_isolation_validator(
         _validate_isolated_shadow_output_path(
             live_data / "migration" / "shadow-effects.sqlite3",
             resolved_effects=live_data / "cash_flow_effects.sqlite3",
-            resolved_op=live_data / "pm_operation_state.sqlite3",
+            resolved_op=live_data / "mino_operation_state.sqlite3",
             resolved_sqlite=_expand(shadow_outs[0]).with_name("staging.sqlite3"),
             resolved_data=live_data,
         )
@@ -1106,14 +1124,17 @@ def test_online_backup_default_disabled_fails_closed_and_enabled_produces_manife
 def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_delivery(
     tmp_path: Path,
     monkeypatch,
+    nav_scope_config,
 ):
     """Verify docs/migrations.md parity-check dates, cutover rehearsal date, nested YAML, and Linux Agent credential delivery."""
+    nav_scope_config(["lx", "sy"])
     import re
     import shlex
 
     import yaml
 
-    from scripts import install_linux, install_macos, pm as pm_cli
+    from scripts import install_linux, install_macos
+    from src.cli.main import build_parser_and_registry as mino_build_parser
     from src import config as app_config
     from src.feishu_client import FeishuClient
     from src.maintenance.sqlite_migration import (
@@ -1132,7 +1153,7 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
         if "storage parity-check" in line
     ]
     assert len(parity_lines) == 2, f"expected 2 parity-check commands, got {parity_lines}"
-    parser = pm_cli.build_parser()
+    parser, _ = mino_build_parser()
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1143,8 +1164,9 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
     for line in parity_lines:
         cmd_tail = line[line.index("storage parity-check"):]
         rendered = (
-            cmd_tail
+            "admin " + cmd_tail
             .replace("${PM_MIGRATION_DIR}", str(tmp_path))
+            .replace("${MINO_DATA_DIR}", str(data_dir))
             .replace("<EXISTING_YYYY-MM-DD>", "2026-01-05")
             .replace("<CALCULABLE_YYYY-MM-DD>", "2026-01-06")
             .replace("YYYY-MM", "2026-01")
@@ -1177,8 +1199,8 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
     assert len(cutover_lines) == 1
     cutover_tail = cutover_lines[0][cutover_lines[0].index("storage cutover-baseline"):]
     cutover_rendered = (
-        cutover_tail
-        .replace("${PM_DATA_DIR}", str(data_dir))
+        "admin " + cutover_tail
+        .replace("${MINO_DATA_DIR}", str(data_dir))
         .replace("${PM_MIGRATION_DIR}", str(tmp_path))
         .replace("<CALCULABLE_YYYY-MM-DD>", "2026-01-06")
     )
@@ -1210,12 +1232,12 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
     assert linux_profile["feishu_notifications_enabled"] is mac_profile["feishu_notifications_enabled"] is True
 
     # 4. Linux migration helper uses least-privilege systemd-run Agent credential (never Listener or plaintext).
-    assert "linux_agent_pm()" in migrations_doc
+    assert "linux_agent_mino()" in migrations_doc
     assert "systemd-run --wait --pipe --collect" in migrations_doc
-    assert "LoadCredentialEncrypted=pm-feishu-agent-app-secret" in migrations_doc
-    assert "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1" in migrations_doc
+    assert "LoadCredentialEncrypted=mino-feishu-agent-app-secret" in migrations_doc
+    assert "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1" in migrations_doc
     assert 'CREDENTIALS_DIRECTORY="/run/credentials/${unit_name}.service"' in migrations_doc
-    assert "LoadCredentialEncrypted=pm-feishu-listener-app-secret" not in migrations_doc
+    assert "LoadCredentialEncrypted=mino-feishu-listener-app-secret" not in migrations_doc
     assert "FEISHU_AGENT_APP_SECRET=" not in migrations_doc
 
     # Verify real FeishuClient fails closed in plain shell without CREDENTIALS_DIRECTORY,
@@ -1243,7 +1265,7 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
 
     cred_dir = tmp_path / "run-credentials"
     cred_dir.mkdir(mode=0o700)
-    secret_file = cred_dir / "pm-feishu-agent-app-secret"
+    secret_file = cred_dir / "mino-feishu-agent-app-secret"
     secret_file.write_text("ephemeral-agent-secret-fixture\n", encoding="utf-8")
     secret_file.chmod(0o400)
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
@@ -1262,54 +1284,54 @@ def test_migrations_doc_t0_verify_t1_diff_and_recovery_doctor_identity_and_crede
     """Verify docs/migrations.md keeps 0700 migration dir, runs local checks as PM_RUN_USER, and injects Agent cred for doctor when notifications stay enabled."""
     import shlex
 
-    from scripts import pm as pm_cli
+    from src.cli.main import build_parser_and_registry as mino_build_parser
     from src import config as app_config
 
     migrations_doc = (ROOT / "docs" / "migrations.md").read_text(encoding="utf-8")
     normalized_doc = migrations_doc.replace("\\\n", " ")
 
-    # 1. Migration dir stays 0700 owned by PM_RUN_USER; both linux_agent_pm and linux_service_pm run as PM_RUN_USER.
+    # 1. Migration dir stays 0700 owned by PM_RUN_USER; both linux_agent_mino and linux_service_mino run as PM_RUN_USER.
     assert 'sudo install -d -o "${PM_RUN_USER}" -m 0700 "${PM_MIGRATION_DIR}"' in migrations_doc
-    assert "linux_service_pm()" in migrations_doc
-    service_fn_start = migrations_doc.index("linux_service_pm()")
+    assert "linux_service_mino()" in migrations_doc
+    service_fn_start = migrations_doc.index("linux_service_mino()")
     service_fn_end = migrations_doc.index("\n}", service_fn_start)
     service_fn_body = migrations_doc[service_fn_start : service_fn_end + 2]
     assert '--property=User="${PM_RUN_USER}"' in service_fn_body
     assert '--property=WorkingDirectory="${PM_APP_DIR}"' in service_fn_body
-    assert 'PORTFOLIO_CONFIG_FILE="${PORTFOLIO_CONFIG_FILE}"' in service_fn_body
-    assert 'PM_DATA_DIR="${PM_DATA_DIR}"' in service_fn_body
+    assert 'MINO_CONFIG_FILE="${MINO_CONFIG_FILE}"' in service_fn_body
+    assert 'MINO_DATA_DIR="${MINO_DATA_DIR}"' in service_fn_body
     assert 'PM_MIGRATION_DIR="${PM_MIGRATION_DIR}"' in service_fn_body
     assert "LoadCredentialEncrypted" not in service_fn_body
 
-    # 2. verify-t0, diff-baseline, and restore run through linux_service_pm (never bare ./pm from a different login user).
-    assert "./pm storage verify-t0" not in normalized_doc
-    assert "./pm storage diff-baseline" not in normalized_doc
-    assert "./pm storage restore" not in normalized_doc
-    assert "./pm config doctor" not in normalized_doc
-    assert "./pm quality refresh" not in normalized_doc
-    assert "linux_service_pm storage verify-t0" in normalized_doc
-    assert "linux_service_pm storage diff-baseline" in normalized_doc
-    assert "linux_service_pm storage restore" in normalized_doc
-    assert "linux_agent_pm config doctor --require-secure-feishu --json" in normalized_doc
-    assert "linux_service_pm config doctor --json" in normalized_doc
-    assert "linux_agent_pm quality refresh --json" in normalized_doc
-    assert "linux_service_pm quality refresh --json" in normalized_doc
+    # 2. verify-t0, diff-baseline, and restore run through linux_service_mino (never bare ./mino from a different login user).
+    assert "./mino admin storage verify-t0" not in normalized_doc
+    assert "./mino admin storage diff-baseline" not in normalized_doc
+    assert "./mino admin storage restore" not in normalized_doc
+    assert "./mino admin config doctor" not in normalized_doc
+    assert "./mino admin job quality-refresh" not in normalized_doc
+    assert "linux_service_mino admin storage verify-t0" in normalized_doc
+    assert "linux_service_mino admin storage diff-baseline" in normalized_doc
+    assert "linux_service_mino admin storage restore" in normalized_doc
+    assert "linux_agent_mino admin config doctor --require-secure-feishu --json" in normalized_doc
+    assert "linux_service_mino admin config doctor --json" in normalized_doc
+    assert "linux_agent_mino admin job quality-refresh --json" in normalized_doc
+    assert "linux_service_mino admin job quality-refresh --json" in normalized_doc
 
     # Parse extracted verify-t0, diff-baseline, and config doctor commands via real CLI parser.
-    parser = pm_cli.build_parser()
+    parser, _ = mino_build_parser()
     for prefix in (
-        "linux_service_pm storage verify-t0",
-        "linux_service_pm storage diff-baseline",
+        "storage verify-t0",
+        "storage diff-baseline",
     ):
-        matches = [line.strip() for line in normalized_doc.splitlines() if prefix in line]
+        matches = [line.strip() for line in normalized_doc.splitlines() if "linux_service_mino" in line and prefix in line]
         assert matches, f"missing command {prefix}"
-        tail = matches[0][matches[0].index("storage "):].replace("${PM_MIGRATION_DIR}", str(tmp_path))
+        tail = "admin " + matches[0][matches[0].index("storage "):].replace("${PM_MIGRATION_DIR}", str(tmp_path))
         parsed = parser.parse_args(shlex.split(tail))
         assert parsed.baseline.endswith("cutover_baseline.json")
 
-    parsed_secure_doctor = parser.parse_args(shlex.split("config doctor --require-secure-feishu --json"))
+    parsed_secure_doctor = parser.parse_args(shlex.split("admin config doctor --require-secure-feishu --json"))
     assert parsed_secure_doctor.require_secure_feishu is True
-    parsed_local_doctor = parser.parse_args(shlex.split("config doctor --json"))
+    parsed_local_doctor = parser.parse_args(shlex.split("admin config doctor --json"))
     assert parsed_local_doctor.require_secure_feishu is False
 
     # 3. Runtime config doctor parity for both notification states after T1 SQLite restore.
@@ -1364,7 +1386,7 @@ def test_migrations_doc_t0_verify_t1_diff_and_recovery_doctor_identity_and_crede
     # Notifications ON with systemd CREDENTIALS_DIRECTORY (linux_agent_pm) succeeds.
     cred_dir = tmp_path / "run-credentials-recovery"
     cred_dir.mkdir(mode=0o700)
-    secret_file = cred_dir / "pm-feishu-agent-app-secret"
+    secret_file = cred_dir / "mino-feishu-agent-app-secret"
     secret_file.write_text("ephemeral-agent-secret-fixture\n", encoding="utf-8")
     secret_file.chmod(0o400)
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))

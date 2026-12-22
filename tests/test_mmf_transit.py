@@ -91,7 +91,7 @@ def test_app_intake_and_opend_reconciliation(monkeypatch, tmp_path):
         ],
     )
     monkeypatch.setattr(service, "current_mmf_balance", lambda account: (provider, "balance-1"))
-    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args: path))
+    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args, **kwargs: path))
     monkeypatch.setattr(service, "_balance_date", lambda *args: date.fromisoformat("2026-11-20"))
     monkeypatch.setattr("src.config.get_data_dir", lambda: tmp_path)
     kwargs = {
@@ -139,7 +139,7 @@ def test_mmf_funding_returns_only_snapshot_bound_confirmations(monkeypatch, tmp_
     }
     monkeypatch.setattr(service.FutuOpenApiBalanceProvider, "from_account", lambda account: provider)
     monkeypatch.setattr(service.FutuSyncEvidenceStore, "latest", lambda self, account: receipt)
-    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args: path))
+    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args, **kwargs: path))
     assert service.read_mmf_funding("sy")["status"] == "none"
     assert not path.exists()
     store = OperationStateStore(path)
@@ -289,7 +289,7 @@ def test_cancelled_app_receipt_invalidates_old_published_state(monkeypatch, tmp_
     monkeypatch.setattr(service.FutuOpenApiBalanceProvider, "from_account", lambda account: provider)
     monkeypatch.setattr(service.FutuSyncEvidenceStore, "latest", lambda self, account: receipt)
     monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(
-        lambda *args: tmp_path / "operation.sqlite3"
+        lambda *args, **kwargs: tmp_path / "operation.sqlite3"
     ))
     monkeypatch.setattr("src.config.get_data_dir", lambda: tmp_path)
     assert service.publish_mmf_funding("sy", confirm=True)["status"] == "none"
@@ -317,7 +317,7 @@ def test_preview_without_database_does_not_create_it(monkeypatch, tmp_path):
     monkeypatch.setattr(service, "current_mmf_balance", lambda account: (
         SimpleNamespace(account_fingerprint="broker-sy"), "balance-1",
     ))
-    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args: path))
+    monkeypatch.setattr(OperationStateStore, "resolve_db_path_read_only", staticmethod(lambda *args, **kwargs: path))
     with pytest.raises(ValueError, match="unconfirmed"):
         service.reconcile_app_receipt(
             "sy", snapshot_id="balance-1", receipt_id="no-receipt",

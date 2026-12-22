@@ -34,7 +34,7 @@ class PublishConfig:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Record NAV, render daily report HTML, and publish it to a static directory.")
-    parser.add_argument("--account", default=None, help="Account to operate on. Defaults to config/PORTFOLIO_ACCOUNT.")
+    parser.add_argument("--account", default=None, help="Account to operate on. Defaults to config/MINO_ACCOUNT.")
     parser.add_argument(
         "--account-label",
         default=None,
@@ -71,7 +71,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-publish", action="store_true", help="Do not write HTML files into reports/publish dirs.")
     parser.add_argument("--quiet", action="store_true", help="No stdout on success (scheduled mode).")
     parser.add_argument("--debug-internal", action="store_true", help="Do not suppress internal stdout prints (debug only).")
-    parser.add_argument("--service-url", default=None, help="Local service URL; defaults to config/PORTFOLIO_SERVICE_URL.")
+    parser.add_argument("--service-url", default=None, help="Local service URL; defaults to config/MINO_SERVICE_URL.")
     parser.add_argument("--service-timeout", type=float, default=0.5, help="Local service timeout seconds before fallback.")
     parser.add_argument("--no-service", action="store_true", help="Bypass local service and call the local application service directly.")
     parser.add_argument("--require-service", action="store_true", help="Fail instead of falling back when local service is unavailable.")
@@ -341,7 +341,8 @@ def main() -> None:
     # Speed: scheduled daily report can skip expensive NAV runtime validation.
     # Enable only for this script via env var to avoid impacting other entry points.
     if app_config.get_bool("report.disable_nav_runtime_validation", False):
-        os.environ["PORTFOLIO_NAV_DISABLE_RUNTIME_VALIDATION"] = "1"
+        os.environ["MINO_NAV_DISABLE_RUNTIME_VALIDATION"] = "1"
+        os.environ.pop("PORTFOLIO_NAV_DISABLE_RUNTIME_VALIDATION", None)
 
     timings: dict[str, int] = {}
     t0 = _now_ms()

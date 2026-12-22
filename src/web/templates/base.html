@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" id="meta-theme-color" content="{% block theme_color %}#142B38{% endblock %}">
 {% if include_workspace_context and csrf %}<meta name="csrf-token" content="{{ csrf }}">
 {% endif %}{% if include_workspace_context and default_account %}<meta name="pm-default-account" content="{{ default_account }}">
 {% endif %}{% if include_workspace_context and visible_accounts %}<meta name="pm-visible-accounts" content="{{ visible_accounts | join(',') }}">

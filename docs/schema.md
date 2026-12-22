@@ -259,7 +259,7 @@ Manual edit policy:
   CNY-denominated aggregate `CNY-CASH` row; Futu original-currency observations
   are neither compared with it nor split into per-currency holdings. External
   cash-flow effects remain a separate explicit preview/confirmation workflow.
-- For `broker=富途`, `pm futu sync` observes per-currency CASH, synchronizes MMF,
+- For `broker=富途`, `mino admin audit futu sync` observes per-currency CASH, synchronizes MMF,
   and treats Futu as the source of truth for STOCK/ETF quantity and average cost.
 - Existing Futu stock/ETF rows update only `quantity`, `avg_cost`, and `updated_at`; names and manual metadata remain unchanged. New rows use Futu name/type/currency metadata.
 - `avg_cost` maps only from Futu `average_cost`; `diluted_cost` and deprecated `cost_price` are never used. Closed positions keep the row with `quantity=0` and clear `avg_cost`.
@@ -317,7 +317,7 @@ Manual rule:
   worker automatically completes deterministic generated fields for valid CNY
   rows. Foreign rows are completed automatically only when their existing local
   FX confirmation still matches exactly; otherwise a durable receipt requires
-  operator confirmation. `pm cash-flow reconcile --record-id ... --apply
+  operator confirmation. `mino admin audit cash-flow reconcile --record-id ... --apply
   --confirm` remains the recovery and FX-confirmation workflow.
 
 System fields:
@@ -335,10 +335,10 @@ must never be added to or queried from the Feishu `cash_flow` table.
 Purpose: daily NAV facts. Do not use this as a normal manual-entry table.
 
 Manual edit policy:
-- Normal writes must go through `pm daily-job --write --confirm` or an explicit
+- Normal writes must go through `mino admin job daily-job --write --confirm` or an explicit
   nav repair command.
 - Manual editing is only for explicit repair and should be followed by an audit/reconcile pass.
-- Duplicate `(account, date)` rows are considered data corruption. Run `pm nav duplicates --json`; normal NAV writes block until duplicates are repaired.
+- Duplicate `(account, date)` rows are considered data corruption. Run `mino admin job nav-duplicates --json`; normal NAV writes block until duplicates are repaired.
 
 System-only fields:
 - all registered fields are generated or repaired by the system.
@@ -353,7 +353,7 @@ Manual edit policy:
 
 ### compensation_tasks
 
-Purpose: optional Feishu mirror for partial multi-table write failures. The same-host source of truth is the append-only `${PM_DATA_DIR}/compensation_tasks.jsonl` event log; every append is process-locked, flushed, and fsync'd before the mirror is attempted. Events fold by `task_id` through `PENDING`, `RUNNING`, `FAILED`, and `RESOLVED`.
+Purpose: optional Feishu mirror for partial multi-table write failures. The same-host source of truth is the append-only `${MINO_DATA_DIR}/compensation_tasks.jsonl` event log; every append is process-locked, flushed, and fsync'd before the mirror is attempted. Events fold by `task_id` through `PENDING`, `RUNNING`, `FAILED`, and `RESOLVED`.
 
 Automatic retry only accepts absolute compare-and-set targets of type `HOLDING_TARGET_SET`, `HOLDING_ZERO_DELETE`, `CASH_TARGET_SET`, or `HOLDINGS_SNAPSHOT_TARGET_SET`. Legacy delta payloads remain inspectable with `supported=false` but must not be replayed automatically.
 
@@ -367,7 +367,7 @@ Purpose: track Feishu schema migration status. This is a system-only table.
 
 ## SQLite Primary Storage Schema (v1)
 
-When `storage.backend: sqlite` is configured, `${PM_DATA_DIR}/portfolio.sqlite3`
+When `storage.backend: sqlite` is configured, `${MINO_DATA_DIR}/portfolio.sqlite3`
 (or `storage.sqlite.path`, permissions `0600`) is the primary business database.
 Connections are short-lived and explicitly closed in `finally` blocks. Write
 connections enable `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`,
@@ -402,14 +402,14 @@ Core tables defined in `src/storage/sqlite/schema.py` (DDL v1):
 | `effect_apply_receipts` | `effect_id` (PK), partial unique `(futu_posting_account, futu_posting_reference)` | Written in the same SQLite transaction as CASH holding mutations; backs deterministic `recover` and prevents duplicate Futu posting reference claims |
 | `batch_snapshot_operations` | `(account_id, client_operation_id)` (PK), `snapshot_id` (UNIQUE) | Schema v3 table written in the same SQLite transaction as `batch_snapshot` commits; stores canonical 64-hex `request_digest`, `preview_hash`, `write_seq`, and full `receipt_json` for safe idempotent retries and account-scoped receipt lookup |
 
-Companion technical workflow databases under `${PM_DATA_DIR}`:
+Companion technical workflow databases under `${MINO_DATA_DIR}`:
 - `cash_flow_effects.sqlite3`: Cash Flow effect versions, fingerprints, events, and effect receipts.
-- `pm_operation_state.sqlite3`: FX confirmations, durable Futu refresh inbox (`_connect_inbox_accept` keeps its dedicated 1-second timeout), NAV/operation receipt outboxes, and MMF transfer records.
+- `mino_operation_state.sqlite3`: FX confirmations, durable Futu refresh inbox (`_connect_inbox_accept` keeps its dedicated 1-second timeout), NAV/operation receipt outboxes, and MMF transfer records.
 
 Together with local evidence directories (`futu_sync_receipts/`,
 `nav_valuation_evidence/`, `compensation_tasks.jsonl`) and optional external
 `FUTU_MMF_FUNDING_DIR` manifests, these three SQLite databases form the
-consistent recovery set captured by `pm storage backup --mode consistent-recovery`.
+consistent recovery set captured by `mino admin storage backup --mode consistent-recovery`.
 
 Futu's narrowly authorized native-float source exception may choose an existing
 exact cost before diffing when the full identity and five zero-activity checks

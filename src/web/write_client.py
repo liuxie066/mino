@@ -25,7 +25,7 @@ def validate_api_base_url(value: str, web_port: int) -> str:
 
 
 class WriteError(Exception):
-    def __init__(self, status=503, code='WRITE_BACKEND_UNAVAILABLE', message='写入服务暂不可用，请稍后重试（只读页面不受影响）'):
+    def __init__(self, status=503, code='WRITE_BACKEND_UNAVAILABLE', message='写入服务暂不可用，请稍后重试，只读页面不受影响'):
         self.status, self.code, self.message = status, code, message
         super().__init__(message)
 
@@ -35,11 +35,15 @@ def mapped_error(status, code, *, holding=False):
                           holding and code in {'NUMERIC_PRECISION_EXCEEDED', 'CASH_PRECISION_EXCEEDED', 'INVALID_REQUEST'}):
         return WriteError(422, code, '持仓填写内容不符合要求，请核对券商、代码、类型、币种、数量、成本与合约乘数')
     groups = [
+        ({'LEGACY_ASSET_ID_CONFLICT'}, 409, 'LEGACY_ASSET_ID_CONFLICT', '该券商下已存在旧格式同标的代码，请先清理或迁移旧记录后再新增'),
         ({'RESERVED_FUTU_ASSET'}, 422, 'RESERVED_FUTU_ASSET', '富途在途资产为只读，无法手工维护'),
         ({'EFFECT_PREVIEW_STALE', 'HOLDING_MUTATION_CONFLICT'}, 409, 'EFFECT_PREVIEW_STALE', '预览依据已变化，请刷新后重新预览'),
         ({'PRECEDING_NAV_REQUIRED'}, 409, 'PRECEDING_NAV_REQUIRED', '缺少前一日正式净值，请先补齐后再确认'),
         ({'NEGATIVE_CASH_BALANCE'}, 422, 'NEGATIVE_CASH_BALANCE', '现金余额不足，确认后的余额不能为负'),
-        ({'INVALID_EFFECT_INPUT'}, 422, 'INVALID_EFFECT_INPUT', '请核对现金处理方式、富途凭证与到账时间'),
+        ({'FUTU_VOUCHER_REQUIRED'}, 422, 'FUTU_VOUCHER_REQUIRED', '当前属于异常核对场景，请补充填写富途凭证编号'),
+        ({'FUTU_SYNC_REQUIRED'}, 409, 'FUTU_SYNC_REQUIRED', '尚未等到入账日之后的富途已核验余额同步，请等待同步完成后再确认'),
+        ({'FUTU_POSTING_ALREADY_CLAIMED'}, 409, 'FUTU_POSTING_ALREADY_CLAIMED', '该笔富途入账记录已被其他现金流认领，请核对凭证编号避免重复'),
+        ({'INVALID_EFFECT_INPUT'}, 422, 'INVALID_EFFECT_INPUT', '请核对现金处理方式、富途入账日期或凭证信息'),
         ({'SERVICE_BACKUP_QUIESCING'}, 503, 'WRITE_BACKEND_QUIESCING', '系统正在执行数据备份，请稍后再试'),
         ({'UNSUPPORTED_STORAGE_BACKEND'}, 503, 'WRITE_BACKEND_UNAVAILABLE', '当前存储后端暂不支持写入操作'),
         ({'ACCOUNT_NOT_FOUND'}, 404, 'ACCOUNT_NOT_FOUND', '未找到该账户'),
@@ -47,7 +51,12 @@ def mapped_error(status, code, *, holding=False):
         ({'CASH_FLOW_DEDUP_CONFLICT', 'CASH_FLOW_PENDING_DUPLICATE', 'CASH_FLOW_STALE_DEDUP_CONFLICT'}, 409, 'CASH_FLOW_DUPLICATE', '同日期、同券商、同币种、同金额的现金流已存在或待核实'),
         ({'CASH_FLOW_REQUEST_ID_CONFLICT', 'CASH_FLOW_IDENTITY_CONFLICT'}, 409, 'IDEMPOTENCY_CONFLICT', '重复提交标识冲突，请刷新后重试'),
         ({'CASH_FLOW_VERSION_CONFLICT', 'HOLDING_VERSION_CONFLICT'}, 409, 'VERSION_CONFLICT', '该记录已被其他操作更新，请刷新后重试'),
+        ({'FX_CONFIRMATION_CONFLICT'}, 409, 'FX_CONFIRMATION_CONFLICT', '汇率确认记录已变化或存在冲突，请刷新后核对'),
+        ({'CASH_FLOW_ROW_DRIFTED'}, 409, 'CASH_FLOW_ROW_DRIFTED', '保存期间该笔现金流内容已发生变更，请刷新后重试'),
         ({'EFFECT_APPLYING_IN_PROGRESS'}, 409, 'EFFECT_IN_PROGRESS', '该记录关联的现金变动正在处理中，暂不可修改或删除'),
+        ({'EFFECT_COMPENSATION_PENDING'}, 409, 'EFFECT_COMPENSATION_PENDING', '确认执行未完全成功，已进入失败待人工核查状态，请刷新后核对现金余额与待处理记录'),
+        ({'EFFECT_CORRECTION_REQUIRED'}, 409, 'EFFECT_CORRECTION_REQUIRED', '确认期间现金流来源已变化，已生成新的修正待核对项，请刷新后核对'),
+        ({'EFFECT_ALREADY_FINALIZED'}, 409, 'EFFECT_ALREADY_FINALIZED', '该条现金影响此前已完成确认，请刷新查看最新状态'),
         ({'FUTU_MANAGED_HOLDING_READONLY', 'AMBIGUOUS_FUTU_BROKER_ALIAS'}, 409, 'FUTU_HOLDING_READONLY', '富途同步持仓为只读，无法手工修改或删除'),
         ({'AMBIGUOUS_BROKER_NAME'}, 409, 'BROKER_NAME_CONFLICT', '券商名称存在拼写或空格冲突，请使用统一名称'),
         ({'HOLDING_ALREADY_EXISTS'}, 409, 'HOLDING_ALREADY_EXISTS', '该券商下已存在相同代码的持仓，请直接编辑原记录'),
@@ -71,7 +80,10 @@ class WriteClient:
 
     def request(self, method, path, payload, username):
         # http.client connects directly: no environment proxies, DNS or redirect following.
-        if not re.fullmatch(r'/internal/web/v1/accounts/[a-z0-9_-]+/(?:cash-flows|holdings)(?:/[A-Za-z0-9_.:-]+|/effects/[A-Za-z0-9_.:-]+/(?:preview|confirm))?', path):
+        if (
+            any(seg in {'.', '..'} for seg in path.split('/'))
+            or not re.fullmatch(r'/internal/web/v1/accounts/[a-z0-9_-]+/(?:cash-flows|holdings)(?:/reconcile-fx|/[A-Za-z0-9_.:-]+(?:/delete-preview)?|/effects/[A-Za-z0-9_.:-]+/(?:preview|confirm))?', path)
+        ):
             raise WriteError(422, 'INVALID_REQUEST', '请求参数格式不正确')
         actor = 'mino_web:' + re.sub(r'[^A-Za-z0-9_.@-]', '_', username)[:64]
         connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=3)

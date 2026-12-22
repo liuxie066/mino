@@ -12,19 +12,34 @@ from typing import Optional
 
 
 CREDENTIALS_DIRECTORY_ENV = "CREDENTIALS_DIRECTORY"
-SECURE_FEISHU_CREDENTIALS_ENV = "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"
+SECURE_FEISHU_CREDENTIALS_ENV = "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"
+LEGACY_SECURE_FEISHU_CREDENTIALS_ENV = "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS"
 MAX_FEISHU_APP_SECRET_BYTES = 4096
 
-AGENT_APP_SECRET_CREDENTIAL = "pm-feishu-agent-app-secret"
-LISTENER_APP_SECRET_CREDENTIAL = "pm-feishu-listener-app-secret"
-QUALITY_READ_TOKEN_CREDENTIAL = "pm-quality-read-token"
-LYNX_API_TOKEN_CREDENTIAL = "pm-lynx-api-token"
-LYNX_API_SECONDARY_TOKEN_CREDENTIAL = "pm-lynx-api-secondary-token"
-LYNX_API_READ_TOKEN_CREDENTIAL = "pm-lynx-api-read-token"
-LYNX_API_READ_SECONDARY_TOKEN_CREDENTIAL = "pm-lynx-api-read-secondary-token"
-KEYCHAIN_SERVICE = "com.liuxie.portfolio-management"
-KEYCHAIN_BACKEND_ENV = "PM_CREDENTIAL_BACKEND"
-KEYCHAIN_FILE_ENV = "PM_KEYCHAIN_FILE"
+AGENT_APP_SECRET_CREDENTIAL = "mino-feishu-agent-app-secret"
+LISTENER_APP_SECRET_CREDENTIAL = "mino-feishu-listener-app-secret"
+QUALITY_READ_TOKEN_CREDENTIAL = "mino-quality-read-token"
+LYNX_API_TOKEN_CREDENTIAL = "mino-lynx-api-token"
+LYNX_API_SECONDARY_TOKEN_CREDENTIAL = "mino-lynx-api-secondary-token"
+LYNX_API_READ_TOKEN_CREDENTIAL = "mino-lynx-api-read-token"
+LYNX_API_READ_SECONDARY_TOKEN_CREDENTIAL = "mino-lynx-api-read-secondary-token"
+
+LEGACY_CREDENTIAL_NAMES: dict[str, str] = {
+    AGENT_APP_SECRET_CREDENTIAL: "pm-feishu-agent-app-secret",
+    LISTENER_APP_SECRET_CREDENTIAL: "pm-feishu-listener-app-secret",
+    QUALITY_READ_TOKEN_CREDENTIAL: "pm-quality-read-token",
+    LYNX_API_TOKEN_CREDENTIAL: "pm-lynx-api-token",
+    LYNX_API_SECONDARY_TOKEN_CREDENTIAL: "pm-lynx-api-secondary-token",
+    LYNX_API_READ_TOKEN_CREDENTIAL: "pm-lynx-api-read-token",
+    LYNX_API_READ_SECONDARY_TOKEN_CREDENTIAL: "pm-lynx-api-read-secondary-token",
+}
+
+KEYCHAIN_SERVICE = "com.liuxie.mino"
+LEGACY_KEYCHAIN_SERVICE = "com.liuxie.portfolio-management"
+KEYCHAIN_BACKEND_ENV = "MINO_CREDENTIAL_BACKEND"
+LEGACY_KEYCHAIN_BACKEND_ENV = "PM_CREDENTIAL_BACKEND"
+KEYCHAIN_FILE_ENV = "MINO_KEYCHAIN_FILE"
+LEGACY_KEYCHAIN_FILE_ENV = "PM_KEYCHAIN_FILE"
 SECURITY_TOOL = "/usr/bin/security"
 KEYCHAIN_TIMEOUT_SECONDS = 3
 
@@ -46,8 +61,27 @@ class FeishuCredentialConfigError(ValueError):
         return {"key": self.key, "error": self.code}
 
 
+def _read_credential_env(canonical_env: str, legacy_env: str, *, error_key: str) -> Optional[str]:
+    """Read canonical MINO_* env var with conflict-checked fallback to legacy PM_* name."""
+    canonical = os.environ.get(canonical_env)
+    legacy = os.environ.get(legacy_env)
+    c_val = str(canonical).strip() if canonical is not None else ""
+    l_val = str(legacy).strip() if legacy is not None else ""
+    if c_val and l_val and c_val != l_val:
+        raise FeishuCredentialConfigError("conflicting_env_configuration", error_key)
+    if c_val:
+        return c_val
+    if l_val:
+        return l_val
+    return None
+
+
 def secure_feishu_credentials_required() -> bool:
-    raw_value = os.environ.get(SECURE_FEISHU_CREDENTIALS_ENV)
+    raw_value = _read_credential_env(
+        SECURE_FEISHU_CREDENTIALS_ENV,
+        LEGACY_SECURE_FEISHU_CREDENTIALS_ENV,
+        error_key="feishu.credentials.secure_mode",
+    )
     if raw_value is None or not str(raw_value).strip():
         return False
     normalized = str(raw_value).strip().lower()
@@ -62,7 +96,14 @@ def secure_feishu_credentials_required() -> bool:
 
 
 def keychain_backend_enabled() -> bool:
-    backend = str(os.environ.get(KEYCHAIN_BACKEND_ENV) or "").strip()
+    backend = str(
+        _read_credential_env(
+            KEYCHAIN_BACKEND_ENV,
+            LEGACY_KEYCHAIN_BACKEND_ENV,
+            error_key="feishu.credentials.backend",
+        )
+        or ""
+    ).strip()
     if not backend:
         return False
     if backend != "keychain" or sys.platform != "darwin":
@@ -74,7 +115,14 @@ def read_keychain_credential(*, key: str, credential_name: str) -> str:
     """Read one pinned Keychain item without exposing command output in errors."""
     if CREDENTIALS_DIRECTORY_ENV in os.environ:
         raise FeishuCredentialConfigError("conflicting_credential_backend", key)
-    configured = str(os.environ.get(KEYCHAIN_FILE_ENV) or "")
+    configured = str(
+        _read_credential_env(
+            KEYCHAIN_FILE_ENV,
+            LEGACY_KEYCHAIN_FILE_ENV,
+            error_key=key,
+        )
+        or ""
+    )
     path = Path(configured)
     if not path.is_absolute():
         raise FeishuCredentialConfigError("invalid_keychain_file", key)

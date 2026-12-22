@@ -60,7 +60,7 @@ class PMQualityService:
         self.storage = storage
         self.receipt_store = receipt_store or FutuSyncEvidenceStore()
         self.artifact_store = artifact_store or QualityArtifactStore()
-        self.instance_id = instance_id or str(config.get("quality.instance_id", "portfolio-management-local"))
+        self.instance_id = instance_id or str(config.get("quality.instance_id", "mino-local"))
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
 
     def build(self, *, accounts: list[str]) -> dict[str, Any]:

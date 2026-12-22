@@ -305,7 +305,7 @@ def _expected_operation_schema() -> dict[str, Any]:
 
 def verify_operation_state_schema_readonly(
     conn: sqlite3.Connection,
-    label: str = "pm_operation_state.sqlite3",
+    label: str = "mino_operation_state.sqlite3",
 ) -> dict[str, str]:
     """Verify tables, column affinities/constraints/defaults, indexes, unique constraints, and version metadata read-only."""
     expected = _expected_operation_schema()

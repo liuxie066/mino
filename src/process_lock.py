@@ -44,7 +44,7 @@ def resolve_quiesce_data_dir(
     *,
     data_dir: Path | None = None,
 ) -> Path:
-    """Resolve the canonical host quiesce lock root (explicit data_dir or PM_DATA_DIR).
+    """Resolve the canonical host quiesce lock root (explicit data_dir or MINO_DATA_DIR).
 
     Never derives a separate lock root from an external database path, so all
     writers for the same instance share one host-quiesce.lock barrier.

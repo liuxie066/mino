@@ -127,10 +127,17 @@
   opacity: 1;
 }
 
-/* Sync/Lock Subtle Hover Fill */
-:is(button, a, .sync-pill):hover .mino-ico[data-icon="sync-lock"] .ico-fill {
-  fill: var(--mino-ico-fill-soft);
-  opacity: 1;
+/* Sync/Lock & Row Action Icon Subtle Hover Fill (fine pointer, enabled only) */
+@media (hover: hover) and (pointer: fine) {
+  :is(button:not(:disabled), a, .sync-pill):hover .mino-ico[data-icon="sync-lock"] .ico-fill,
+  button:not(:disabled):hover .mino-ico[data-icon="edit"] .ico-fill {
+    fill: var(--mino-ico-fill-soft);
+    opacity: 1;
+  }
+  button:not(:disabled):hover .mino-ico[data-icon="trash"] .ico-fill {
+    fill: currentColor;
+    opacity: 0.16;
+  }
 }
 
 /* Transform Origins */
@@ -179,19 +186,22 @@
   transform: rotate(180deg);
 }
 
-/* 5. Directional Hover Nudge (±2.5px) */
-:is(button, a):hover .mino-ico[data-icon="arrow-right"],
-:is(button, a):hover .mino-ico[data-icon="chevron-right"] {
-  transform: translateX(2.5px);
-}
-:is(button, a):hover .mino-ico[data-icon="back"] {
-  transform: translateX(-2.5px);
-}
-
-/* 6. Close × & Plus + Subtle Quarter-Turn on Hover */
-:is(button, a):hover .mino-ico .close-x,
-:is(button, a):hover .mino-ico .plus-cross {
-  transform: rotate(90deg);
+/* 5. Directional Hover Nudge (±2.5px) & 6. Close × / Plus + Quarter-Turn (fine pointer, enabled only) */
+@media (hover: hover) and (pointer: fine) {
+  :is(button:not(:disabled), a):hover .mino-ico[data-icon="arrow-right"],
+  :is(button:not(:disabled), a):hover .mino-ico[data-icon="chevron-right"] {
+    transform: translateX(2.5px);
+  }
+  :is(button:not(:disabled), a):hover .mino-ico[data-icon="back"] {
+    transform: translateX(-2.5px);
+  }
+  :is(button:not(:disabled), a):hover .mino-ico .close-x,
+  :is(button:not(:disabled), a):hover .mino-ico .plus-cross {
+    transform: rotate(90deg);
+  }
+  :is(button:not(:disabled), a):hover .mino-ico .gear-body {
+    transform: rotate(45deg);
+  }
 }
 
 /* 7. Password Eye / Eye-Off Real SVG <mask> Slash Draw-Out */
@@ -208,8 +218,8 @@
   stroke-dashoffset: 24;
   opacity: 0;
 }
-:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle]) .mino-ico .eye-slash,
-:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle]) .mino-ico .eye-mask-cut {
+:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle], [aria-pressed="false"][data-pw-toggle]) .mino-ico .eye-slash,
+:is(.is-eye-off, [data-eye-off="true"], [aria-pressed="false"][data-eye-toggle], [aria-pressed="false"][data-pw-toggle]) .mino-ico .eye-mask-cut {
   stroke-dashoffset: 0;
   opacity: 1;
 }

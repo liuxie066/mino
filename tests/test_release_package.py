@@ -57,6 +57,9 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
     assert not paths & {
         "AGENTS.md",
         "LESSONS.md",
+        "pm",
+        "scripts/pm.py",
+        "scripts/portfolio_scheduled_job.sh",
         "future-development-file.md",
         "scripts/publish_release.py",
         "scripts/export_om_openapi.py",
@@ -65,6 +68,11 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "contracts/lynx-api/v1.openapi.json",
     }
     assert {
+        "mino",
+        "scripts/mino.py",
+        "scripts/mino_scheduled_job.sh",
+        "src/cli/main.py",
+        "src/maintenance/legacy_migration.py",
         "scripts/migrate_feishu_to_sqlite.py",
         "scripts/serve_web.py",
         "src/storage/sqlite/storage.py",
@@ -80,6 +88,8 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "src/web/templates/index.html",
         "src/web/static/theme.css",
         "src/web/static/site.css",
+        "src/web/static/mino-icons-b.css",
+        "src/web/templates/icons.html",
         "src/web/static/site.js",
         "src/web/static/favicon.svg",
         "src/web/static/media/shore.mp4",
@@ -87,18 +97,20 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "src/web/static/media/LICENSE_SOURCE.md",
         "src/maintenance/sqlite_migration.py",
     } <= paths
-    runtime = tmp_path / f"portfolio-management-{version}"
+    runtime = tmp_path / f"mino-{version}"
     schema = runtime / "contracts/quality-monitoring/quality_status.v1.schema.json"
     jsonschema.Draft202012Validator.check_schema(json.loads(schema.read_text()))
     assert (runtime / "docs/schema.md").is_file()
-    assert os.access(runtime / "pm", os.X_OK)
-    assert os.access(runtime / "scripts/portfolio_scheduled_job.sh", os.X_OK)
-    environment = {**os.environ, "PORTFOLIO_CONFIG_FILE": str(runtime / "config.yaml"),
-                   "PM_DATA_DIR": str(tmp_path / "state")}
-    for arguments in (["--help"], ["config", "init", "--apply", "--confirm", "--json"]):
+    assert os.access(runtime / "mino", os.X_OK)
+    assert os.access(runtime / "scripts/mino_scheduled_job.sh", os.X_OK)
+    assert not (runtime / "pm").exists()
+    assert not (runtime / "scripts/pm.py").exists()
+    environment = {**os.environ, "MINO_CONFIG_FILE": str(runtime / "config.yaml"),
+                   "MINO_DATA_DIR": str(tmp_path / "state")}
+    for arguments in (["--help"], ["admin", "config", "init", "--apply", "--confirm", "--json"]):
         result = subprocess.run(
-            [sys.executable, str(runtime / "scripts/pm.py"), *arguments],
-            cwd=runtime, env=environment, capture_output=True, text=True, check=False,
+            [sys.executable, str(runtime / "scripts/mino.py"), *arguments],
+            cwd=runtime, env=environment, capture_output=True, text=True, check=False, timeout=30,
         )
         assert result.returncode == 0, result.stdout + result.stderr
     assert (runtime / "config.yaml").read_bytes() == (runtime / "config.example.yaml").read_bytes()
@@ -202,14 +214,14 @@ def test_offline_preparation_never_applies_services(bootstrap, tmp_path, missing
     assert len(calls) == (1 if missing else 2)
     if not missing:
         assert calls[1][-1] == "check"
-        receipt = json.loads((app / ".pm-prepared-release.json").read_text())
+        receipt = json.loads((app / ".mino-prepared-release.json").read_text())
         assert receipt["status"] == "prepared"
         assert receipt["version"] == environment["PACKAGE_VERSION"]
         assert receipt["package_sha256"] == hashlib.sha256(Path(environment["PACKAGE_ARCHIVE"]).read_bytes()).hexdigest()
-        assert receipt["files"]["scripts/pm.py"] == hashlib.sha256((app / "scripts/pm.py").read_bytes()).hexdigest()
+        assert receipt["files"]["scripts/mino.py"] == hashlib.sha256((app / "scripts/mino.py").read_bytes()).hexdigest()
         assert receipt["venv_config_sha256"] == hashlib.sha256((app / ".venv/pyvenv.cfg").read_bytes()).hexdigest()
     else:
-        assert json.loads((app / ".pm-prepared-release.json").read_text())["status"] == "source_verified"
+        assert json.loads((app / ".mino-prepared-release.json").read_text())["status"] == "source_verified"
     repeat = invoke("--ref", "v" + environment["PACKAGE_VERSION"], "--prepare-offline", str(wheels))
     assert repeat.returncode != 0
     assert not Path(environment["ASSET_LOG"]).exists()
@@ -302,8 +314,8 @@ def test_config_example_has_non_secret_sqlite_and_lynx_sections():
 
     raw = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
     parsed = yaml.safe_load(raw)
-    assert parsed["storage"] == {"backend": "feishu", "sqlite": {"path": ""}}
-    assert parsed["notifications"] == {"feishu": {"enabled": True}}
+    assert parsed["storage"] == {"backend": "sqlite", "sqlite": {"path": ""}}
+    assert parsed["notifications"] == {"feishu": {"enabled": False}}
     assert parsed["service"]["backup_quiesce"] == {"enabled": False}
     assert parsed["service"]["lynx_api"] == {
         "enabled": False,

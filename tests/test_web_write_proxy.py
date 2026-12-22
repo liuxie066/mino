@@ -168,3 +168,184 @@ def test_r2_holding_validation_errors_have_holding_guidance(code):
     error = mapped_error(422, code, holding=True)
     assert error.status == 422 and '持仓' in error.message and '数量' in error.message
     assert '汇率证据' not in error.message
+
+
+def test_p1b_internal_http_replay_and_409_compensation_sanitized():
+    from types import SimpleNamespace
+    from src.service.web_internal_http import _call
+    from src.web.write_client import mapped_error
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(portfolio_service=SimpleNamespace(cash_flow_api_service=lambda: None))))
+
+    # 1. Confirm passes through already_applied, idempotent_replay, and sanitized latest_effect outcome
+    replay_resp = _call(request, lambda _svc: {
+        'success': True,
+        'already_applied': True,
+        'idempotent_replay': True,
+        'effect': {
+            'effect_id': 'eff-1',
+            'version': 2,
+            'state': 'applied',
+            'mode': 'apply',
+            'target_source': 'estimated_current_plus_event',
+            'before': [{'quantity': '0.00'}],
+            'targets': [{'quantity': '100.00'}],
+            'updated_at': '2026-12-21T10:30:00',
+            'last_error': 'should-never-leak',
+        },
+    }, effect_operation=True)
+    assert replay_resp.status_code == 200
+    body = json.loads(replay_resp.body)
+    assert body['already_applied'] is True and body['idempotent_replay'] is True
+    assert body['latest_effect'] == {
+        'effect_id': 'eff-1',
+        'version': 2,
+        'state': 'applied',
+        'mode': 'apply',
+        'target_source': 'estimated_current_plus_event',
+        'outcome_kind': 'balance_adjusted',
+        'outcome_detail': 'applied_delta',
+        'balance_adjusted': True,
+        'updated_at_bj': '2026-12-21 10:30 BJ',
+    }
+    assert 'should-never-leak' not in replay_resp.body.decode()
+
+    # 2. compensation_pending and correction_required map to HTTP 409 (NOT 503) with zero raw error leak
+    for status_name, expected_code, eff_state, expected_kind in [
+        ('compensation_pending', 'EFFECT_COMPENSATION_PENDING', 'compensation_pending', 'failed'),
+        ('correction_required', 'EFFECT_CORRECTION_REQUIRED', 'applied', 'balance_adjusted'),
+    ]:
+        resp = _call(request, lambda _svc, s=status_name, es=eff_state: {
+            'success': False,
+            'status': s,
+            'error': 'Traceback /private/secret:8765',
+            'effect': {
+                'effect_id': 'eff-2',
+                'version': 1,
+                'state': es,
+                'mode': 'apply',
+                'target_source': 'estimated_current_plus_event',
+                'before': [{'quantity': '0.00'}],
+                'targets': [{'quantity': '50.00'}],
+                'last_error': 'raw-secret',
+                'updated_at': '2026-12-21T10:45:00',
+            },
+        }, effect_operation=True)
+        assert resp.status_code == 409
+        payload = json.loads(resp.body)
+        assert payload['success'] is False and payload['error_code'] == expected_code
+        assert payload['latest_effect']['outcome_kind'] == expected_kind
+        assert 'secret' not in resp.body.decode() and '8765' not in resp.body.decode()
+        mapped = mapped_error(resp.status_code, payload['error_code'])
+        assert mapped.status == 409 and mapped.code == expected_code
+        assert '日期、金额' not in mapped.message
+
+    # 3. EFFECT_ALREADY_FINALIZED maps to sanitized 409
+    finalized = mapped_error(409, 'EFFECT_ALREADY_FINALIZED')
+    assert finalized.status == 409 and finalized.code == 'EFFECT_ALREADY_FINALIZED'
+    assert '此前已完成确认' in finalized.message
+
+
+def test_p1b_transport_preserves_202_pending_scan():
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            self.send_response(202)
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                'success': True,
+                'record_id': 'cf_202',
+                'discovery_status': 'pending_scan',
+                'discovery_error': 'internal /private/secret',
+            }).encode())
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, data = WriteClient(f'http://127.0.0.1:{server.server_port}', 8767).request(
+            'POST', '/internal/web/v1/accounts/lx/cash-flows', {}, 'user'
+        )
+        assert status == 202
+        assert data['discovery_status'] == 'pending_scan'
+        assert 'discovery_error' not in data and 'secret' not in json.dumps(data)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_r1_proxy_dot_segment_rejection_error_mappings_v8_routes_and_password_rate_limit(tmp_path, monkeypatch):
+    from src.web.write_client import mapped_error
+
+    # DR-20 & DR-24: default 503 has zero parentheses; new 409 codes mapped cleanly; dot segments rejected
+    default_err = WriteError()
+    for ch in ('(', ')', '（', '）'):
+        assert ch not in default_err.message
+    for code in ('FX_CONFIRMATION_CONFLICT', 'CASH_FLOW_ROW_DRIFTED'):
+        mapped = mapped_error(409, code)
+        assert mapped.status == 409 and mapped.code == code
+        for ch in ('(', ')', '（', '）'):
+            assert ch not in mapped.message
+
+    wc = WriteClient('http://127.0.0.1:9', 8767)
+    for bad_path in (
+        '/internal/web/v1/accounts/../other/cash-flows',
+        '/internal/web/v1/accounts/./lx/cash-flows',
+        '/internal/web/v1/accounts/lx/%2e%2e/cash-flows',
+    ):
+        with pytest.raises(WriteError) as exc:
+            wc.request('POST', bad_path, {}, 'user')
+        assert exc.value.code == 'INVALID_REQUEST'
+
+    # V8 BFF gateway routes: /delete-preview, /reconcile-fx, DELETE reversal params, 6-field USD auto_fx, Futu posted_date
+    forwarded = []
+    def fake_request(_self, method, path, payload, actor):
+        forwarded.append((method, path, payload, actor))
+        if path.endswith('/reconcile-fx'):
+            return 200, {'success': True, 'updated': 0, 'still_pending': 0, 'timed_out': False}
+        if path.endswith('/delete-preview'):
+            return 200, {'success': True, 'requires_reversal_choice': False, 'mode': 'record_only'}
+        return 200, {'success': True, 'record_id': 'cf_v8'}
+
+    monkeypatch.setattr(WriteClient, 'request', fake_request)
+    client, headers = logged_client(tmp_path)
+    base = '/api/accounts/acct_primary/cash-flows'
+
+    # 6-field foreign cash flow omits manual FX fields -> BFF normalizes FX keys to None for auto_fx
+    r_usd = client.post(base, json={
+        'flow_date': '2026-12-21', 'broker': '中金财富', 'amount': '50',
+        'currency': 'USD', 'direction': 'DEPOSIT', 'client_request_id': 'req-v8-usd-6f',
+    }, headers=headers)
+    assert r_usd.status_code == 200
+    assert forwarded[-1][2]['currency'] == 'USD' and forwarded[-1][2]['exchange_rate'] is None
+
+    # Futu routine posted_date + arrival_confirmed without reference/posted_at passes gateway admission
+    r_prev = client.post(base + '/effects/eff1/preview', json={'futu_posting': {'posted_date': '2026-12-21', 'arrival_confirmed': True}}, headers=headers)
+    assert r_prev.status_code == 200 and forwarded[-1][2]['futu_posting'] == {'posted_date': '2026-12-21', 'arrival_confirmed': True}
+
+    # /delete-preview & DELETE atomic reversal params
+    r_dp = client.post(base + '/cf1/delete-preview', json={'external_action': 'apply_delta'}, headers=headers)
+    assert r_dp.status_code == 200 and forwarded[-1][1].endswith('/cash-flows/cf1/delete-preview')
+    r_del = client.request('DELETE', base + '/cf1', json={
+        'expected_updated_at_utc': '2026-12-21T00:00:00Z', 'confirm': True,
+        'reversal_action': 'apply_delta', 'auto_close_delete_effect': True,
+    }, headers=headers)
+    assert r_del.status_code == 200 and forwarded[-1][2]['auto_close_delete_effect'] is True
+
+    # /reconcile-fx
+    r_rec = client.post(base + '/reconcile-fx', json={}, headers=headers)
+    assert r_rec.status_code == 200 and forwarded[-1][1].endswith('/cash-flows/reconcile-fx')
+
+    # DR-23: POST /api/password rate-limits repeated failed attempts with 429
+    statuses = []
+    for _ in range(11):
+        resp = client.post('/api/password', json={
+            'current_password': 'wrong-password-123',
+            'new_password': 'new-password-456',
+            'confirmation': 'new-password-456',
+        }, headers=headers)
+        statuses.append(resp.status_code)
+    assert 429 in statuses, statuses

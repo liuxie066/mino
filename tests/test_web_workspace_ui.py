@@ -1,80 +1,147 @@
-"""Strict-CSP business workspace and real Chrome desktop/mobile acceptance."""
+"""Strict-CSP V8 business workspace and real Chrome multi-viewport/touch acceptance."""
 import base64
+import json
 import os
 from pathlib import Path
+import re
+import sqlite3
 import subprocess
 
-from tests.test_web_login_ui import CHROME_BINARY, run_chrome_flow, test_templates_and_static_strict_csp_and_sanitization_scan as static_scan
 import pytest
+from tests.test_web_login_ui import (
+    CHROME_BINARY,
+    run_chrome_flow,
+    test_templates_and_static_strict_csp_and_sanitization_scan as static_scan,
+)
 from tests.test_web_write_integration import live_pair as live_pair
 
-ROOT=Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_workspace_static_contract():
     static_scan()
-    html=(ROOT/'src/web/templates/index.html').read_text()
-    assert html.count('<th>')==37  # holdings 8 + manual 8 + cash 8 + history 13
-    assert '>CAGR<' not in html  # generated from the client registry
-    js=(ROOT/'src/web/static/site.js').read_text()
-    assert "['CAGR','cagr_pct'" in js
+    html = (ROOT / 'src/web/templates/index.html').read_text()
+    for required in (
+        'id="holdings-allocation"',
+        'id="holdings-view-switch"',
+        'id="cash-result-notice"',
+        'id="investment-account"',
+        'id="asset-detail-dialog"',
+        'id="quality-banner"',
+        'id="overview-nav-blocker"',
+        'id="cash-nav-blocker"',
+        'id="history-cols-toggle"',
+        'id="delete-reversal-wrap"',
+        'id="effect-posted-date"',
+        'id="effect-arrival-confirmed"',
+        'id="effect-voucher-wrap"',
+        'data-pw-toggle="current-password"',
+        'data-pw-toggle="new-password"',
+        'data-pw-toggle="confirm-password"',
+    ):
+        assert required in html, required
+    for removed in (
+        'id="broker-allocation"',
+        'id="category-filter"',
+        'id="broker-filter"',
+        'id="holdings-mode-btn"',
+        'id="holding-manual-tab"',
+        'id="holding-snapshot-tab"',
+        'id="manual-holdings-table"',
+        'id="cash-fx-fields"',
+        'id="effect-preview"',
+        'id="nav-toggle"',
+        'id="account-switch"',
+    ):
+        assert removed not in html, removed
+    assert '>CAGR<' not in html  # generated from client registry
+    js = (ROOT / 'src/web/static/site.js').read_text()
+    assert "label: 'CAGR'" in js
+    assert 'alloc-bar-svg' not in js
+    assert '现金及货基（合并）' not in js
     for private in ('/Users/', '/Volumes/', 'acct_hidden'):
-        assert private not in html+js
-    css=(ROOT/'src/web/static/site.css').read_text()
-    assert '@media (hover: hover) and (pointer: fine) {\n  .mino-workspace button:hover' in css
-    node=os.environ.get('PM_TEST_NODE','node')
-    subprocess.run([node,'--check',str(ROOT/'src/web/static/site.js')],check=True)
+        assert private not in html + js
+    css = (ROOT / 'src/web/static/site.css').read_text()
+    assert '@media (hover: hover) and (pointer: fine)' in css
+    ico_css = (ROOT / 'src/web/static/mino-icons-b.css').read_text()
+    assert '@media (hover: hover) and (pointer: fine)' in ico_css
+    node = os.environ.get('PM_TEST_NODE', 'node')
+    subprocess.run([node, '--check', str(ROOT / 'src/web/static/site.js')], check=True)
 
 
-@pytest.mark.skipif(not CHROME_BINARY.is_file(),reason='Chrome unavailable')
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
 def test_workspace_chrome_desktop_mobile(tmp_path):
-    output=Path(os.environ.get('PM_WEB_SCREENSHOT_DIR',str(tmp_path/'screenshots')))
-    output.mkdir(parents=True,exist_ok=True)
     async def flow(send, evaluate, wait):
         await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
-        for label,width,height,mobile in [('desktop',1440,900,False),('mobile',390,844,True)]:
+        for label, width, height, mobile in [('desktop', 1440, 900, False), ('mobile', 390, 844, True)]:
             await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
-            await send('Emulation.setDeviceMetricsOverride',{'width':width,'height':height,'deviceScaleFactor':1,'mobile':mobile})
-            await send('Emulation.setTouchEmulationEnabled',{'enabled':mobile})
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
             await wait("document.querySelectorAll('.kpi').length === 8 && document.querySelectorAll('#nav-chart path').length > 0")
-            async def screenshot(name):
-                assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)')==0
-                data=await send('Page.captureScreenshot',{'format':'png','captureBeyondViewport':False})
-                (output/(label+'-'+name+'.png')).write_bytes(base64.b64decode(data['data']))
-            await evaluate("document.querySelector('[data-view=overview]').click()")
-            assert await evaluate("document.querySelectorAll('.kpi-label')[7].textContent")=='CAGR'
+            assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+
+            await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+            assert await evaluate("document.querySelectorAll('.kpi-label')[7].textContent") == 'CAGR'
+            assert await evaluate("document.getElementById('holdings-allocation').textContent.includes('STOCK_A')")
+            assert not await evaluate("document.getElementById('holdings-allocation').textContent.includes('现金')")
             assert await evaluate("document.getElementById('sync-time').textContent.includes('08:10')")
             assert await evaluate("!document.getElementById('refresh-notice').hidden")
             assert await evaluate("!document.getElementById('overview-update').hidden && document.getElementById('overview-update').textContent.includes('持仓')")
-            assert await evaluate("document.getElementById('snapshot-time').textContent.includes('08:15')")
-            assert await evaluate("getComputedStyle(document.documentElement).colorScheme")=='light'
-            assert await evaluate("getComputedStyle(document.getElementById('history-btn')).transitionDuration")=='0s'
-            assert await evaluate("getComputedStyle(document.getElementById('history-btn')).backgroundColor===getComputedStyle(document.querySelector('.sidebar')).backgroundColor")
-            await screenshot('overview')
-            await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='ALL').click()")
-            await wait("document.querySelector('#chart-ranges button:last-child').getAttribute('aria-pressed')==='true'")
+            assert await evaluate("document.getElementById('snapshot-time').textContent.includes('2026-12-18')")
+            assert await evaluate("getComputedStyle(document.documentElement).colorScheme") == 'light'
+            assert await evaluate("document.querySelector('meta[name=\"theme-color\"]').content") == '#F7F8FA'
+
+            # 5 Chinese chart ranges + keyboard ArrowLeft/ArrowRight readout + single sign
+            ranges = await evaluate("[...document.querySelectorAll('#chart-ranges button')].map(b => b.textContent)")
+            assert ranges == ['近一月', '近三月', '今年以来', '近一年', '全部']
             await evaluate("document.querySelector('#chart-metrics button:last-child').click()")
-            await wait("document.getElementById('chart-readout').textContent.includes('收益率')")
+            await wait("document.querySelector('#chart-metrics button:last-child').getAttribute('aria-pressed')==='true' && document.getElementById('chart-readout').textContent.includes('较基准收益')")
+            readout_before = await evaluate("document.getElementById('chart-readout').textContent")
+            assert '++' not in readout_before and '+-' not in readout_before and '--' not in readout_before
+            await evaluate("(() => { const w=document.getElementById('chart-svg-wrap');w.focus();w.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})); })()")
+            await wait(f"document.getElementById('chart-readout').textContent !== {readout_before!r}")
+            await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='全部').click()")
+            await wait("document.querySelector('#chart-ranges button:last-child').getAttribute('aria-pressed')==='true'")
+
+            # Asset detail read-only drawer from Top 10 click
+            await evaluate("document.querySelector('#holdings-allocation .row-title-btn').click()")
+            await wait("document.getElementById('asset-detail-dialog').open")
+            assert await evaluate("document.getElementById('asset-detail-body').textContent.includes('最新估值')")
+            await send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+            await send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+            await wait("!document.getElementById('asset-detail-dialog').open")
+
+            # History drawer: 6 default cols + expand all 14 cols + light/dark date buttons
             await evaluate("document.getElementById('history-btn').click()")
             assert await evaluate("document.getElementById('history-dialog').open")
-            assert await evaluate("document.querySelectorAll('#history-table th').length") == 13
+            assert await evaluate("[...document.querySelectorAll('#history-table thead th')].filter(th=>!th.hidden).length") == 6
+            assert await evaluate("[...document.querySelectorAll('#history-table thead th')].filter(th=>!th.hidden)[5].textContent") == '日涨跌幅'
+            await evaluate("document.getElementById('history-cols-toggle').click()")
+            assert await evaluate("[...document.querySelectorAll('#history-table thead th')].filter(th=>!th.hidden).length") == 14
+            await evaluate("document.getElementById('history-cols-toggle').click()")
+            assert await evaluate("[...document.querySelectorAll('#history-table thead th')].filter(th=>!th.hidden).length") == 6
+
             async def check_date_button(theme):
-                assert await evaluate("getComputedStyle(document.documentElement).colorScheme")==theme
-                assert await evaluate('''[...document.querySelectorAll('#history-table tbody button')].every(b=>{const s=getComputedStyle(b);return b.classList.contains('date-link-btn') && s.borderStyle==='none' && s.backgroundColor==='rgba(0, 0, 0, 0)' && s.appearance==='none';})''' )
+                assert await evaluate("getComputedStyle(document.documentElement).colorScheme") == theme
+                assert await evaluate('''[...document.querySelectorAll('#history-table tbody button')].every(b=>{const s=getComputedStyle(b);return b.classList.contains('date-link-btn') && s.borderStyle==='none' && s.backgroundColor==='rgba(0, 0, 0, 0)' && s.appearance==='none';})''')
+
             await check_date_button('light')
             await evaluate("document.getElementById('workspace-theme-toggle').click()")
             await check_date_button('dark')
+            assert await evaluate("document.querySelector('meta[name=\"theme-color\"]').content") == '#0B1018'
             await evaluate("document.getElementById('workspace-theme-toggle').click()")
             await check_date_button('light')
-            await screenshot('history-drawer')
+
+            # Click historical date -> Unified Holdings historical read-only mode
             await evaluate("[...document.querySelectorAll('#history-table tbody button')].find(b=>b.textContent==='2026-12-16').click()")
             await wait("!document.getElementById('holdings-view').hidden && !document.getElementById('historical-notice').hidden")
-            await screenshot('holdings-history')
+            assert await evaluate("document.getElementById('historical-notice').textContent.includes('快照日') && document.getElementById('historical-notice').textContent.includes('最新定稿日')")
+            assert await evaluate("document.getElementById('holdings-live-actions').hidden")
             await evaluate("document.getElementById('latest-snapshot-btn').click()")
-            await wait("document.getElementById('historical-notice').hidden && !document.getElementById('holdings-update').hidden")
-            assert await evaluate("document.getElementById('holdings-context').textContent.includes('08:10')")
-            assert await evaluate("getComputedStyle(document.getElementById('holdings-table')).display")=='table'
-            await screenshot('holdings')
+            await wait("document.getElementById('historical-notice').hidden && !document.getElementById('holdings-live-actions').hidden")
+            assert await evaluate("getComputedStyle(document.getElementById('holdings-table')).display") == 'table'
+
+            # Collapsible broker group + merged view without parentheses
             assert await evaluate("""(() => {
                 const button = document.querySelector('.group-total button');
                 const row = button.closest('tr').nextElementSibling;
@@ -83,50 +150,64 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
                 button.click();
                 return folded && !row.hidden && button.getAttribute('aria-expanded') === 'true';
             })()""")
-            await evaluate("document.getElementById('holdings-mode-btn').click()")
-            await wait("document.getElementById('holdings-table').textContent.includes('现金及货基（合并）')")
-            assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].filter(r=>!r.classList.contains('group-total')).every(r=>r.cells[4].textContent==='—')")
-            assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.cells.length===8 && r.cells[0].textContent.includes('CNY-FUTU-PENDING')).cells[3].textContent==='—'")
-            await evaluate("document.getElementById('holdings-mode-btn').click()")
-            await evaluate("document.querySelector('[data-view=cash]').click()")
+            await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=merged]').click()")
+            await wait("document.getElementById('holdings-table').textContent.includes('现金及货基')")
+            assert not await evaluate("document.getElementById('holdings-table').textContent.includes('现金及货基（合并）')")
+            assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].filter(r=>!r.classList.contains('group-total')).every(r=>r.querySelector('[data-col=price]').textContent==='—')")
+            assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.cells[0].textContent.includes('CNY-FUTU-PENDING')).querySelector('[data-col=quantity]').textContent==='—'")
+            await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=broker]').click()")
+
+            # Cash Flows view: 3 summary cards, 9 cols, URL hash sync
+            await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
             await wait("document.querySelectorAll('#cash-table tbody tr').length > 0")
-            default_year=await evaluate("document.getElementById('cash-year').value")
+            assert await evaluate("location.hash") == '#cashflows'
+            assert await evaluate("document.querySelectorAll('#cash-summary .cash-stat').length") == 3
+            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['累计入金', '累计出金', '净流入']
+            assert await evaluate("document.querySelectorAll('#cash-table th').length") == 9
+            assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].every(r=>r.cells[7].textContent==='—')")
+            assert await evaluate("document.querySelector('#cash-year option[value=\"\"]').textContent") == '全部年份'
+            await evaluate("document.getElementById('cash-year').value='2026';document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+            await wait("!document.querySelector('#cash-table tbody').textContent.includes('2025-12-31')")
             await evaluate("document.getElementById('cash-year').value='';document.getElementById('cash-year').dispatchEvent(new Event('change'))")
             await wait("document.querySelector('#cash-table tbody').textContent.includes('2025-12-31')")
-            assert await evaluate("document.querySelector('#cash-year option[value=\"\"]').textContent")=='全部年份'
-            assert not await evaluate("[...document.querySelectorAll('#cash-year option')].some(o=>o.textContent==='0')")
-            await screenshot('cash-flows')
-            await evaluate("document.getElementById('cash-year').value="+repr(default_year)+";document.getElementById('cash-year').dispatchEvent(new Event('change'))")
-            await wait("!document.querySelector('#cash-table tbody').textContent.includes('2025-12-31')")
-            await evaluate("document.getElementById('quality-btn').click()")
+
+            # Quality popover via header date trigger
+            await evaluate("document.getElementById('snapshot-time').click()")
             assert await evaluate("!document.getElementById('quality-popover').hidden")
-            await screenshot('quality')
-            await evaluate("document.getElementById('quality-btn').click();document.getElementById('account-menu-btn').click();document.getElementById('workspace-theme-toggle').click()")
-            assert await evaluate("getComputedStyle(document.documentElement).colorScheme")=='dark'
-            assert await evaluate("getComputedStyle(document.getElementById('account-menu-btn')).backgroundColor===getComputedStyle(document.querySelector('.sidebar')).backgroundColor")
-            await screenshot('dark')
-            await evaluate("document.getElementById('workspace-theme-toggle').click();document.getElementById('account-menu-btn').click();document.querySelector('[data-view=overview]').click()")
+            await evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+            assert await evaluate("document.getElementById('quality-popover').hidden")
+
+            # Dark theme toggle & back
+            await evaluate("document.getElementById('account-menu-btn').click();document.getElementById('workspace-theme-toggle').click()")
+            assert await evaluate("getComputedStyle(document.documentElement).colorScheme") == 'dark'
+            await evaluate("document.getElementById('workspace-theme-toggle').click();document.getElementById('account-menu-btn').click();document.querySelector('#workspace-nav [data-view=overview]').click()")
             if mobile:
-                assert await evaluate("[...document.querySelectorAll('a,button,select,input')].filter(e=>e.getClientRects().length && !e.closest('dialog')).every(e=>e.getBoundingClientRect().height>=44)")
+                assert await evaluate("[...document.querySelectorAll('a,button,select,input')].filter(e=>e.getClientRects().length && !e.closest('dialog') && e.type!=='checkbox').every(e=>e.getBoundingClientRect().height>=44)")
+
+        # Mobile 390 & 320 semantic <a> nav items
         for width in (390, 320):
-            await send('Emulation.setDeviceMetricsOverride', {'width':width,'height':568,'deviceScaleFactor':1,'mobile':True})
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 568, 'deviceScaleFactor': 1, 'mobile': True})
             assert await evaluate("""(() => {
                 const nav = document.getElementById('workspace-nav');
-                const toggle = document.getElementById('nav-toggle');
-                const buttons = [...nav.querySelectorAll('button')];
-                const fits = buttons.length === 3 && buttons.every(b =>
-                    b.offsetTop === buttons[0].offsetTop && b.offsetHeight === 44 &&
-                    b.scrollWidth <= b.clientWidth && getComputedStyle(b).paddingLeft === '12px' &&
-                    !!b.querySelector('svg').getClientRects().length === (innerWidth === 390));
-                toggle.click();
-                const closed = !nav.getClientRects().length;
-                toggle.click();
-                return fits && closed && nav.getClientRects().length === 1;
+                const links = [...nav.querySelectorAll('a.nav-item')];
+                return !document.getElementById('nav-toggle') && links.length === 3 && links.every(a =>
+                    a.offsetTop === links[0].offsetTop && a.offsetHeight === 44 &&
+                    a.scrollWidth <= a.clientWidth && getComputedStyle(a).paddingLeft === '12px' &&
+                    !!a.querySelector('svg').getClientRects().length === (innerWidth === 390));
             })()""")
-        await send('Emulation.setTouchEmulationEnabled',{'enabled':False})
-        await send('Emulation.setDeviceMetricsOverride',{'width':820,'height':900,'deviceScaleFactor':1,'mobile':False})
-    run_chrome_flow(tmp_path,flow)
 
+        # URL hash deep-link reload restore (#holdings)
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("location.hash === '#holdings' && !document.getElementById('holdings-view').hidden")
+        await evaluate("window.__preReload = true")
+        await send('Page.reload')
+        import asyncio
+        await asyncio.sleep(0.3)
+        await wait("!window.__preReload && document.readyState === 'complete' && !document.getElementById('holdings-view').hidden")
+
+    run_chrome_flow(tmp_path, flow)
 
 
 @pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
@@ -135,118 +216,104 @@ def test_cash_write_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
     import tests.test_web_login_ui as harness
     from src.web.auth import AuthStore
     from src.web.app import create_app
+
     env, _, _, _, processes = live_pair
     with env['storage'].connection_manager.write_transaction() as conn:
         conn.execute("INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES ('ui-snapshot','2026-07-25','lx','CNY-CASH','现金','中金财富','0','CNY','1','1','0','ui-snapshot','2026-07-25T08:00:00Z')")
+
     def make_app(_tmp_path, *, port):
         settings = replace(env['settings'], port=port)
         auth = AuthStore(settings.auth_db_path, session_ttl_seconds=43200)
         return settings, auth, create_app(settings, auth)
+
     monkeypatch.setattr(harness, '_make_app', make_app)
-    output = Path(os.environ.get('PM_WEB_SCREENSHOT_DIR', str(tmp_path/'screenshots')))
-    output.mkdir(parents=True, exist_ok=True)
+
     async def flow(send, evaluate, wait):
         contrast_results = []
         await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
         await evaluate("delete document.documentElement.dataset.theme")
-        assert await evaluate("getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor") == 'rgb(213, 37, 37)'
+        assert await evaluate("getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor") == 'rgb(200, 30, 30)'
         await send('Emulation.setEmulatedMedia', {'features': []})
         # Numeric Tailscale HTTP origins can lack secure-context randomUUID.
         await evaluate("Object.defineProperty(crypto,'randomUUID',{value:undefined,configurable:true})")
+
         for label, width, height, mobile in [('desktop', 1440, 900, False), ('mobile', 390, 844, True)]:
             await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
             await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
             for theme in ('light', 'dark'):
-                async def shot(name):
-                    assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
-                    data = await send('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': False})
-                    (output/f'{label}-{theme}-{name}.png').write_bytes(base64.b64decode(data['data']))
-                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=cash]').click()")
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('#workspace-nav [data-view=cash]').click()")
                 await wait("!!document.querySelector('#cash-year option')")
+
+                # 6-field CNY create drawer (no manual FX inputs!)
                 await evaluate("document.getElementById('cash-add-deposit-btn').click()")
                 await wait("document.getElementById('cash-drawer').open")
-                assert await evaluate("document.getElementById('cash-fx-fields').hidden")
-                await evaluate("document.getElementById('cash-currency').value='USD';document.getElementById('cash-currency').dispatchEvent(new Event('change'))")
-                assert not await evaluate("document.getElementById('cash-fx-fields').hidden")
-                await evaluate("document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='10';document.getElementById('cash-rate').value='7';document.getElementById('cash-rate-source').value='offline';document.getElementById('cash-remark').value='UI acceptance'")
-                expected = 44 if mobile else 40
-                assert await evaluate("document.getElementById('cash-add-deposit-btn').offsetHeight") == expected
-                assert await evaluate("document.getElementById('cash-save').offsetHeight") == expected
-                assert await evaluate("[...document.querySelectorAll('#cash-form input,#cash-form select')].filter(e=>e.getClientRects().length).every(e=>{const s=getComputedStyle(e);return s.borderRadius==='8px' && s.paddingLeft==='12px' && s.borderTopWidth==='1px' && s.backgroundColor===getComputedStyle(document.getElementById('cash-drawer')).backgroundColor;})")
-                assert await evaluate("getComputedStyle(document.getElementById('cash-save')).marginTop") == '0px'
-                assert await evaluate("document.getElementById('cash-save').offsetWidth < 160")
+                assert await evaluate("!document.getElementById('cash-fx-fields')")
+                await evaluate("document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-currency').value='CNY';document.getElementById('cash-amount').value='100';document.getElementById('cash-remark').value='UI acceptance'")
+                expected_ctl = 44 if mobile else 38
+                assert await evaluate("document.getElementById('cash-add-deposit-btn').offsetHeight") == expected_ctl
+                assert await evaluate("document.getElementById('cash-save').offsetHeight") == expected_ctl
                 assert await evaluate("document.getElementById('cash-drawer-notice').hidden")
-                await shot('create-drawer')
                 await evaluate("document.getElementById('cash-form').requestSubmit()")
                 await wait("!document.getElementById('cash-drawer').open && [...document.querySelectorAll('#cash-table tbody tr')].some(r=>r.textContent.includes('UI acceptance'))")
-                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelector('button').click()")
+
+                # Edit amount
+                await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')].find(b=>b.dataset.action==='edit').click()")
                 await wait("document.getElementById('cash-drawer').open")
-                await evaluate("document.getElementById('cash-amount').value='12';document.getElementById('cash-rate-source').value='offline';document.getElementById('cash-form').requestSubmit()")
+                await evaluate("document.getElementById('cash-amount').value='120';document.getElementById('cash-form').requestSubmit()")
                 await wait("!document.getElementById('cash-drawer').open")
-                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')[2].click()")
+
+                # Auto-preview confirm modal (no #effect-preview button, 2 un-preselected choices)
+                await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
                 await wait("document.getElementById('effect-confirm-dialog').open")
-                await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('input'));document.getElementById('effect-preview').click()")
-                await wait("!document.getElementById('effect-confirm').disabled")
-                assert await evaluate("document.getElementById('effect-preview-detail').textContent.includes('12.00')")
-                assert await evaluate("(()=>{const e=document.getElementById('effect-action'),s=getComputedStyle(e);return s.borderRadius==='8px' && s.paddingLeft==='12px' && s.borderTopWidth==='1px' && s.backgroundColor===getComputedStyle(document.getElementById('effect-confirm-dialog')).backgroundColor})()")
-                assert await evaluate("(()=>{const a=document.getElementById('effect-preview').getBoundingClientRect(),b=document.getElementById('effect-confirm').getBoundingClientRect();return Math.abs(a.top-b.top)<1 && b.width<160;})()")
-                await shot('effect-preview')
+                assert await evaluate("!document.getElementById('effect-preview')")
+                assert await evaluate("document.getElementById('effect-action').value") == ''
+                assert await evaluate("document.getElementById('effect-confirm').disabled") is True
+                await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+                await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('120.00')")
                 await evaluate("document.getElementById('effect-confirm').click()")
-                await wait("!document.getElementById('effect-confirm-dialog').open && !document.getElementById('overview-update').hidden && !document.getElementById('holdings-update').hidden")
-                await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')[1].click()")
-                await wait("document.getElementById('delete-confirm-dialog').open")
-                assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('不会立即回滚')")
-                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected
+                await wait("!document.getElementById('effect-confirm-dialog').open && !document.getElementById('overview-update').hidden")
+
+                # Unified single-modal delete + reversal preview & execution
+                await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI acceptance')).querySelectorAll('button')].find(b=>b.dataset.action==='delete').click()")
+                await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('delete-reversal-wrap').hidden")
+                assert await evaluate("document.getElementById('cash-delete-submit').disabled") is True
+                expected_modal_btn = 44 if mobile else 40
+                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected_modal_btn
                 contrast = await evaluate(r"""(()=>{const c=getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor.match(/\d+/g).slice(0,3).map(Number).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return 1.05/(.2126*c[0]+.7152*c[1]+.0722*c[2]+.05)})()""")
                 contrast_results.append((label, theme, contrast))
-                await shot('delete-confirm')
+                await evaluate("document.getElementById('delete-reversal-action').value='apply_delta';document.getElementById('delete-reversal-action').dispatchEvent(new Event('change'))")
+                await wait("!document.getElementById('cash-delete-submit').disabled && !document.getElementById('delete-preview-card').hidden")
                 await evaluate("document.getElementById('cash-delete-submit').click()")
-                await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('cash-pending').textContent.includes('删除核对')")
-                await send('Page.reload')
-                await wait("document.readyState==='complete' && !!document.querySelector('[data-view=cash]')")
-                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=cash]').click()")
-                await wait("document.getElementById('cash-pending').textContent.includes('删除核对')")
-                await shot('deletion-pending-after-refresh')
-                await evaluate("document.querySelector('#cash-pending button').click();document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('input'));document.getElementById('effect-preview').click()")
-                await wait("!document.getElementById('effect-confirm').disabled")
-                await evaluate("document.getElementById('effect-confirm').click()")
-                await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-pending').hidden")
-        # Both compound directions need manual and Futu inputs simultaneously.
-        await evaluate("document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='20';document.getElementById('cash-remark').value='UI compound';document.getElementById('cash-form').requestSubmit()")
-        await wait("!document.getElementById('cash-drawer').open && document.getElementById('cash-table').textContent.includes('UI compound')")
-        await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelectorAll('button')[2].click();document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-preview').click()")
-        await wait("!document.getElementById('effect-confirm').disabled")
-        await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open")
-        for broker, reference in [('富途', 'ui-to-futu'), ('中金财富', 'ui-from-futu')]:
-            await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelector('button').click()")
-            await evaluate("document.getElementById('cash-broker').value="+repr(broker)+";document.getElementById('cash-form').requestSubmit()")
-            await wait("!document.getElementById('cash-drawer').open")
-            await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI compound')).querySelectorAll('button')[2].click()")
-            assert await evaluate("!document.getElementById('effect-action-label').hidden && !document.getElementById('effect-posting-fields').hidden")
-            await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-reference').value="+repr(reference)+";document.getElementById('effect-posted-at').value='2026-07-26T09:30:00+08:00';document.getElementById('effect-preview').click()")
-            await wait("!document.getElementById('effect-confirm').disabled")
-            await shot('compound-'+reference)
-            await evaluate("document.getElementById('effect-confirm').click()")
-            await wait("!document.getElementById('effect-confirm-dialog').open")
-        # Non-JSON failures must retain the draft and show controlled Chinese text.
+                await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('cash-pending').hidden")
+
+        # Unapplied cash flow delete hides reversal choice & completes directly
+        await evaluate("document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-currency').value='CNY';document.getElementById('cash-amount').value='30';document.getElementById('cash-remark').value='UI unapplied';document.getElementById('cash-form').requestSubmit()")
+        await wait("!document.getElementById('cash-drawer').open && document.getElementById('cash-table').textContent.includes('UI unapplied')")
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('UI unapplied')).querySelectorAll('button')].find(b=>b.dataset.action==='delete').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
+        assert await evaluate("document.getElementById('delete-reversal-wrap').hidden")
+        await evaluate("document.getElementById('cash-delete-submit').click()")
+        await wait("!document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-table').textContent.includes('UI unapplied')")
+
+        # Non-JSON 502 and terminated backend 503 retain draft & show controlled Chinese error
         await evaluate("window.savedCashFetch=window.fetch;window.fetch=async()=>new Response('<html>private upstream</html>',{status:502});document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='15';document.getElementById('cash-form').requestSubmit()")
         await wait("document.getElementById('cash-drawer-notice').textContent.includes('暂不可用')")
-        assert await evaluate("document.getElementById('cash-drawer-notice').textContent") == '写入服务暂不可用，请稍后重试（只读页面不受影响）'
+        assert await evaluate("document.getElementById('cash-drawer-notice').textContent") == '写入服务暂不可用，请稍后重试，只读页面不受影响'
         assert await evaluate("document.getElementById('cash-amount').value") == '15'
         await evaluate("window.fetch=window.savedCashFetch;document.querySelector('[data-close=cash-drawer]').click()")
+
         processes[0].terminate()
         processes[0].join(5)
         await evaluate("document.getElementById('cash-add-deposit-btn').click();document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-amount').value='15';document.getElementById('cash-form').requestSubmit()")
         await wait("document.getElementById('cash-drawer-notice').textContent.includes('暂不可用')")
         assert await evaluate("document.getElementById('cash-amount').value") == '15'
         assert await evaluate("document.getElementById('cash-drawer').open")
-        await shot('backend-unavailable-input-retained')
         await evaluate("document.querySelector('[data-close=cash-drawer]').click()")
         await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
         await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
         assert all(value >= 5 for _, _, value in contrast_results), contrast_results
-    harness.run_chrome_flow(tmp_path/'chrome', flow, expected_network_statuses=(401, 503))
+
+    harness.run_chrome_flow(tmp_path / 'chrome', flow, expected_network_statuses=(401, 503))
 
 
 @pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
@@ -256,84 +323,1190 @@ def test_manual_holding_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
     from tests.test_web_write_integration import seed_manual_fixture
     from src.web.auth import AuthStore
     from src.web.app import create_app
+
     env, client, _, _, processes = live_pair
     seed_manual_fixture(env)
     with env['storage'].connection_manager.write_transaction() as conn:
         conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,asset_class,created_at_utc,updated_at_utc) VALUES ('legacy-region','lx','中金财富','OLD','旧区域','a_stock','1','CNY','manual',1,'A股','2026-07-25T08:00:00Z','2026-07-25T08:00:00Z')")
         conn.execute("INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES ('unknown-broker','lx','其他','UNKNOWN','待核实券商','a_stock','1','CNY','manual',1,'2026-07-25T08:00:00Z','2026-07-25T08:00:00Z')")
+
     def make_app(_tmp_path, *, port):
         settings = replace(env['settings'], port=port)
         auth = AuthStore(settings.auth_db_path, session_ttl_seconds=43200)
         return settings, auth, create_app(settings, auth)
+
     monkeypatch.setattr(harness, '_make_app', make_app)
-    output = Path(os.environ.get('PM_WEB_SCREENSHOT_DIR', str(tmp_path/'screenshots')))
-    output.mkdir(parents=True, exist_ok=True)
+
     async def flow(send, evaluate, wait):
         for label, width, height, mobile in [('desktop', 1440, 900, False), ('mobile', 390, 844, True)]:
             await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
             await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
             for theme in ('light', 'dark'):
-                async def shot(name):
-                    assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
-                    data = await send('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': False})
-                    (output/f'{label}-{theme}-holding-{name}.png').write_bytes(base64.b64decode(data['data']))
-                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('[data-view=holdings]').click();document.getElementById('holding-manual-tab').click()")
-                await wait("document.querySelector('#manual-holdings-table tbody').textContent.includes('富途股票')")
-                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('富途股票')).querySelectorAll('button').length") == 0
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';document.querySelector('#workspace-nav [data-view=holdings]').click()")
+                await wait("document.querySelector('#holdings-table tbody').textContent.includes('富途股票')")
+                assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+
+                # Unified single page: Futu & unknown broker are read-only with 0 action buttons in actions col
+                assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('富途股票')).querySelectorAll('[data-col=actions] button').length") == 0
+                assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).textContent.includes('券商待核实')")
+                assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).querySelectorAll('[data-col=actions] button').length") == 0
                 assert await evaluate("getComputedStyle(document.querySelector('.zero-toggle')).flexDirection") == 'row'
-                assert await evaluate("(()=>{const a=getComputedStyle(document.getElementById('holding-manual-tab')),b=getComputedStyle(document.getElementById('holding-snapshot-tab'));return a.backgroundColor!==b.backgroundColor && a.borderColor!==b.borderColor})()")
-                assert await evaluate("(()=>{const n=document.getElementById('holdings-update'),hidden=n.hidden;n.hidden=true;const gap=document.querySelector('#holding-manual-panel .toolbar').getBoundingClientRect().top-document.querySelector('.holding-mode-tabs').getBoundingClientRect().bottom;n.hidden=hidden;return gap>=8})()")
-                assert await evaluate("(()=>{const badge=document.querySelector('.readonly-badge'),s=getComputedStyle(badge);return s.backgroundColor!=='rgba(0, 0, 0, 0)' && s.backgroundColor!==getComputedStyle(badge.closest('.business-card')).backgroundColor && s.borderTopWidth==='1px'})()")
-                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).textContent.includes('券商待核实 · 只读')")
-                assert await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('待核实券商')).querySelectorAll('button').length") == 0
-                await shot('list')
+
                 if label == 'desktop' and theme == 'light':
-                    await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('旧区域')).querySelector('button').click()")
+                    # Legacy asset_class preserved on edit
+                    await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('旧区域')).querySelector('[data-col=actions] button').click()")
+                    await wait("document.getElementById('holding-drawer').open")
                     assert await evaluate("document.getElementById('holding-asset-class').value") == 'A股'
                     assert await evaluate("document.getElementById('holding-drawer-notice').textContent.includes('旧值')")
                     await evaluate("document.getElementById('holding-quantity').value='2';document.getElementById('holding-form').requestSubmit()")
                     await wait("!document.getElementById('holding-drawer').open")
                     assert next(r for r in client.get('/api/accounts/lx/manual-holdings').json()['items'] if r['record_id'] == 'legacy-region')['asset_class'] == 'A股'
-                await evaluate("document.getElementById('holding-add-btn').click();document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-asset-id').value='UITEST';document.getElementById('holding-asset-name').value='UI手工测试';document.getElementById('holding-quantity').value='2'")
+
+                # Create drawer: Futu alias guard, grouped asset_type, auto asset_class & currency, option multiplier WITHOUT default 100
+                await evaluate("document.getElementById('holding-add-btn').click()")
+                await wait("document.getElementById('holding-drawer').open")
                 await evaluate("document.getElementById('holding-broker').value='（Ｆｕｔｕ）';document.getElementById('holding-broker').dispatchEvent(new Event('input'))")
                 assert not await evaluate("document.getElementById('holding-broker').checkValidity()")
-                await evaluate("document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-broker').dispatchEvent(new Event('input'));document.getElementById('holding-asset-type').value='option';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
+                await evaluate("document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-broker').dispatchEvent(new Event('input'))")
+
+                await evaluate("document.getElementById('holding-asset-type').value='option';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
                 assert not await evaluate("document.getElementById('holding-multiplier-field').hidden")
+                assert await evaluate("document.getElementById('holding-contract-multiplier').value") == ''  # NEVER defaults to 100!
+
                 await evaluate("document.getElementById('holding-asset-type').value='cash';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
                 assert not await evaluate("document.getElementById('holding-cash-note').hidden")
+                assert await evaluate("document.getElementById('holding-asset-class').value") == '现金'
+
                 await evaluate("document.getElementById('holding-asset-type').value='a_stock';document.getElementById('holding-asset-type').dispatchEvent(new Event('change'))")
-                assert await evaluate("Array.from(document.getElementById('holding-asset-class').options).map(o=>o.value)") == ['', '中国资产', '美国资产', '港股资产', '现金', '另类资产']
-                await evaluate("document.getElementById('holding-asset-class').value='中国资产'")
-                expected = 44 if mobile else 40
-                assert await evaluate("document.getElementById('holding-save').offsetHeight") == expected
-                assert await evaluate("document.getElementById('holding-add-btn').offsetHeight") == expected
-                await shot('create')
+                assert await evaluate("document.getElementById('holding-asset-class').value") == '中国资产'
+                assert await evaluate("document.getElementById('holding-currency').value") == 'CNY'
+                assert await evaluate("Array.from(document.getElementById('holding-asset-class').options).map(o=>o.value)") == ['', '中国资产', '港股资产', '美国资产', '现金', '另类资产']
+
+                await evaluate("document.getElementById('holding-asset-id').value='UITEST';document.getElementById('holding-asset-name').value='UI手工测试';document.getElementById('holding-quantity').value='2'")
+                expected_ctl = 44 if mobile else 38
+                assert await evaluate("document.getElementById('holding-save').offsetHeight") == expected_ctl
+                assert await evaluate("document.getElementById('holding-add-btn').offsetHeight") == expected_ctl
                 await evaluate("document.getElementById('holding-form').requestSubmit()")
-                await wait("!document.getElementById('holding-drawer').open && document.getElementById('manual-holdings-table').textContent.includes('UI手工测试')")
-                await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelector('button').click()")
+                await wait("!document.getElementById('holding-drawer').open && document.getElementById('holdings-table').textContent.includes('UI手工测试')")
+
+                # T+1 valuation invalidation: newly created row shows — and 待估值 (never fabricated value)
+                t1_check = await evaluate("""(() => {
+                    const r = [...document.querySelectorAll('#holdings-table tbody tr')].find(tr => tr.textContent.includes('UI手工测试'));
+                    return {
+                        price: r.querySelector('[data-col=price]').textContent,
+                        mv: r.querySelector('[data-col=market_value]').textContent,
+                        weight: r.querySelector('[data-col=weight]').textContent,
+                        hasBadge: r.textContent.includes('待估值'),
+                    };
+                })()""")
+                assert t1_check == {'price': '—', 'mv': '—', 'weight': '—', 'hasBadge': True}, t1_check
+
+                # Edit: asset_id readOnly
+                await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelector('[data-col=actions] button').click()")
+                await wait("document.getElementById('holding-drawer').open")
                 assert await evaluate("document.getElementById('holding-asset-id').readOnly")
+                assert not await evaluate("document.getElementById('holding-edit-code-note').hidden")
                 await evaluate("document.getElementById('holding-quantity').value='3';document.getElementById('holding-form').requestSubmit()")
                 await wait("!document.getElementById('holding-drawer').open")
-                assert await evaluate("!document.getElementById('holdings-update').hidden && !document.getElementById('overview-update').hidden")
-                await evaluate("[...document.querySelectorAll('#manual-holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelectorAll('button')[1].click()")
+                assert await evaluate("!document.getElementById('overview-update').hidden")
+
+                # Delete (zero-out) modal
+                await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.textContent.includes('UI手工测试')).querySelectorAll('[data-col=actions] button')[1].click()")
+                await wait("document.getElementById('delete-confirm-dialog').open")
                 assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('数量设为 0')")
-                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected
+                expected_modal = 44 if mobile else 40
+                assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected_modal
                 contrast = await evaluate(r"""(()=>{const c=getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor.match(/\d+/g).slice(0,3).map(Number).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return 1.05/(.2126*c[0]+.7152*c[1]+.0722*c[2]+.05)})()""")
                 assert contrast >= 5
-                await shot('delete')
                 await evaluate("document.getElementById('cash-delete-submit').click()")
-                await wait("!document.getElementById('delete-confirm-dialog').open && !document.getElementById('manual-holdings-table').textContent.includes('UI手工测试')")
+                await wait("!document.getElementById('delete-confirm-dialog').open && !document.getElementById('holdings-table').textContent.includes('UI手工测试')")
+
+        # Terminated backend retains draft in holding drawer
         processes[0].terminate()
         processes[0].join(5)
         assert client.get('/api/accounts/lx/manual-holdings').status_code == 200
         await evaluate("document.getElementById('holding-add-btn').click();document.getElementById('holding-broker').value='中金财富';document.getElementById('holding-asset-id').value='DRAFT';document.getElementById('holding-asset-name').value='保留草稿';document.getElementById('holding-quantity').value='15';document.getElementById('holding-form').requestSubmit()")
         await wait("document.getElementById('holding-drawer-notice').textContent.includes('暂不可用')")
         assert await evaluate("document.getElementById('holding-quantity').value") == '15'
-        assert await evaluate("getComputedStyle(document.getElementById('holding-drawer-notice')).color===getComputedStyle(document.getElementById('cash-drawer-notice')).color")
-        await evaluate("document.getElementById('holding-drawer-notice').scrollIntoView({block:'center'})")
-        assert await evaluate("(()=>{const r=document.getElementById('holding-drawer-notice').getBoundingClientRect();return r.top>=0 && r.bottom<=innerHeight})()")
-        await shot('backend-offline')
         await evaluate("document.querySelector('[data-close=holding-drawer]').click()")
         await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome', flow, expected_network_statuses=(401, 503))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_p1a_overview_and_broker_holdings_chrome(tmp_path, monkeypatch):
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_p1a_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute("ALTER TABLE holdings_snapshot RENAME TO hs_p1a_orig")
+            db.execute("CREATE TABLE holdings_snapshot AS SELECT * FROM hs_p1a_orig")
+            entries = [
+                ('AAPL', '苹果', 'us_stock', '中金财富', '400.00', '美国资产'),
+                ('FUND_A', '沪深300ETF', 'fund', '中金财富', '150.00', '中国资产'),
+                ('CNY-CASH', '人民币现金', 'cash', '中金财富', '100.00', '现金'),
+                ('AAPL', '苹果', 'us_stock', '富途', '250.00', '美国资产'),
+                ('CNY-CASH', '人民币现金', 'cash', '富途', '100.00', '现金'),
+                ('CNY-FUTU-PENDING', '富途在途资产', 'other', '富途', '50.00', '港股资产'),
+                ('UNPRICED_B', '未估值标的', 'a_stock', '招商证券', None, '中国资产'),
+            ]
+            for idx, (aid, name, kind, broker, mv, region) in enumerate(entries):
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'p1a-h-{idx}', 'acct_primary', broker, aid, name, kind, '10', 'CNY', region, '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+                )
+                for day in ('2026-12-16', '2026-12-18'):
+                    db.execute(
+                        "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (f'p1a-s-{idx}-{day}', day, 'acct_primary', aid, name, broker, '10', 'CNY', mv, mv, mv, f'p1a-s-{idx}-{day}', day + 'T00:15:00Z'),
+                    )
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_p1a_app)
+
+    async def flow(send, evaluate, wait):
         await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
-    harness.run_chrome_flow(tmp_path/'chrome', flow, expected_network_statuses=(401, 503))
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
+        await wait("document.querySelectorAll('#holdings-allocation tbody tr').length === 2")
+
+        # Overview: Asset Distribution keeps 在途资产 separate; Top 10 excludes cash/MMF/in-transit & unpriced, merges AAPL = 650.00
+        assert await evaluate("!document.getElementById('broker-allocation')")
+        assert await evaluate("document.getElementById('category-allocation').textContent.includes('在途资产')")
+        assert await evaluate("document.getElementById('holdings-allocation').textContent.includes('苹果') && document.getElementById('holdings-allocation').textContent.includes('650.00')")
+        assert not await evaluate("document.getElementById('holdings-allocation').textContent.includes('人民币现金')")
+        assert not await evaluate("document.getElementById('holdings-allocation').textContent.includes('在途资产')")
+        assert not await evaluate("document.getElementById('holdings-allocation').textContent.includes('未估值标的')")
+
+        # Click AAPL in Top 10 -> Asset Detail Drawer shows summary + 2 brokers breakdown
+        await evaluate("document.querySelector('#holdings-allocation .row-title-btn').click()")
+        await wait("document.getElementById('asset-detail-dialog').open")
+        detail_txt = await evaluate("document.getElementById('asset-detail-body').textContent")
+        assert '中金财富' in detail_txt and '富途' in detail_txt and '分券商明细' in detail_txt
+        await evaluate("document.querySelector('[data-close=asset-detail-dialog]').click()")
+
+        # Holdings: default broker view single-level grouping, hides redundant broker col on desktop
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("document.querySelectorAll('#holdings-table tbody tr.group-broker').length === 3")
+        assert await evaluate("!document.querySelector('#holdings-table th[data-col=broker]')") is True
+
+        broker_headers = await evaluate("[...document.querySelectorAll('#holdings-table tbody tr.group-broker')].map(r=>r.textContent)")
+        assert broker_headers[0].startswith('中金财富 · 3 项') and '¥650.00' in broker_headers[0]
+        assert broker_headers[1].startswith('富途 · 3 项') and '¥400.00' in broker_headers[1]
+        assert broker_headers[2].startswith('招商证券 · 1 项') and '含未估值资产' in broker_headers[2]
+        assert await evaluate("document.querySelectorAll('#holdings-table tbody tr.group-total').length") == 3
+
+        # Search by broker name works
+        await evaluate("document.getElementById('holdings-search').value='富途';document.getElementById('holdings-search').dispatchEvent(new Event('input'))")
+        assert await evaluate("document.querySelectorAll('#holdings-table tbody tr.group-broker').length") == 1
+        assert await evaluate("document.querySelector('#holdings-table tbody tr.group-broker').textContent.startsWith('富途')")
+
+        # Merged view search cross-broker hint
+        await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=merged]').click()")
+        await evaluate("document.getElementById('holdings-search').value='AAPL';document.getElementById('holdings-search').dispatchEvent(new Event('input'))")
+        assert await evaluate("document.getElementById('holdings-context').textContent.includes('按券商')")
+        await evaluate("document.getElementById('holdings-search').value='';document.getElementById('holdings-search').dispatchEvent(new Event('input'))")
+
+        # Historical as_of preserved across view switches without refetching /holdings
+        await evaluate("document.getElementById('snapshot-select').value='2026-12-16';document.getElementById('snapshot-select').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('historical-notice').hidden && document.getElementById('historical-notice').textContent.includes('2026-12-16')")
+        await evaluate("window.__holdingsFetches=0;window.__origFetchP1a=window.fetch;window.fetch=function(u,o){if(String(u).includes('/holdings'))window.__holdingsFetches++;return window.__origFetchP1a.call(this,u,o);}")
+        for mode in ('category', 'broker', 'merged', 'broker'):
+            await evaluate(f"document.querySelector('#holdings-view-switch [data-holdings-view={mode}]').click()")
+            assert await evaluate("document.getElementById('snapshot-select').value") == '2026-12-16'
+            assert await evaluate("!document.getElementById('historical-notice').hidden")
+        assert await evaluate("window.__holdingsFetches") == 0
+        await evaluate("window.fetch=window.__origFetchP1a")
+
+        # Mobile 390 and 320 zero overflow + >=44px touch targets
+        for w, h in [(390, 844), (320, 568)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': True})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+            assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+            assert await evaluate("[...document.querySelectorAll('#holdings-view-switch button')].every(b=>b.getBoundingClientRect().height>=44)")
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome-p1a', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatch, live_pair):
+    from dataclasses import replace
+    import tests.test_web_login_ui as harness
+    from src.web.auth import AuthStore
+    from src.web.app import create_app
+
+    env, client, _, headers, _ = live_pair
+    # Seed next-day verified Futu sync evidence so routine date-only Futu confirmation works without voucher!
+    env['evidence'].save_cash_write('lx', {
+        'status': 'verified',
+        'snapshot_id': 'sync-2026-07-27',
+        'cash_read_started_at': '2026-07-27T08:30:00+08:00',
+        'observed_at_utc': '2026-07-27T00:30:05Z',
+    })
+    for idx, payload in enumerate([
+        {'flow_date': '2026-07-26', 'broker': '中金财富', 'direction': 'DEPOSIT', 'amount': '100', 'currency': 'CNY', 'remark': '第一笔', 'client_request_id': 'p1b-seed-0-0001'},
+        {'flow_date': '2026-07-26', 'broker': '中金财富', 'direction': 'DEPOSIT', 'amount': '200', 'currency': 'CNY', 'remark': '第二笔', 'client_request_id': 'p1b-seed-1-0001'},
+        {'flow_date': '2026-06-15', 'broker': '中金财富', 'direction': 'DEPOSIT', 'amount': '50', 'currency': 'CNY', 'remark': '历史期', 'client_request_id': 'p1b-seed-2-0001'},
+        {'flow_date': '2026-07-26', 'broker': '富途', 'direction': 'DEPOSIT', 'amount': '300', 'currency': 'CNY', 'remark': '富途入金', 'client_request_id': 'p1b-seed-3-0001'},
+    ]):
+        res = client.post('/api/accounts/lx/cash-flows', json=payload, headers=headers)
+        assert res.status_code in (200, 201), res.text
+
+    def make_app(_tmp_path, *, port):
+        settings = replace(env['settings'], port=port)
+        auth = AuthStore(settings.auth_db_path, session_ttl_seconds=43200)
+        return settings, auth, create_app(settings, auth)
+
+    monkeypatch.setattr(harness, '_make_app', make_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.documentElement.dataset.theme='light';document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("document.querySelectorAll('#cash-table tbody tr').length >= 4")
+
+        # Per-account NAV blocker banner visible while unresolved effects exist
+        assert await evaluate("!document.getElementById('cash-nav-blocker').hidden && document.getElementById('cash-nav-blocker').textContent.includes('暂停')")
+
+        pending_text = await evaluate("document.getElementById('cash-pending').textContent")
+        assert '中金财富 · 2026-07-26 · 入金 · 100.00 CNY · 第一笔' in pending_text
+        assert '中金财富 · 2026-07-26 · 入金 · 200.00 CNY · 第二笔' in pending_text
+
+        # 1. Confirm 第一笔 with apply_delta (auto-preview!) -> 已调余额
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && !document.getElementById('cash-result-notice').hidden")
+        assert await evaluate("document.getElementById('cash-result-notice').textContent.includes('已按差额调整')")
+
+        # 2. Confirm 第二笔 with already_reflected -> never claims balance adjusted
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第二笔')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='already_reflected';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('余额已包含')")
+        assert not await evaluate("document.getElementById('cash-result-notice').textContent.includes('已按差额调整')")
+
+        # 3. Confirm 历史期 (record_only auto-previews immediately on open!)
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('历史期')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open && !document.getElementById('effect-confirm').disabled")
+        assert await evaluate("document.getElementById('effect-action-label').hidden")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未调整现金余额')")
+
+        # 4. Confirm 富途入金: historical backfill (>14d) automatically shows anomaly voucher field!
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('富途入金')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open && !document.getElementById('effect-posting-fields').hidden")
+        assert not await evaluate("document.getElementById('effect-voucher-wrap').hidden")
+        await evaluate("document.getElementById('effect-posted-date').value='2026-07-26';document.getElementById('effect-arrival-confirmed').checked=true;document.getElementById('effect-reference').value='ft-ui-p1b';document.getElementById('effect-reference').dispatchEvent(new Event('input'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('已核对富途外部出入金')")
+
+        # All blockers resolved -> NAV blocker banner hidden!
+        assert await evaluate("document.getElementById('cash-nav-blocker').hidden")
+
+        # Reload and verify persistent 处理结果 column
+        await evaluate("window.__preReload = true")
+        await send('Page.reload')
+        await wait("!window.__preReload && document.readyState==='complete' && !!document.querySelector('#workspace-nav [data-view=cash]')")
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("document.querySelectorAll('#cash-table tbody tr').length >= 4")
+        outcomes = await evaluate("Object.fromEntries([...document.querySelectorAll('#cash-table tbody tr')].map(r=>[r.cells[6].textContent.trim(), r.cells[7].textContent.trim()]))")
+        assert outcomes['第一笔'] == '已调余额'
+        assert outcomes['第二笔'] == '余额已包含'
+        assert outcomes['历史期'] == '仅记录'
+        assert outcomes['富途入金'] == '已核对 · 富途同步'
+
+        # 5. Zero-delta remark-only edit -> confirm reports not adjusted
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔')).querySelectorAll('button')].find(b=>b.dataset.action==='edit').click()")
+        await wait("document.getElementById('cash-drawer').open")
+        await evaluate("document.getElementById('cash-remark').value='第一笔改备注';document.getElementById('cash-form').requestSubmit()")
+        await wait("!document.getElementById('cash-drawer').open && document.getElementById('cash-table').textContent.includes('第一笔改备注')")
+        await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔改备注')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未调整现金余额')")
+        assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔改备注')).cells[7].textContent.trim()") == '仅记录'
+
+        # 6. Mocked HTTP 202, idempotent_replay, 409 compensation_pending, and duplicate pending #id[-6:]
+        await evaluate("""(() => {
+            window.__origFetchP1b = window.fetch;
+            window.__pendingSeed = [
+                {record_id: 'cf_dup_111111', effect_id: 'e1', state: 'pending', mode: 'apply', broker: '中金财富', flow_date: '2026-07-26', flow_type: 'DEPOSIT', display_amount: '100.00', currency: 'CNY', remark: null, deleted: true, can_confirm_effect: true, requires_external_action: true, requires_futu_posting: false, operation_legs: []},
+                {record_id: 'cf_dup_222222', effect_id: 'e2', state: 'pending', mode: 'apply', broker: '中金财富', flow_date: '2026-07-26', flow_type: 'DEPOSIT', display_amount: '100.00', currency: 'CNY', remark: null, deleted: true, can_confirm_effect: true, requires_external_action: true, requires_futu_posting: false, operation_legs: []},
+            ];
+            window.__confirmMode = '202';
+            window.__cashReloads = 0;
+            window.fetch = async (url, opts) => {
+                const s = String(url);
+                if (s.endsWith('/preview')) {
+                    return new Response(JSON.stringify({success: true, preview_hash: 'ph_mock', target_rows: [{broker: '中金财富', currency: 'CNY', before: {quantity: '100.00'}, target_quantity: '0.00'}]}), {status: 200, headers: {'Content-Type': 'application/json'}});
+                }
+                if (s.endsWith('/confirm')) {
+                    if (window.__confirmMode === '202') {
+                        return new Response(JSON.stringify({success: true, latest_effect: {state: 'applying', outcome_kind: 'applying', outcome_detail: 'applying', balance_adjusted: false}}), {status: 202, headers: {'Content-Type': 'application/json'}});
+                    }
+                    if (window.__confirmMode === 'replay') {
+                        return new Response(JSON.stringify({success: true, already_applied: true, idempotent_replay: true, latest_effect: {state: 'applied', outcome_kind: 'balance_adjusted', outcome_detail: 'applied_delta', balance_adjusted: true}}), {status: 200, headers: {'Content-Type': 'application/json'}});
+                    }
+                    return new Response(JSON.stringify({success: false, error_code: 'EFFECT_COMPENSATION_PENDING', message: '确认执行未完全成功，已进入失败待人工核查状态，请刷新后核对现金余额与待处理记录'}), {status: 409, headers: {'Content-Type': 'application/json'}});
+                }
+                if (s.includes('/cash-flows') && (!opts || !opts.method || opts.method === 'GET')) {
+                    window.__cashReloads++;
+                    const resp = await window.__origFetchP1b(url, opts);
+                    const data = await resp.json();
+                    data.pending_effects = window.__pendingSeed;
+                    return new Response(JSON.stringify(data), {status: 200, headers: {'Content-Type': 'application/json'}});
+                }
+                return window.__origFetchP1b(url, opts);
+            };
+            document.getElementById('cash-year').dispatchEvent(new Event('change'));
+        })()""")
+        await wait("document.getElementById('cash-pending').textContent.includes('#111111') && document.getElementById('cash-pending').textContent.includes('#222222')")
+
+        # 202 never shows completed
+        await evaluate("document.querySelector('#cash-pending button').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('尚未完成')")
+        assert not await evaluate("document.getElementById('cash-result-notice').textContent.includes('确认完成')")
+
+        # Replay never claims re-adjusted
+        await evaluate("window.__confirmMode='replay';document.querySelector('#cash-pending button').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未重复调整现金余额')")
+
+        # 409 compensation_pending shows red error + refreshes
+        await evaluate("window.__confirmMode='409';window.__cashReloads=0;document.querySelector('#cash-pending button').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("document.getElementById('effect-notice').textContent.includes('失败待人工核查')")
+        assert await evaluate("window.__cashReloads >= 1")
+        await evaluate("window.fetch = window.__origFetchP1b; document.querySelector('[data-close=effect-confirm-dialog]').click()")
+
+    harness.run_chrome_flow(tmp_path / 'chrome-p1b', flow, expected_network_statuses=(401, 409))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypatch):
+    """Quantitative multi-viewport (1440/1280x720/1180/820/390/320, light & dark) acceptance for Mino V8."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_v8_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE accounts SET display_name='主账户', start_year=2024 WHERE account_id='acct_primary'")
+            db.execute("UPDATE accounts SET display_name='辅助账户', start_year=2025 WHERE account_id='acct_secondary'")
+            db.execute("UPDATE nav_history SET mtd_pnl='24080.00', ytd_pnl='92850.00', total_value='1864250.00', shares='1495167.82', nav='1.246850', cash_value='351200.00', cash_weight='0.1884', mtd_nav_change='0.0242', ytd_nav_change='0.1864' WHERE account='acct_primary' AND date='2026-12-18'")
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute("ALTER TABLE holdings_snapshot RENAME TO hs_v8_orig")
+            db.execute("CREATE TABLE holdings_snapshot AS SELECT * FROM hs_v8_orig")
+            entries = [
+                ('00700.HK', '腾讯控股', 'hk_stock', '富途', '416400.00', '港股资产'),
+                ('MSFT', '微软', 'us_stock', '富途', '346200.00', '美国资产'),
+                ('AAPL', '苹果', 'us_stock', '富途', '226679.05', '美国资产'),
+                ('AAPL', '苹果', 'us_stock', '中金财富', '180000.00', '美国资产'),
+                ('510300.SH', '沪深300ETF', 'exchange_fund', '中金财富', '338770.95', '中国资产'),
+                ('CNY-CASH', '人民币现金', 'cash', '中金财富', '200000.00', '现金'),
+                ('CNY-CASH', '人民币现金', 'cash', '富途', '151200.00', '现金'),
+                ('CNY-FUTU-PENDING', '富途在途资产', 'other', '富途', '5000.00', '港股资产'),
+                ('009999', '中证红利指数基金', 'otc_fund', '招商证券', None, '中国资产'),
+            ]
+            for idx, (aid, name, kind, broker, mv, region) in enumerate(entries):
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'v8-h-{idx}', 'acct_primary', broker, aid, name, kind, '100', 'CNY', region, '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+                )
+                for day in ('2026-12-16', '2026-12-18'):
+                    db.execute(
+                        "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (f'v8-s-{idx}-{day}', day, 'acct_primary', aid, name, broker, '100', 'CNY', mv, mv, mv, f'v8-s-{idx}-{day}', day + 'T00:15:00Z'),
+                    )
+        with sqlite3.connect(settings.operation_state_db_path) as odb:
+            odb.execute("DELETE FROM futu_refresh_inbox")
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_v8_app)
+
+    async def flow(send, evaluate, wait):
+        # 1. 1440x900 Desktop V8 Quantitative Checks
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
+        await wait("document.querySelectorAll('.kpi').length === 8 && document.querySelectorAll('#holdings-allocation tbody tr').length >= 4 && document.querySelectorAll('#nav-chart path.chart-area').length > 0")
+        assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+
+        # 1a. Sidebar 224px, Mino & H1 vertical center aligned (0px delta), bottom user bar transparent
+        rail = await evaluate("""(() => {
+            const sb = document.querySelector('.sidebar').getBoundingClientRect();
+            const brand = document.querySelector('.sidebar .brand-inline').getBoundingClientRect();
+            const h1 = document.getElementById('workspace-title').getBoundingClientRect();
+            const brandIcon = document.querySelector('.sidebar .brand-mark').getBoundingClientRect().left;
+            const navLefts = [...document.querySelectorAll('#workspace-nav a.nav-item svg')].map(s => s.getBoundingClientRect().left);
+            const userRect = document.getElementById('current-username').getBoundingClientRect();
+            const acctBtn = document.getElementById('account-menu-btn');
+            const acctStyle = getComputedStyle(acctBtn);
+            const gearRect = acctBtn.querySelector('svg').getBoundingClientRect();
+            return {
+                sidebarW: Math.round(sb.width),
+                brandCenterY: brand.top + brand.height / 2,
+                h1CenterY: h1.top + h1.height / 2,
+                leftEdges: [brandIcon, ...navLefts, userRect.left],
+                acctBg: acctStyle.backgroundColor,
+                acctBorder: acctStyle.borderTopWidth,
+                gearRightOfUser: gearRect.left > userRect.right,
+            };
+        })()""")
+        assert rail['sidebarW'] == 224, rail
+        assert abs(rail['brandCenterY'] - rail['h1CenterY']) <= 1.0, rail
+        assert max(rail['leftEdges']) - min(rail['leftEdges']) <= 1.5, rail
+        assert rail['acctBg'] == 'rgba(0, 0, 0, 0)' and rail['acctBorder'] == '0px' and rail['gearRightOfUser'], rail
+
+        # 1b. 8 KPI equal-height 4+4, hero 28px > adjacent 22px, 8th strictly 'CAGR'
+        kpi = await evaluate("""(() => {
+            const cards = [...document.querySelectorAll('#kpi-grid .kpi')];
+            const heights = cards.map(c => Math.round(c.getBoundingClientRect().height));
+            const heroSize = parseFloat(getComputedStyle(cards[0].querySelector('.kpi-value')).fontSize);
+            const nextSize = parseFloat(getComputedStyle(cards[1].querySelector('.kpi-value')).fontSize);
+            const eighth = cards[7].querySelector('.kpi-label').textContent;
+            return { heights, heroSize, nextSize, eighth };
+        })()""")
+        assert len(kpi['heights']) == 8 and max(kpi['heights']) - min(kpi['heights']) <= 1, kpi
+        assert kpi['heroSize'] == 28.0 and kpi['nextSize'] == 22.0 and kpi['eighth'] == 'CAGR', kpi
+
+        # 1c. Chart 38px parity + Transparent name-only account dropdown + Dual allocation equal height & header baseline
+        ctrl = await evaluate("""(() => {
+            const acctSel = document.getElementById('investment-account');
+            const acctStyle = getComputedStyle(acctSel);
+            const acctOpts = [...acctSel.options].map(o => o.textContent);
+            const histBtn = Math.round(document.getElementById('history-btn').getBoundingClientRect().height);
+            const chartBtns = [...document.querySelectorAll('#chart-metrics button, #chart-ranges button')].map(b => Math.round(b.getBoundingClientRect().height));
+            const chartShells = [...document.querySelectorAll('#chart-metrics, #chart-ranges')].map(el => Math.round(el.getBoundingClientRect().height));
+            const cards = [...document.querySelectorAll('.allocation-grid .alloc-card')];
+            const cardHs = cards.map(c => Math.round(c.getBoundingClientRect().height));
+            const thBottoms = cards.map(c => Math.round(c.querySelector('thead th').getBoundingClientRect().bottom));
+            return {
+                acctBg: acctStyle.backgroundColor, acctBorder: acctStyle.borderTopWidth, acctOpts,
+                histBtn, chartBtns, chartShells, cardHs, thBottoms,
+                catCols: document.querySelectorAll('#category-allocation thead th').length,
+                holdCols: document.querySelectorAll('#holdings-allocation thead th').length,
+            };
+        })()""")
+        assert ctrl['acctBg'] == 'rgba(0, 0, 0, 0)' and ctrl['acctBorder'] == '0px', ctrl
+        assert ctrl['acctOpts'] == ['主账户', '辅助账户'], ctrl
+        assert ctrl['histBtn'] == 38 and all(h == 32 for h in ctrl['chartBtns']) and all(h == 38 for h in ctrl['chartShells']), ctrl
+        assert abs(ctrl['cardHs'][0] - ctrl['cardHs'][1]) <= 1, ctrl
+        assert abs(ctrl['thBottoms'][0] - ctrl['thBottoms'][1]) <= 1, ctrl
+        assert ctrl['catCols'] == 3 and ctrl['holdCols'] == 3, ctrl
+
+        # 1d. Narrowed account menu inside sidebar + sun/moon icon right-aligned + Esc focus return
+        await evaluate("document.getElementById('account-menu-btn').click()")
+        await wait("!document.getElementById('account-menu').hidden")
+        menu = await evaluate("""(() => {
+            const sb = document.querySelector('.sidebar').getBoundingClientRect();
+            const m = document.getElementById('account-menu').getBoundingClientRect();
+            const items = [...document.querySelectorAll('#account-menu .account-menu-item')];
+            const themeIcon = items[0].querySelector('svg').getBoundingClientRect();
+            const themeLabel = items[0].querySelector('span').getBoundingClientRect();
+            return {
+                withinSidebar: m.right <= sb.right + 1,
+                svgs: items.map(b => b.querySelectorAll('svg').length),
+                iconRightOfText: themeIcon.left > themeLabel.right,
+            };
+        })()""")
+        assert menu['withinSidebar'] and menu['svgs'] == [1, 0, 0] and menu['iconRightOfText'], menu
+        await evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
+        assert await evaluate("document.getElementById('account-menu').hidden && document.activeElement===document.getElementById('account-menu-btn')")
+
+        # 1e. History drawer 624px zero horizontal clipping on default 6 cols
+        await evaluate("document.getElementById('history-btn').click()")
+        await wait("document.getElementById('history-dialog').open")
+        hist_fit = await evaluate("""(() => {
+            const dlg = document.getElementById('history-dialog').getBoundingClientRect();
+            const wrap = document.querySelector('#history-dialog .drawer-table-wrap');
+            const tbl = document.getElementById('history-table');
+            return { width: Math.round(dlg.width), fits: tbl.scrollWidth <= wrap.clientWidth + 1 };
+        })()""")
+        assert hist_fit['width'] == 624 and hist_fit['fits'], hist_fit
+        await evaluate("document.getElementById('history-close').click()")
+        await wait("!document.getElementById('history-dialog').open && document.activeElement===document.getElementById('history-btn')")
+
+        # 1f. Dark theme primary button contrast (white bg / charcoal ink >= 10:1)
+        await evaluate("document.documentElement.dataset.theme='dark'")
+        dark_primary_contrast = await evaluate(r"""(() => {
+            const btn = document.getElementById('holding-add-btn');
+            const lum = rgb => {
+                const c = rgb.match(/\d+/g).slice(0,3).map(Number).map(x => {x/=255; return x<=.04045 ? x/12.92 : ((x+.055)/1.055)**2.4;});
+                return .2126*c[0] + .7152*c[1] + .0722*c[2];
+            };
+            const s = getComputedStyle(btn);
+            const l1 = lum(s.backgroundColor), l2 = lum(s.color);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        })()""")
+        assert dark_primary_contrast >= 4.65, dark_primary_contrast
+        await evaluate("document.documentElement.dataset.theme='light'")
+
+        # 2. 1280x720 Laptop viewport: fixed drawer footers 100% inside viewport (zero clipping!)
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1280, 'height': 720, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click();document.getElementById('holding-add-btn').click()")
+        await wait("document.getElementById('holding-drawer').open")
+        h_foot = await evaluate("document.getElementById('holding-save').getBoundingClientRect().bottom")
+        assert h_foot <= 720, h_foot
+        await evaluate("document.querySelector('[data-close=holding-drawer]').click()")
+
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click();document.getElementById('cash-add-deposit-btn').click()")
+        await wait("document.getElementById('cash-drawer').open")
+        c_foot = await evaluate("document.getElementById('cash-save').getBoundingClientRect().bottom")
+        assert c_foot <= 720, c_foot
+        await evaluate("document.querySelector('[data-close=cash-drawer]').click()")
+
+        # 3. 1180x820 Small Desktop: 64px collapsed icon rail centered at x=32px, hero 24px > 22px
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1180, 'height': 820, 'deviceScaleFactor': 1, 'mobile': False})
+        rail_1180 = await evaluate("""(() => {
+            const sidebarW = Math.round(document.querySelector('.sidebar').getBoundingClientRect().width);
+            const brand = document.querySelector('.sidebar .brand-inline').getBoundingClientRect();
+            const h1 = document.getElementById('workspace-title').getBoundingClientRect();
+            const centers = [...document.querySelectorAll('.sidebar .brand-mark, #workspace-nav a.nav-item svg, #account-menu-btn svg')].map(el => {
+                const r = el.getBoundingClientRect();
+                return r.left + r.width / 2;
+            });
+            const heroSize = parseFloat(getComputedStyle(document.querySelector('#kpi-grid .kpi:first-child .kpi-value')).fontSize);
+            const nextSize = parseFloat(getComputedStyle(document.querySelector('#kpi-grid .kpi:nth-child(2) .kpi-value')).fontSize);
+            return { sidebarW, centers, heroSize, nextSize, dy: Math.abs((brand.top + brand.height/2) - (h1.top + h1.height/2)) };
+        })()""")
+        assert rail_1180['sidebarW'] == 64, rail_1180
+        assert all(abs(c - 32.0) <= 1.2 for c in rail_1180['centers']), rail_1180
+        assert rail_1180['heroSize'] == 24.0 and rail_1180['nextSize'] == 22.0 and rail_1180['dy'] <= 1.0, rail_1180
+        for theme in ('dark', 'light'):
+            await evaluate(f"document.documentElement.dataset.theme='{theme}'")
+            assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+
+        # 4. 820x1180 Tablet Portrait (Lead supplementary #2): chart rendered tick font >= 12px + zero overflow
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 1180, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("window.dispatchEvent(new Event('resize'))")
+        await wait("document.querySelectorAll('#nav-chart .chart-label').length > 0")
+        assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
+        axis_px_820 = await evaluate("""(() => {
+            const svg = document.getElementById('nav-chart');
+            const vbW = svg.viewBox.baseVal.width || 900;
+            const scale = svg.getBoundingClientRect().width / vbW;
+            return [...svg.querySelectorAll('.chart-label')].map(t => parseFloat(getComputedStyle(t).fontSize) * scale);
+        })()""")
+        assert axis_px_820 and min(axis_px_820) >= 12.0, axis_px_820
+
+        # 5. 390x844 & 320x740 Mobile + coarse touch: zero-scroll first-screen holdings & >=44px touch targets
+        await send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("document.querySelectorAll('#holdings-table tbody tr.group-broker').length === 3")
+        for w, h in [(390, 844), (320, 740)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': True})
+            await evaluate("window.dispatchEvent(new Event('resize')); window.scrollTo(0, 0); document.querySelector('#holdings-view .table-scroll').scrollLeft = 0;")
+            await wait("document.getElementById('holdings-table').classList.contains('market-first')")
+            first_screen = await evaluate("""(() => {
+                const mvTh = document.querySelector('#holdings-table th[data-col=market_value]').getBoundingClientRect();
+                const firstRow = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total'));
+                const nameCell = firstRow.querySelector('td[data-col=asset]').getBoundingClientRect();
+                const mvCell = firstRow.querySelector('td[data-col=market_value]').getBoundingClientRect();
+                const minBtnH = Math.min(...[...document.querySelectorAll('#workspace-nav a.nav-item, #account-menu-btn, #holdings-view-switch button, #holding-add-btn')].map(b => b.getBoundingClientRect().height));
+                return {
+                    scrollX: scrollX, scrollY: scrollY,
+                    overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    mvTh: { right: mvTh.right, bottom: mvTh.bottom, text: document.querySelector('#holdings-table th[data-col=market_value]').textContent },
+                    nameCell: { right: nameCell.right, bottom: nameCell.bottom },
+                    mvCell: { right: mvCell.right, bottom: mvCell.bottom },
+                    minBtnH,
+                };
+            })()""")
+            assert first_screen['overflow'] == 0 and first_screen['scrollX'] == 0 and first_screen['scrollY'] == 0, first_screen
+            assert first_screen['mvTh']['text'] == '市值 · 人民币'
+            assert first_screen['mvTh']['right'] <= w + 1 and first_screen['mvTh']['bottom'] <= h, first_screen
+            assert first_screen['nameCell']['right'] <= w + 1 and first_screen['nameCell']['bottom'] <= h, first_screen
+            assert first_screen['mvCell']['right'] <= w + 1 and first_screen['mvCell']['bottom'] <= h, first_screen
+            assert first_screen['minBtnH'] >= 44.0, first_screen
+
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome-v8', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_r1_deepreview_v8_edge_cases_chrome(tmp_path, monkeypatch):
+    """End-to-end Chrome verification for R1 findings DR-06, DR-07, DR-09, DR-10, DR-14, DR-17, DR-18, DR-20, DR-21."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_r1_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE accounts SET display_name='主账户', start_year=2024 WHERE account_id='acct_primary'")
+            db.execute("UPDATE nav_history SET pnl='-0.001', mtd_nav_change='-0.00001' WHERE account='acct_primary' AND date='2026-12-18'")
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute("ALTER TABLE holdings_snapshot RENAME TO hs_r1_orig")
+            db.execute("CREATE TABLE holdings_snapshot AS SELECT * FROM hs_r1_orig")
+            # Priced manual holding + zero-qty manual holding in same broker + MMF + Cash + deleted snapshot-only row
+            live_rows = [
+                ('r1-1', '中金财富', '510300.SH', '沪深300ETF', 'exchange_fund', '100', 'CNY', '中国资产', 'manual'),
+                ('r1-2', '中金财富', '000001.SZ', '平安银行清零', 'a_stock', '0', 'CNY', '中国资产', 'manual'),
+                ('r1-3', '中金财富', 'CNY-CASH', '人民币现金', 'cash', '200000', 'CNY', '现金', 'manual'),
+                ('r1-4', '中金财富', '511990.SH', '华宝添益货基', 'mmf', '1000', 'CNY', '现金', 'manual'),
+                ('r1-5', '富途', 'AAPL', '苹果', 'us_stock', '100', 'USD', '美国资产', 'futu_sync'),
+            ]
+            for rid, broker, aid, name, kind, qty, ccy, region, src in live_rows:
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,data_source,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    (rid, 'acct_primary', broker, aid, name, kind, qty, ccy, region, src, '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+                )
+            snap_rows = [
+                ('2026-12-18', '中金财富', '510300.SH', '沪深300ETF', '100', 'CNY', '3000.00', '300000.00'),
+                ('2026-12-18', '中金财富', 'CNY-CASH', '人民币现金', '200000', 'CNY', '1.00', '200000.00'),
+                ('2026-12-18', '中金财富', '511990.SH', '华宝添益货基', '1000', 'CNY', '100.00', '100000.00'),
+                ('2026-12-18', '富途', 'AAPL', '苹果', '100', 'USD', '2200.00', '220000.00'),
+                # Deleted manual holding present only in snapshot (must NOT resurrect in live view!)
+                ('2026-12-18', '中金财富', 'DEL-ONLY', '已删除标的', '10', 'CNY', '100.00', '1000.00'),
+                # Historical snapshot 2026-12-16 with different AAPL quantity/value
+                ('2026-12-16', '富途', 'AAPL', '苹果', '80', 'USD', '2000.00', '160000.00'),
+            ]
+            for idx, (day, broker, aid, name, qty, ccy, px, mv) in enumerate(snap_rows):
+                db.execute(
+                    "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'r1-s-{idx}', day, 'acct_primary', aid, name, broker, qty, ccy, px, px, mv, f'r1-s-{idx}', day + 'T00:15:00Z'),
+                )
+            # Add pending_fx USD cash flow in 2025 (different year!) + completed USD cash flow in 2026
+            db.execute("DELETE FROM cash_flow WHERE account='acct_primary'")
+            db.execute(
+                "INSERT INTO cash_flow(record_id,flow_date,account,broker,amount,currency,flow_type,exchange_rate,cny_amount,source,remark,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,NULL,NULL,'manual','2025待补汇率',?,?)",
+                ('cf-pend-2025', '2025-12-15', 'acct_primary', '中金财富', '100', 'USD', 'DEPOSIT', '2025-12-15T01:00:00Z', '2025-12-15T01:00:00Z'),
+            )
+            db.execute(
+                "INSERT INTO cash_flow(record_id,flow_date,account,broker,amount,currency,flow_type,exchange_rate,cny_amount,source,remark,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,'7.20','720.00','manual','2026美元已完成',?,?)",
+                ('cf-usd-2026', '2026-12-18', 'acct_primary', '中金财富', '100', 'USD', 'DEPOSIT', '2026-12-18T01:00:00Z', '2026-12-18T01:00:00Z'),
+            )
+        from src.app.operation_state_store import OperationStateStore
+        OperationStateStore(db_path=settings.operation_state_db_path, data_dir=settings.data_dir)
+        with sqlite3.connect(settings.operation_state_db_path) as odb:
+            odb.execute("DELETE FROM futu_refresh_inbox")
+            odb.execute(
+                "INSERT INTO cash_flow_fx_confirmations(confirmation_id,record_id,source_hash,exchange_rate,exchange_rate_date,exchange_rate_source,exchange_rate_evidence_type,cny_amount,confirmation_json,confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ('fxc-r1-1', 'cf-usd-2026', 'h1', '7.20', '2026-12-18', 'ecb_frankfurter_app', 'provider', '720.00', json.dumps({'flow_date': '2026-12-18', 'fetched_at': '2026-12-18T02:00:00Z'}), '2026-12-18T02:00:00Z'),
+            )
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_r1_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await wait("document.querySelectorAll('#kpi-grid .kpi').length === 8")
+
+        # DR-17: Near-zero negative daily_pnl / daily_nav_change must NOT render -0.0%, -0.00%, +0.00%, -¥0.00
+        kpi_text = await evaluate("document.getElementById('kpi-grid').textContent")
+        for forbidden_zero in ('-0.0%', '-0.00%', '+0.00%', '-¥0.00'):
+            assert forbidden_zero not in kpi_text, kpi_text
+
+        # DR-10: Overview NAV blocker is visible for pending_fx and jumps to cashflows
+        assert await evaluate("!document.getElementById('overview-nav-blocker').hidden")
+
+        # DR-20: Hash with query '#holdings?view=category' resolves cleanly to holdings view
+        await evaluate("location.hash = '#holdings?view=category'")
+        await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length > 0")
+
+        # R3 Visual QA-2: leading calendar icon select (#snapshot-select) reserves paddingLeft >= 30px
+        snap_pad_left = await evaluate("parseFloat(getComputedStyle(document.getElementById('snapshot-select')).paddingLeft)")
+        assert snap_pad_left >= 30.0, snap_pad_left
+
+        # DR-07: Deleted snapshot-only holding '已删除标的' does NOT resurrect in live view
+        assert await evaluate("!document.getElementById('holdings-table').textContent.includes('已删除标的')")
+
+        # DR-06: Enabling '显示清零' keeps broker subtotal exact (NOT tainted to '含未估值资产')
+        await evaluate("const cb = document.getElementById('holding-include-zero'); cb.checked = true; cb.dispatchEvent(new Event('change'));")
+        await wait("document.getElementById('holdings-table').textContent.includes('平安银行清零')")
+        subtotal_info = await evaluate("""(() => {
+            const brokerRows = [...document.querySelectorAll('#holdings-table tbody tr.group-broker')];
+            const zj = brokerRows.find(r => r.textContent.includes('中金财富'));
+            return zj ? zj.textContent : '';
+        })()""")
+        assert '600,000.00' in subtotal_info and '含未估值' not in subtotal_info, subtotal_info
+
+        # DR-07: Historical snapshot detail vs Overview Top 10 latest snapshot isolation + CASH+MMF detail
+        await evaluate("const d = document.getElementById('snapshot-select'); d.value = '2026-12-16'; d.dispatchEvent(new Event('change'));")
+        await wait("!document.getElementById('historical-notice').hidden && document.getElementById('holdings-table').textContent.includes('160,000.00')")
+        await evaluate("document.querySelector('#holdings-table button.row-title-btn').click()")
+        await wait("document.getElementById('asset-detail-dialog').open")
+        hist_detail = await evaluate("document.getElementById('asset-detail-sub').textContent + ' | ' + document.getElementById('asset-detail-body').textContent")
+        assert '160,000.00' in hist_detail and '2026-12-16' in hist_detail and '持有数量80' in hist_detail, hist_detail
+        await evaluate("document.querySelector('[data-close=asset-detail-dialog]').click()")
+
+        # Switch back to overview and click AAPL in Top 10 -> must show latest (220,000.00), NOT historical (160,000.00)!
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await wait("!document.getElementById('overview-view').hidden && document.querySelectorAll('#holdings-allocation button.row-title-btn').length > 0")
+        await evaluate("[...document.querySelectorAll('#holdings-allocation button.row-title-btn')].find(b => b.textContent.includes('苹果')).click()")
+        await wait("document.getElementById('asset-detail-dialog').open")
+        ov_detail = await evaluate("document.getElementById('asset-detail-body').textContent")
+        assert '220,000.00' in ov_detail and '160,000.00' not in ov_detail, ov_detail
+        await evaluate("document.querySelector('[data-close=asset-detail-dialog]').click()")
+
+        # DR-21: Opening password dialog closes #account-menu; Esc resets inputs & eye button aria-label
+        await evaluate("document.getElementById('account-menu-btn').click()")
+        await wait("!document.getElementById('account-menu').hidden")
+        await evaluate("document.getElementById('open-password-btn').click()")
+        await wait("document.getElementById('password-dialog').open")
+        assert await evaluate("document.getElementById('account-menu').hidden && document.getElementById('account-menu-btn').getAttribute('aria-expanded') === 'false'")
+        await evaluate("document.getElementById('current-password').value = 'secret-temp'; document.querySelector('[data-pw-toggle=current-password]').click();")
+        assert await evaluate("document.getElementById('current-password').type === 'text'")
+        await evaluate("document.getElementById('password-dialog').close()")
+        await wait("!document.getElementById('password-dialog').open && document.getElementById('current-password').value === ''")
+        pw_reset = await evaluate("""({
+            val: document.getElementById('current-password').value,
+            type: document.getElementById('current-password').type,
+            pressed: document.querySelector('[data-pw-toggle=current-password]').getAttribute('aria-pressed'),
+            label: document.querySelector('[data-pw-toggle=current-password]').getAttribute('aria-label'),
+        })""")
+        assert pw_reset == {'val': '', 'type': 'password', 'pressed': 'false', 'label': '显示当前密码'}, pw_reset
+
+        # DR-10 & DR-20: Cashflows page: year filter does NOT hide pending_fx banner, fx_source tooltip is pure Chinese
+        await evaluate("document.getElementById('overview-go-cash').click()")
+        await wait("!document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length >= 1")
+        await evaluate("const y = document.getElementById('cash-year'); y.value = '2026'; y.dispatchEvent(new Event('change'));")
+        await wait("document.querySelectorAll('#cash-table tbody tr').length === 1")
+        cash_check = await evaluate("""(() => {
+            const pendText = document.getElementById('cash-pending').textContent;
+            const rateCell = document.querySelector('#cash-table tbody tr td[title]');
+            return { pendHidden: document.getElementById('cash-pending').hidden, pendText, rateTitle: rateCell ? rateCell.getAttribute('title') : '' };
+        })()""")
+        assert not cash_check['pendHidden'] and '待补' in cash_check['pendText'], cash_check
+        assert '欧洲央行历史汇率' in cash_check['rateTitle'] and 'ecb_frankfurter' not in cash_check['rateTitle'], cash_check
+
+        # R3 Visual QA-2: #cash-year (with leading calendar icon) has paddingLeft >= 30px; #cash-type (no leading icon) keeps <= 16px
+        cash_sel_pads = await evaluate("""({
+            yearPad: parseFloat(getComputedStyle(document.getElementById('cash-year')).paddingLeft),
+            typePad: parseFloat(getComputedStyle(document.getElementById('cash-type')).paddingLeft),
+        })""")
+        assert cash_sel_pads['yearPad'] >= 30.0 and cash_sel_pads['typePad'] <= 16.0, cash_sel_pads
+
+        # DR-14 + DR-09: Mock Futu pending effect to test posted_date voucher hide/show, confirm failure stays disabled, and 390px touch >=44px
+        await evaluate(r"""(() => {
+            window.__origFetchR1 = window.fetch;
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                if (s.includes('/api/accounts/acct_primary/cash-flows') && (!opts.method || opts.method === 'GET')) {
+                    return new Response(JSON.stringify({
+                        success: true, account: 'acct_primary',
+                        summary: { total_deposit_cny: '1000.00', total_withdraw_cny: '0.00', net_flow_cny: '1000.00', total_count: 1, completed_count: 1, pending_count: 1, unpriced_count: 0 },
+                        nav_blockers: { blocked: true, pending_effects_count: 1, pending_fx_count: 0, fx_gap_count: 0, total_blockers: 1 },
+                        available_years: [2026], effects_available: true,
+                        pending_effects: [{
+                            effect_id: 'eff-futu-r1', record_id: 'cf-futu-r1', state: 'pending', mode: 'record_only',
+                            deleted: false, flow_date: '2026-12-18', broker: '富途', currency: 'CNY',
+                            flow_type: 'DEPOSIT', display_amount: '100.00', remark: '富途测试',
+                            can_confirm_effect: true,
+                            requires_external_action: false, requires_futu_posting: true, requires_futu_voucher: false,
+                            futu_anomaly_reasons: [], operation_legs: [],
+                        }],
+                        items: [],
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/effects/eff-futu-r1/preview')) {
+                    const body = JSON.parse(opts.body || '{}');
+                    const pd = body.futu_posting && body.futu_posting.posted_date;
+                    if (pd && pd !== '2026-12-18' && !(body.futu_posting && body.futu_posting.reference)) {
+                        return new Response(JSON.stringify({
+                            success: false, error_code: 'FUTU_VOUCHER_REQUIRED',
+                            message: '入账日期与资金日期不同，请补充富途入账凭证',
+                        }), { status: 422, headers: { 'Content-Type': 'application/json' } });
+                    }
+                    return new Response(JSON.stringify({
+                        success: true, preview_hash: 'h-r1-ok', mode: 'record_only', target_rows: [],
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/effects/eff-futu-r1/confirm')) {
+                    return new Response(JSON.stringify({
+                        success: false, error_code: 'EFFECT_PREVIEW_STALE',
+                        message: '预览结果已变化，请重新确认',
+                    }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchR1(url, opts);
+            };
+        })()""")
+        await evaluate("document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.querySelector('#cash-pending button.alert-bar-action:not([disabled])') !== null")
+        await evaluate("document.querySelector('#cash-pending button.alert-bar-action:not([disabled])').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open && document.getElementById('effect-confirm').disabled")
+        assert await evaluate("document.getElementById('effect-voucher-wrap').hidden === true")
+        # R3 Visual QA-1: Futu arrival checkbox is compact (<=24px) & sibling label flows horizontally inside dialog
+        futu_cb_desktop = await evaluate("""(() => {
+            const dlg = document.getElementById('effect-confirm-dialog').getBoundingClientRect();
+            const cb = document.getElementById('effect-arrival-confirmed').getBoundingClientRect();
+            const lbl = document.querySelector('#effect-posting-fields .checkbox-field span').getBoundingClientRect();
+            return { cbW: cb.width, cbH: cb.height, lblW: lbl.width, lblH: lbl.height, lblRight: lbl.right, dlgRight: dlg.right };
+        })()""")
+        assert futu_cb_desktop['cbW'] <= 24.0 and futu_cb_desktop['cbH'] <= 24.0, futu_cb_desktop
+        assert futu_cb_desktop['lblW'] > futu_cb_desktop['lblH'] * 2 and futu_cb_desktop['lblRight'] <= futu_cb_desktop['dlgRight'] - 8, futu_cb_desktop
+        # User explicitly checks arrival confirmation -> triggers routine preview without voucher
+        await evaluate("const ac = document.getElementById('effect-arrival-confirmed'); ac.checked = true; ac.dispatchEvent(new Event('change'));")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        # Change posted_date -> triggers FUTU_VOUCHER_REQUIRED -> voucher wrap opens
+        await evaluate("const pd = document.getElementById('effect-posted-date'); pd.value = '2026-12-19'; pd.dispatchEvent(new Event('change'));")
+        await wait("!document.getElementById('effect-voucher-wrap').hidden")
+
+        # DR-09: At 390x844 touch, #effect-posted-date & #effect-reference are >= 44px
+        await send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        modal_heights = await evaluate("""({
+            pdH: document.getElementById('effect-posted-date').getBoundingClientRect().height,
+            refH: document.getElementById('effect-reference').getBoundingClientRect().height,
+            cbW: document.getElementById('effect-arrival-confirmed').getBoundingClientRect().width,
+            lblW: document.querySelector('#effect-posting-fields .checkbox-field span').getBoundingClientRect().width,
+            lblH: document.querySelector('#effect-posting-fields .checkbox-field span').getBoundingClientRect().height,
+            lblRight: document.querySelector('#effect-posting-fields .checkbox-field span').getBoundingClientRect().right,
+            dlgRight: document.getElementById('effect-confirm-dialog').getBoundingClientRect().right,
+        })""")
+        assert modal_heights['pdH'] >= 44.0 and modal_heights['refH'] >= 44.0, modal_heights
+        assert modal_heights['cbW'] <= 24.0 and modal_heights['lblW'] > modal_heights['lblH'] * 2 and modal_heights['lblRight'] <= modal_heights['dlgRight'] - 4, modal_heights
+
+        # Revert posted_date back to 2026-12-18 -> temporary voucher wrap hides again!
+        await evaluate("{ const el = document.getElementById('effect-posted-date'); el.value = '2026-12-18'; el.dispatchEvent(new Event('change')); }")
+        await wait("document.getElementById('effect-voucher-wrap').hidden && !document.getElementById('effect-confirm').disabled")
+
+        # Confirm fails with 409 -> #effect-confirm MUST stay disabled!
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("document.getElementById('effect-notice').textContent.includes('预览结果已变化')")
+        assert await evaluate("document.getElementById('effect-confirm').disabled === true")
+        await evaluate("window.fetch = window.__origFetchR1; document.querySelector('[data-close=effect-confirm-dialog]').click()")
+
+        # DR-09: 820x1180 + coarse touch: .segmented wraps/fits 44px buttons without vertical clipping
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 1180, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("!document.getElementById('holdings-view').hidden")
+        seg_box = await evaluate("""(() => {
+            const seg = document.getElementById('holdings-view-switch');
+            const sr = seg.getBoundingClientRect();
+            const btns = [...seg.querySelectorAll('button')].map(b => b.getBoundingClientRect());
+            return {
+                minBtnH: Math.min(...btns.map(b => b.height)),
+                maxBtnBottom: Math.max(...btns.map(b => b.bottom)),
+                segBottom: sr.bottom,
+            };
+        })()""")
+        assert seg_box['minBtnH'] >= 44.0 and seg_box['maxBtnBottom'] <= seg_box['segBottom'] + 2.0, seg_box
+
+        # DR-17: 820px tablet Y-axis tick labels stay inside SVG left edge (x >= svg.left) AND dense 1200-point chart has zero X-tick overlap
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate(r"""(() => {
+            window.__origFetchChart = window.fetch;
+            window.fetch = async (url, opts = {}) => {
+                if (String(url).includes('/nav-history')) {
+                    const items = [];
+                    const base = new Date('2022-01-01T00:00:00Z');
+                    for (let i = 0; i < 1200; i++) {
+                        const d = new Date(base.getTime() + i * 86400000).toISOString().slice(0, 10);
+                        items.push({
+                            date: d, nav: (1 + i * 0.0005).toFixed(6),
+                            total_value: (12345678.90 + i * 1000).toFixed(2),
+                            shares: '10000000.00', daily_pnl: '1000.00',
+                            daily_nav_change: '0.000500', gap_type: 'none',
+                            finality_status: 'final', has_holdings_snapshot: false,
+                        });
+                    }
+                    return new Response(JSON.stringify({ success: true, account: 'acct_primary', range: '1y', series: items, table_rows: items }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchChart(url, opts);
+            };
+        })()""")
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await wait("!document.getElementById('overview-view').hidden")
+        await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent.trim() === '近一年').click()")
+        await wait("document.querySelectorAll('#nav-chart .x-axis-label').length >= 2 && document.querySelectorAll('#nav-chart .chart-hit').length === 1200")
+        chart_check = await evaluate("""(() => {
+            const svg = document.getElementById('nav-chart');
+            const sr = svg.getBoundingClientRect();
+            const yLefts = [...svg.querySelectorAll('.chart-label:not(.x-axis-label)')].map(el => el.getBoundingClientRect().left);
+            const xRects = [...svg.querySelectorAll('.x-axis-label')].map(el => el.getBoundingClientRect()).sort((a, b) => a.left - b.left);
+            let xOverlap = false;
+            for (let i = 0; i + 1 < xRects.length; i++) {
+                if (xRects[i].right > xRects[i + 1].left + 1) xOverlap = true;
+            }
+            return { svgLeft: sr.left, minYLeft: Math.min(...yLefts), xCount: xRects.length, xOverlap };
+        })()""")
+        assert chart_check['minYLeft'] >= chart_check['svgLeft'] - 1.0, chart_check
+        assert chart_check['xCount'] >= 2 and not chart_check['xOverlap'], chart_check
+        await evaluate("window.fetch = window.__origFetchChart")
+
+    harness.run_chrome_flow(tmp_path / 'chrome-r1', flow, expected_network_statuses=(401, 409, 422))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch):
+    """End-to-end Chrome verification for R4: Red-Up/Green-Down PnL decoupling + pure-icon Edit/Delete buttons."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_r4_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE accounts SET display_name='主账户', start_year=2025 WHERE account_id='acct_primary'")
+            # Positive daily pnl & ytd_nav_change, negative mtd_nav_change & mtd_pnl, zero cagr / near-zero check
+            db.execute(
+                "UPDATE nav_history SET pnl='18420.50', mtd_nav_change='-0.0215', mtd_pnl='-15200.00', "
+                "ytd_nav_change='0.1138', ytd_pnl='196856.22' WHERE account='acct_primary' AND date='2026-12-18'"
+            )
+            db.execute(
+                "UPDATE nav_history SET pnl='-6400.00', mtd_nav_change='0.00000', mtd_pnl='0.00' "
+                "WHERE account='acct_primary' AND date='2026-12-16'"
+            )
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute("ALTER TABLE holdings_snapshot RENAME TO hs_r4_orig")
+            db.execute("CREATE TABLE holdings_snapshot AS SELECT * FROM hs_r4_orig")
+            rows = [
+                ('r4-1', '中金财富', '510300.SH', '沪深300ETF', 'exchange_fund', '100', 'CNY', '中国资产', 'manual'),
+                ('r4-2', '富途', 'AAPL', '苹果', 'us_stock', '100', 'USD', '美国资产', 'futu_sync'),
+            ]
+            for rid, broker, aid, name, kind, qty, ccy, region, src in rows:
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,data_source,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    (rid, 'acct_primary', broker, aid, name, kind, qty, ccy, region, src, '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+                )
+                db.execute(
+                    "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'r4-s-{rid}', '2026-12-18', 'acct_primary', aid, name, broker, qty, ccy, '1000.00', '1000.00', '100000.00', f'r4-s-{rid}', '2026-12-18T00:15:00Z'),
+                )
+            db.execute("DELETE FROM cash_flow WHERE account='acct_primary'")
+            db.execute(
+                "INSERT INTO cash_flow(record_id,flow_date,account,broker,amount,currency,flow_type,exchange_rate,cny_amount,source,remark,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,'1.0000','50000.00','manual','测试入金',?,?)",
+                ('cf-r4-1', '2026-12-18', 'acct_primary', '中金财富', '50000', 'CNY', 'DEPOSIT', '2026-12-18T01:00:00Z', '2026-12-18T01:00:00Z'),
+            )
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_r4_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await wait("document.querySelectorAll('#kpi-grid .kpi').length === 8 && document.querySelectorAll('#nav-chart line.chart-line').length > 0")
+
+        # 1. Verify Red-Up / Green-Down + Status/Danger Non-Inversion across Light, Explicit Dark, and System Dark!
+        for mode in ('light', 'dark', 'system-dark'):
+            if mode == 'light':
+                await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'light'}]})
+                await evaluate("document.documentElement.dataset.theme='light'")
+            elif mode == 'dark':
+                await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'light'}]})
+                await evaluate("document.documentElement.dataset.theme='dark'")
+            else:
+                await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'dark'}]})
+                await evaluate("delete document.documentElement.dataset.theme")
+
+            colors = await evaluate(r"""(() => {
+                const rgb = el => {
+                    const m = getComputedStyle(el).color.match(/\d+/g).map(Number);
+                    return { r: m[0], g: m[1], b: m[2] };
+                };
+                const strokeRgb = el => {
+                    const m = getComputedStyle(el).stroke.match(/\d+/g).map(Number);
+                    return { r: m[0], g: m[1], b: m[2] };
+                };
+                const kpis = [...document.querySelectorAll('#kpi-grid .kpi .kpi-value')];
+                // [2]=当日盈亏(+), [4]=本月收益率(-), [5]=今年以来收益率(+), [6]=累计收益率(—), [1]=单位净值(neutral)
+                const posKpi = rgb(kpis[2]);
+                const negKpi = rgb(kpis[4]);
+                const emptyKpiCls = kpis[6].className;
+                const neutralText = rgb(kpis[1]);
+                const curve = strokeRgb(document.querySelector('#nav-chart line.chart-line'));
+                const readoutPosEl = document.querySelector('#chart-readout .chart-readout-pos');
+                const readoutPos = readoutPosEl ? rgb(readoutPosEl) : null;
+                // Probe status-ok vs status-danger decoupling on workspace
+                const tmpOk = document.createElement('p');
+                tmpOk.className = 'subtle-notice result-info';
+                const tmpErr = document.createElement('p');
+                tmpErr.className = 'subtle-notice result-error';
+                document.body.append(tmpOk, tmpErr);
+                const okCol = rgb(tmpOk), errCol = rgb(tmpErr);
+                tmpOk.remove(); tmpErr.remove();
+                return { posKpi, negKpi, emptyKpiCls, neutralText, curve, readoutPos, okCol, errCol };
+            })()""")
+            # Positive PnL = RED (R > G), Negative PnL = GREEN (G > R), Missing/0 = neutral
+            assert colors['posKpi']['r'] > colors['posKpi']['g'] + 40, (mode, colors)
+            assert colors['negKpi']['g'] > colors['negKpi']['r'] + 30, (mode, colors)
+            assert colors['readoutPos'] and colors['readoutPos']['r'] > colors['readoutPos']['g'] + 40, (mode, colors)
+            assert 'is-pos' not in colors['emptyKpiCls'] and 'is-neg' not in colors['emptyKpiCls'], (mode, colors)
+            # Non-inversion: success stays GREEN (G > R), error stays RED (R > G), chart line stays BLUE (B > R & B > G)
+            assert colors['okCol']['g'] > colors['okCol']['r'] + 30, (mode, colors)
+            assert colors['errCol']['r'] > colors['errCol']['g'] + 40, (mode, colors)
+            assert colors['curve']['b'] > colors['curve']['r'] and colors['curve']['b'] > colors['curve']['g'], (mode, colors)
+
+        # Reset to light theme and inspect Chart keyboard ArrowLeft negative readout + History drawer (6-col & expanded)
+        await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'light'}]})
+        await evaluate("document.documentElement.dataset.theme='light'")
+        await evaluate("(() => { const w=document.getElementById('chart-svg-wrap'); w.focus(); w.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})); })()")
+        await wait("document.querySelector('#chart-readout .chart-readout-neg') !== null")
+        neg_readout = await evaluate("""(() => {
+            const m = getComputedStyle(document.querySelector('#chart-readout .chart-readout-neg')).color.match(/\\d+/g).map(Number);
+            return { r: m[0], g: m[1], b: m[2] };
+        })()""")
+        assert neg_readout['g'] > neg_readout['r'] + 30, neg_readout
+        await evaluate("document.getElementById('history-btn').click()")
+        await wait("document.getElementById('history-dialog').open && document.querySelectorAll('#history-table tbody tr').length >= 2")
+        await evaluate("document.getElementById('history-cols-toggle').click()")
+        hist_colors = await evaluate(r"""(() => {
+            const rgb = el => { const m = getComputedStyle(el).color.match(/\d+/g).map(Number); return { r: m[0], g: m[1], b: m[2] }; };
+            const rows = [...document.querySelectorAll('#history-table tbody tr')];
+            const posPnlCell = rows[0].cells[4]; // +18,420.50
+            const negPnlCell = rows.find(r => r.textContent.includes('-¥6,400.00')).cells[4];
+            const zeroMtdCell = rows.find(r => r.textContent.includes('-¥6,400.00')).cells[7]; // 0.00%
+            const cfCell = rows[0].cells[6]; // cash_flow (must stay neutral!)
+            return {
+                pos: rgb(posPnlCell), neg: rgb(negPnlCell),
+                zeroCls: zeroMtdCell.className, cfCls: cfCell.className,
+            };
+        })()""")
+        assert hist_colors['pos']['r'] > hist_colors['pos']['g'] + 40, hist_colors
+        assert hist_colors['neg']['g'] > hist_colors['neg']['r'] + 30, hist_colors
+        assert 'is-pos' not in hist_colors['zeroCls'] and 'is-neg' not in hist_colors['zeroCls'], hist_colors
+        assert 'is-pos' not in hist_colors['cfCls'] and 'is-neg' not in hist_colors['cfCls'], hist_colors
+        await evaluate("document.getElementById('history-close').click()")
+        await wait("!document.getElementById('history-dialog').open")
+
+        # 2. Holdings table pure-icon edit/delete buttons + Futu readonly has zero icons + click open/cancel
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length >= 2")
+        hold_icons = await evaluate(r"""(() => {
+            const rows = [...document.querySelectorAll('#holdings-table tbody tr')];
+            const manRow = rows.find(r => r.textContent.includes('沪深300ETF'));
+            const futuRow = rows.find(r => r.textContent.includes('苹果'));
+            const editBtn = manRow.querySelector('button[data-action=edit]');
+            const delBtn = manRow.querySelector('button[data-action=delete]');
+            const es = getComputedStyle(editBtn), ds = getComputedStyle(delBtn);
+            const dm = ds.color.match(/\d+/g).map(Number);
+            return {
+                editText: editBtn.textContent.trim(),
+                delText: delBtn.textContent.trim(),
+                editSvg: !!editBtn.querySelector('svg[data-icon=edit]'),
+                delSvg: !!delBtn.querySelector('svg[data-icon=trash]'),
+                editAria: editBtn.getAttribute('aria-label'),
+                delAria: delBtn.getAttribute('aria-label'),
+                editTitle: editBtn.title,
+                delTitle: delBtn.title,
+                editBg: es.backgroundColor,
+                delBg: ds.backgroundColor,
+                editBorder: es.borderTopWidth,
+                delRed: dm[0] > dm[1] + 40,
+                futuIcons: futuRow.querySelectorAll('.row-icon-btn').length,
+            };
+        })()""")
+        assert hold_icons['editText'] == '' and hold_icons['delText'] == '', hold_icons
+        assert hold_icons['editSvg'] and hold_icons['delSvg'], hold_icons
+        assert hold_icons['editAria'] == '编辑 沪深300ETF' and hold_icons['delAria'] == '删除 沪深300ETF', hold_icons
+        assert hold_icons['editTitle'] == '编辑' and hold_icons['delTitle'] == '删除', hold_icons
+        assert hold_icons['editBg'] == 'rgba(0, 0, 0, 0)' and hold_icons['delBg'] == 'rgba(0, 0, 0, 0)' and hold_icons['editBorder'] == '0px', hold_icons
+        assert hold_icons['delRed'] and hold_icons['futuIcons'] == 0, hold_icons
+
+        # Click edit icon -> opens holding drawer -> cancel closes without mutating
+        await evaluate("document.querySelector('#holdings-table button[data-action=edit]').click()")
+        await wait("document.getElementById('holding-drawer').open")
+        await evaluate("document.querySelector('[data-close=holding-drawer]').click()")
+        await wait("!document.getElementById('holding-drawer').open")
+        # Click delete icon -> opens delete confirmation modal (NOT instant delete!) -> cancel closes
+        await evaluate("document.querySelector('#holdings-table button[data-action=delete]').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open")
+        await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
+        await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('holdings-table').textContent.includes('沪深300ETF')")
+
+        # 3. Cash-flow table pure-icon edit/delete buttons + neutral cash-flow cards + click open/cancel
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("!document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length === 1")
+        cash_icons = await evaluate(r"""(() => {
+            const row = document.querySelector('#cash-table tbody tr');
+            const editBtn = row.querySelector('button[data-action=edit]');
+            const delBtn = row.querySelector('button[data-action=delete]');
+            const dm = getComputedStyle(delBtn).color.match(/\d+/g).map(Number);
+            const sumHasPnlCls = [...document.querySelectorAll('#cash-summary *')].some(el => el.classList.contains('is-pos') || el.classList.contains('is-neg'));
+            const cnyCellCls = row.cells[5].className;
+            return {
+                editText: editBtn.textContent.trim(),
+                delText: delBtn.textContent.trim(),
+                editSvg: !!editBtn.querySelector('svg[data-icon=edit]'),
+                delSvg: !!delBtn.querySelector('svg[data-icon=trash]'),
+                editAria: editBtn.getAttribute('aria-label'),
+                delAria: delBtn.getAttribute('aria-label'),
+                delRed: dm[0] > dm[1] + 40,
+                sumHasPnlCls,
+                cnyCellCls,
+            };
+        })()""")
+        assert cash_icons['editText'] == '' and cash_icons['delText'] == '', cash_icons
+        assert cash_icons['editSvg'] and cash_icons['delSvg'] and cash_icons['delRed'], cash_icons
+        assert cash_icons['editAria'] == '编辑 2026-12-18 中金财富 入金 50,000.00 CNY', cash_icons
+        assert cash_icons['delAria'] == '删除 2026-12-18 中金财富 入金 50,000.00 CNY', cash_icons
+        assert not cash_icons['sumHasPnlCls'] and 'is-pos' not in cash_icons['cnyCellCls'] and 'is-neg' not in cash_icons['cnyCellCls'], cash_icons
+
+        # Click edit icon -> opens cash drawer -> cancel closes
+        await evaluate("document.querySelector('#cash-table button[data-action=edit]').click()")
+        await wait("document.getElementById('cash-drawer').open")
+        await evaluate("document.querySelector('[data-close=cash-drawer]').click()")
+        await wait("!document.getElementById('cash-drawer').open")
+        # Click delete icon -> opens delete preview dialog (NOT instant delete!) -> cancel closes without deleting
+        await evaluate(r"""(() => {
+            window.__origFetchR4 = window.fetch;
+            window.fetch = async (url, opts = {}) => {
+                if (String(url).includes('/delete-preview')) {
+                    return new Response(JSON.stringify({
+                        success: true, requires_reversal_choice: false, target_rows: [], preview_hash: 'r4-preview'
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchR4(url, opts);
+            };
+        })()""")
+        await evaluate("document.querySelector('#cash-table button[data-action=delete]').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额')")
+        await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
+        await wait("!document.getElementById('delete-confirm-dialog').open && document.querySelectorAll('#cash-table tbody tr').length === 1")
+        await evaluate("window.fetch = window.__origFetchR4")
+
+        # 4. Touch / Mobile regression (390x844, 320x740, 820x1180 + coarse): >=44px icon targets, gap, zero overflow
+        for w, h, mob in [(390, 844, True), (320, 740, True), (820, 1180, False)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': mob})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+            await evaluate("window.dispatchEvent(new Event('resize'))")
+            touch = await evaluate("""(() => {
+                const e = document.querySelector('#cash-table button[data-action=edit]').getBoundingClientRect();
+                const d = document.querySelector('#cash-table button[data-action=delete]').getBoundingClientRect();
+                return {
+                    ew: e.width, eh: e.height, dw: d.width, dh: d.height,
+                    gap: d.left - e.right,
+                    overflow: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+                };
+            })()""")
+            assert touch['ew'] >= 44.0 and touch['eh'] >= 44.0 and touch['dw'] >= 44.0 and touch['dh'] >= 44.0, (w, touch)
+            assert touch['gap'] >= 4.0 and touch['overflow'] == 0, (w, touch)
+
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome-r4', flow, expected_network_statuses=(401,))

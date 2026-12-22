@@ -134,9 +134,9 @@ LIVE_TARGET_TRACKED_FILES: tuple[str, ...] = (
     "cash_flow_effects.sqlite3",
     "cash_flow_effects.sqlite3-wal",
     "cash_flow_effects.sqlite3-shm",
-    "pm_operation_state.sqlite3",
-    "pm_operation_state.sqlite3-wal",
-    "pm_operation_state.sqlite3-shm",
+    "mino_operation_state.sqlite3",
+    "mino_operation_state.sqlite3-wal",
+    "mino_operation_state.sqlite3-shm",
     "compensation_tasks.jsonl",
 )
 
@@ -555,22 +555,27 @@ def _isolated_data_dir_env(
 ) -> Iterator[None]:
     """Temporarily point config env vars to an isolated directory and restore cleanly."""
     overrides: dict[str, Optional[str]] = {
-        "PM_DATA_DIR": str(isolated_dir.resolve()),
-        "PM_SQLITE_DB_PATH": (
+        "MINO_DATA_DIR": str(isolated_dir.resolve()),
+        "PM_DATA_DIR": None,
+        "MINO_SQLITE_DB_PATH": (
             str(sqlite_path.resolve())
             if sqlite_path is not None
             else str((isolated_dir / "portfolio.sqlite3").resolve())
         ),
-        "PM_CASH_FLOW_EFFECTS_DB_PATH": (
+        "PM_SQLITE_DB_PATH": None,
+        "MINO_CASH_FLOW_EFFECTS_DB_PATH": (
             str(effects_db_path.resolve())
             if effects_db_path is not None
             else str((isolated_dir / "cash_flow_effects.sqlite3").resolve())
         ),
+        "PM_CASH_FLOW_EFFECTS_DB_PATH": None,
     }
     if cutover_date is not None:
-        overrides["PM_CASH_FLOW_EFFECTS_CUTOVER_DATE"] = str(cutover_date)
+        overrides["MINO_CASH_FLOW_EFFECTS_CUTOVER_DATE"] = str(cutover_date)
+        overrides["PM_CASH_FLOW_EFFECTS_CUTOVER_DATE"] = None
     if storage_backend is not None:
-        overrides["PM_STORAGE_BACKEND"] = str(storage_backend)
+        overrides["MINO_STORAGE_BACKEND"] = str(storage_backend)
+        overrides["PM_STORAGE_BACKEND"] = None
 
     previous = {key: os.environ.get(key) for key in overrides}
     try:
@@ -1671,7 +1676,7 @@ def _parse_and_audit_tables(
                         "message": (
                             f"non-null dedup_key disagrees with expected_dedup_key "
                             f"(stored={dedup_key_val!r}, expected={expected_key!r}); "
-                            "run `pm cash-flow reconcile` before migrating"
+                            "run `mino admin audit cash-flow reconcile` before migrating"
                         ),
                     })
                     row_has_blocker = True
@@ -2627,7 +2632,7 @@ def _resolve_local_workflow_paths(
         Path(operation_db_path).expanduser().resolve()
         if operation_db_path is not None
         else (
-            resolved_data / "pm_operation_state.sqlite3"
+            resolved_data / "mino_operation_state.sqlite3"
             if data_dir is not None
             else OperationStateStore.resolve_db_path().resolve()
         )
@@ -3339,7 +3344,7 @@ def _copy_workflow_state_to_isolated_dir(
         dest_effects = dest_dir / "cash_flow_effects.sqlite3"
         _sqlite_backup_file(effects_db_path, dest_effects)
     if operation_db_path is not None and operation_db_path.is_file():
-        dest_op = dest_dir / "pm_operation_state.sqlite3"
+        dest_op = dest_dir / "mino_operation_state.sqlite3"
         _sqlite_backup_file(operation_db_path, dest_op)
     if data_dir is not None and data_dir.is_dir():
         for subdir in ("futu_sync_receipts", "nav_valuation_evidence", "quality"):
@@ -3429,12 +3434,12 @@ def _clone_isolated_seed_dir(seed_dir: Path, dest_dir: Path) -> tuple[Optional[P
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     shutil.copytree(seed_dir, dest_dir)
-    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "pm_operation_state.sqlite3"):
+    for db_name in ("portfolio.sqlite3", "cash_flow_effects.sqlite3", "mino_operation_state.sqlite3"):
         candidate = dest_dir / db_name
         if candidate.is_file():
             os.chmod(candidate, 0o600)
     eff = dest_dir / "cash_flow_effects.sqlite3"
-    op = dest_dir / "pm_operation_state.sqlite3"
+    op = dest_dir / "mino_operation_state.sqlite3"
     return (eff if eff.is_file() else None), (op if op.is_file() else None)
 
 
@@ -3754,7 +3759,7 @@ def run_shadow_workflow_parity(
         )
     if resolved_op is None or not resolved_op.is_file():
         raise MigrationError(
-            f"pm_operation_state.sqlite3 is required for shadow workflow parity: {resolved_op}",
+            f"mino_operation_state.sqlite3 is required for shadow workflow parity: {resolved_op}",
             code="MISSING_OPERATION_DB",
         )
 
@@ -4929,7 +4934,7 @@ def verify_l2_parity(
         )
     if resolved_op is None or not resolved_op.is_file():
         raise MigrationError(
-            f"pm_operation_state.sqlite3 is required for L2 parity: {resolved_op}",
+            f"mino_operation_state.sqlite3 is required for L2 parity: {resolved_op}",
             code="MISSING_OPERATION_DB",
         )
 
@@ -6281,7 +6286,7 @@ def check_effects_scan_lag(
             "live_rescan_checked": live_rescan_chains is not None,
             "remediation": (
                 "Cutover aborted cleanly in T0 (zero writes). Return to the Feishu backend, "
-                "run `pm cash-flow effects scan`, resolve any pending items, and re-enter cutover."
+                "run `mino admin audit cash-flow effects scan`, resolve any pending items, and re-enter cutover."
             ),
         }
 
@@ -6380,7 +6385,7 @@ def _verify_live_cutover_config(resolved_data: Path) -> Dict[str, Any]:
 
     expected_portfolio = (resolved_data / "portfolio.sqlite3").resolve()
     expected_effects = (resolved_data / "cash_flow_effects.sqlite3").resolve()
-    expected_operation = (resolved_data / "pm_operation_state.sqlite3").resolve()
+    expected_operation = (resolved_data / "mino_operation_state.sqlite3").resolve()
 
     mismatches: Dict[str, Dict[str, str]] = {}
     if configured_data_dir != resolved_data:
@@ -6399,7 +6404,7 @@ def _verify_live_cutover_config(resolved_data: Path) -> Dict[str, Any]:
             "expected": str(expected_effects),
         }
     if configured_operation != expected_operation:
-        mismatches["pm_operation_state.sqlite3"] = {
+        mismatches["mino_operation_state.sqlite3"] = {
             "configured": str(configured_operation),
             "expected": str(expected_operation),
         }
@@ -6414,7 +6419,7 @@ def _verify_live_cutover_config(resolved_data: Path) -> Dict[str, Any]:
     for label, db_path in (
         ("portfolio.sqlite3", expected_portfolio),
         ("cash_flow_effects.sqlite3", expected_effects),
-        ("pm_operation_state.sqlite3", expected_operation),
+        ("mino_operation_state.sqlite3", expected_operation),
     ):
         if not db_path.is_file():
             raise MigrationError(
@@ -6454,7 +6459,7 @@ def _pre_sampling_readonly_verify_live_targets(data_dir: Path) -> Dict[str, Any]
     """Verify live target DBs read-only BEFORE sampling live_target_snapshot, then close all handles."""
     portfolio_path = data_dir / "portfolio.sqlite3"
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    operation_path = data_dir / "pm_operation_state.sqlite3"
+    operation_path = data_dir / "mino_operation_state.sqlite3"
 
     portfolio_info = verify_schema_readonly(portfolio_path)
     if portfolio_info["write_seq"] != 0:
@@ -6472,8 +6477,8 @@ def _pre_sampling_readonly_verify_live_targets(data_dir: Path) -> Dict[str, Any]
 
     op_conn = _open_readonly(operation_path)
     try:
-        _verify_sqlite_pragmas(op_conn, "pm_operation_state.sqlite3")
-        verify_operation_state_schema_readonly(op_conn, label="pm_operation_state.sqlite3")
+        _verify_sqlite_pragmas(op_conn, "mino_operation_state.sqlite3")
+        verify_operation_state_schema_readonly(op_conn, label="mino_operation_state.sqlite3")
     finally:
         op_conn.close()
 
@@ -6876,7 +6881,7 @@ def prepare_cutover_baseline(
             live_effects_db_path=resolved_data / "cash_flow_effects.sqlite3",
             shadow_effects_db_path=shadow_effects_db_path,
             live_portfolio_db_path=resolved_data / "portfolio.sqlite3",
-            live_operation_db_path=resolved_data / "pm_operation_state.sqlite3",
+            live_operation_db_path=resolved_data / "mino_operation_state.sqlite3",
             live_data_dir=resolved_data,
             calendar=frozen_calendar,
         )
@@ -6893,7 +6898,7 @@ def prepare_cutover_baseline(
             data_dir=resolved_data,
             db_path=resolved_data / "portfolio.sqlite3",
             effects_db_path=resolved_data / "cash_flow_effects.sqlite3",
-            operation_db_path=resolved_data / "pm_operation_state.sqlite3",
+            operation_db_path=resolved_data / "mino_operation_state.sqlite3",
             quiesce_mode=quiesce_mode,
             timeout=validated_timeout,
         )
@@ -7258,7 +7263,7 @@ def diff_baseline(
         with host_quiesce_exclusive(data_dir=live_dir, timeout=validated_timeout):
             _sqlite_backup_file(live_dir / "portfolio.sqlite3", snap_dir / "portfolio.sqlite3")
             _sqlite_backup_file(live_dir / "cash_flow_effects.sqlite3", snap_dir / "cash_flow_effects.sqlite3")
-            _sqlite_backup_file(live_dir / "pm_operation_state.sqlite3", snap_dir / "pm_operation_state.sqlite3")
+            _sqlite_backup_file(live_dir / "mino_operation_state.sqlite3", snap_dir / "mino_operation_state.sqlite3")
 
         portfolio_diff = _diff_one_db(
             base_db_path=rec_dir / "portfolio.sqlite3",
@@ -7274,8 +7279,8 @@ def diff_baseline(
             summary_tables=EFFECTS_SUMMARY_TABLES,
         )
         operation_diff = _diff_one_db(
-            base_db_path=rec_dir / "pm_operation_state.sqlite3",
-            live_db_path=snap_dir / "pm_operation_state.sqlite3",
+            base_db_path=rec_dir / "mino_operation_state.sqlite3",
+            live_db_path=snap_dir / "mino_operation_state.sqlite3",
             row_specs=OPERATION_ROW_DIFF_TABLES,
             summary_tables=OPERATION_SUMMARY_TABLES,
         )
@@ -7304,12 +7309,12 @@ def diff_baseline(
         "databases": {
             "portfolio.sqlite3": portfolio_diff,
             "cash_flow_effects.sqlite3": effects_diff,
-            "pm_operation_state.sqlite3": operation_diff,
+            "mino_operation_state.sqlite3": operation_diff,
         },
         "coverage": {
             "portfolio.sqlite3": portfolio_diff["coverage"],
             "cash_flow_effects.sqlite3": effects_diff["coverage"],
-            "pm_operation_state.sqlite3": operation_diff["coverage"],
+            "mino_operation_state.sqlite3": operation_diff["coverage"],
         },
     }
 

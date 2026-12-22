@@ -62,7 +62,12 @@ class SqliteStorage:
             data_dir=data_dir,
             busy_timeout_ms=busy_timeout_ms,
         )
-        self._local_price_cache = local_price_cache or LocalPriceCache()
+        default_cache_file = (
+            Path(data_dir).expanduser() / "price_cache.json"
+            if data_dir is not None
+            else None
+        )
+        self._local_price_cache = local_price_cache or LocalPriceCache(cache_file=default_cache_file)
 
         self._accounts_repo = SqliteAccountsRepository(self._conn_manager)
         self._groups_repo = SqliteGroupsRepository(self._conn_manager)
@@ -78,7 +83,7 @@ class SqliteStorage:
             if not self.db_path.exists():
                 raise RuntimeError(
                     "SQLite primary database is not initialized: "
-                    f"{self.db_path}; run `pm storage init --backend sqlite "
+                    f"{self.db_path}; run `mino admin storage init --backend sqlite "
                     "--cutover-date YYYY-MM-DD --confirm`"
                 )
             verify_schema_readonly(self.db_path)

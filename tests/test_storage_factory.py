@@ -12,8 +12,9 @@ from unittest.mock import Mock
 import pytest
 
 import skill_api
-from scripts import migrate_schema, pm
+from scripts import migrate_schema, mino
 from src import config
+from src.cli import admin_ops as pm
 from src.app.account_service import AccountService
 from src.app.cash_flow_effect_receipt_service import CashFlowEffectReceiptService
 from src.app.cash_flow_effect_store import CashFlowEffectStore
@@ -62,8 +63,11 @@ def _clear_feishu_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, yaml_body
     monkeypatch.setenv(config.CONFIG_FILE_ENV, str(cfg))
     for env_var in set(config.ENV_MAP.values()) | {
         item for group in config.ENV_FALLBACKS.values() for item in group
-    }:
+    } | {
+        item for group in config.LEGACY_ENV_ALIASES.values() for item in group
+    } | set(config._EXTRA_LEGACY_ENV_MAP.keys()):
         monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.delenv("MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS", raising=False)
     monkeypatch.delenv("PM_REQUIRE_SECURE_FEISHU_CREDENTIALS", raising=False)
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     config.reload_config()
@@ -1026,7 +1030,7 @@ def test_cash_flow_summary_service_isolates_relative_data_dir_and_executes_fx_lo
     )
     assert len(dataset.completed_rows) == 1
     assert any(b.reason_code == "fx_confirmation_missing" for b in dataset.blockers)
-    assert (isolated_dir / "pm_operation_state.sqlite3").exists()
+    assert (isolated_dir / "mino_operation_state.sqlite3").exists()
     assert not (global_dir / "pm_operation_state.sqlite3").exists()
 
     # Injected operation_state_store is actually queried for latest_fx_confirmation.
@@ -1229,13 +1233,13 @@ def test_lynx_bind_validation_rejects_broadcast_reserved_and_abnormal_ports_with
             "    bind_host: 100.64.0.1\n"
         ),
     )
-    monkeypatch.setenv("PM_LYNX_API_BIND_PORT", "²")
+    monkeypatch.setenv("MINO_LYNX_API_BIND_PORT", "²")
     capsys.readouterr()
-    exit_code = pm.main(["config", "doctor", "--json"])
+    exit_code = mino.main(["admin", "config", "doctor", "--json"])
     assert exit_code == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["success"] is False
-    assert any(item["key"] == "service.lynx_api.bind_port" for item in payload["issues"])
+    env_payload = json.loads(capsys.readouterr().out)
+    assert env_payload["success"] is False
+    assert any(item["key"] == "service.lynx_api.bind_port" for item in env_payload["error"]["details"]["issues"])
 
 
 @pytest.mark.parametrize("backend", ["feishu", "sqlite"])
@@ -1243,6 +1247,7 @@ def test_invalid_notifications_env_never_reopens_disabled_notifications(tmp_path
     """Finding 14: invalid boolean env like 'flase' fails inspect/doctor and blocks sending without losing sync result."""
     feishu_yaml = (
         f"storage:\n  backend: {backend}\n"
+        "nav:\n  accounts:\n    - lx\n    - sy\n"
         "notifications:\n  feishu:\n    enabled: false\n"
         "feishu:\n"
         "  app_token: app_tok\n"
@@ -1373,9 +1378,9 @@ def test_disabled_notifications_preserve_existing_nav_unknown_visibility_and_cli
             "notifications:\n  feishu:\n    enabled: false\n"
         ),
     )
-    monkeypatch.setenv("PM_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MINO_DATA_DIR", str(tmp_path))
 
-    op_store = OperationStateStore(tmp_path / "pm_operation_state.sqlite3")
+    op_store = OperationStateStore(tmp_path / "mino_operation_state.sqlite3")
     sender = Mock()
     sender.send.return_value = {
         "success": True,
@@ -1424,13 +1429,13 @@ def test_disabled_notifications_preserve_existing_nav_unknown_visibility_and_cli
     assert target_res["unknown"] == 1
     assert target_res["unknown_receipt_keys"] == ["nav:test"]
 
-    # CLI `pm receipts dispatch --confirm --json` exits 1 (not 0) when disabled with existing unknown
+    # CLI `mino admin audit receipts dispatch --confirm --json` exits 1 (not 0) when disabled with existing unknown
     capsys.readouterr()
-    exit_code = pm.main(["receipts", "dispatch", "--confirm", "--json"])
+    exit_code = mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"])
     assert exit_code == 1
-    cli_payload = json.loads(capsys.readouterr().out)
-    assert cli_payload["success"] is False
-    nav_branch = cli_payload["branches"]["nav"]
+    env_cli = json.loads(capsys.readouterr().out)
+    assert env_cli["success"] is False
+    nav_branch = env_cli["error"]["details"]["branches"]["nav"]
     assert nav_branch["success"] is False
     assert nav_branch["attempted"] == 0
     assert nav_branch["unknown"] == 1
@@ -1503,9 +1508,9 @@ def test_non_string_yaml_message_keys_rejected_consistently_by_doctor_and_sender
         assert any(item["key"] == "feishu.agent.open_id" for item in futu_doc["issues"]), bad_yaml_val
 
         capsys.readouterr()
-        exit_code = pm.main(["config", "doctor", "--require-futu", "--json"])
+        exit_code = mino.main(["admin", "config", "doctor", "--require-futu", "--json"])
         assert exit_code == 1, bad_yaml_val
-        payload = json.loads(capsys.readouterr().out)
+        payload = json.loads(capsys.readouterr().out)["error"]["details"]
         assert any(item["key"] == "feishu.agent.open_id" for item in payload["issues"]), bad_yaml_val
 
         client_factory = Mock()
@@ -1636,10 +1641,10 @@ def test_disabled_notifications_report_expired_and_null_lease_sending_without_mu
     assert op_store.get_nav_receipt("nav:a")["status"] == "sending"
 
     capsys.readouterr()
-    assert pm.main(["receipts", "dispatch", "--confirm", "--json"]) == 0
-    out_min4 = json.loads(capsys.readouterr().out)
-    assert out_min4["success"] is True
-    assert out_min4["branches"]["nav"]["unknown"] == 0
+    assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"]) == 0
+    env_min4 = json.loads(capsys.readouterr().out)
+    assert env_min4["success"] is True
+    assert env_min4["data"]["branches"]["nav"]["unknown"] == 0
 
     # 2. Minute 6 (lease expired): disabled dispatch reports unknown=1, does NOT mutate DB, CLI exits 1
     clock[0] = datetime(2026, 8, 16, 10, 6, 0)
@@ -1668,13 +1673,13 @@ def test_disabled_notifications_report_expired_and_null_lease_sending_without_mu
     assert target_min6["unknown_receipt_keys"] == ["nav:a"]
 
     capsys.readouterr()
-    assert pm.main(["receipts", "dispatch", "--confirm", "--json"]) == 1
-    out_min6 = json.loads(capsys.readouterr().out)
-    assert out_min6["success"] is False
-    assert out_min6["branches"]["nav"]["success"] is False
-    assert out_min6["branches"]["nav"]["attempted"] == 0
-    assert out_min6["branches"]["nav"]["unknown"] == 1
-    assert out_min6["branches"]["nav"]["unknown_receipt_keys"] == ["nav:a"]
+    assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"]) == 1
+    env_min6 = json.loads(capsys.readouterr().out)
+    assert env_min6["success"] is False
+    assert env_min6["error"]["details"]["branches"]["nav"]["success"] is False
+    assert env_min6["error"]["details"]["branches"]["nav"]["attempted"] == 0
+    assert env_min6["error"]["details"]["branches"]["nav"]["unknown"] == 1
+    assert env_min6["error"]["details"]["branches"]["nav"]["unknown_receipt_keys"] == ["nav:a"]
     assert op_store.get_nav_receipt("nav:a")["status"] == "sending"
 
     # 3. Null-lease sending row + limit truncation
@@ -1720,6 +1725,7 @@ def test_invalid_notifications_switch_keeps_dry_run_receipts_skipped_and_real_ta
         tmp_path,
         (
             "storage:\n  backend: feishu\n"
+            "nav:\n  accounts:\n    - lx\n    - sy\n"
             "notifications:\n  feishu:\n    enabled: true\n"
             "feishu:\n  agent:\n    app_id: cli_id\n    app_secret: cli_sec\n    open_id: ou_user\n"
         ),
@@ -1867,9 +1873,9 @@ def test_disabled_notifications_still_reject_invalid_feishu_storage_and_listener
             assert any(item["key"] == expected_key for item in futu_doc["issues"]), (field_name, bad_val)
 
             capsys.readouterr()
-            exit_code = pm.main(["config", "doctor", "--require-futu", "--json"])
+            exit_code = mino.main(["admin", "config", "doctor", "--require-futu", "--json"])
             assert exit_code == 1, (field_name, bad_val)
-            payload = json.loads(capsys.readouterr().out)
+            payload = json.loads(capsys.readouterr().out)["error"]["details"]
             assert any(item["key"] == expected_key for item in payload["issues"]), (field_name, bad_val)
 
             if bad_val in ("false", "0", "[]", "{}"):
@@ -1881,9 +1887,9 @@ def test_disabled_notifications_still_reject_invalid_feishu_storage_and_listener
     # Homologous credential checks: listener credentials in secure mode + quality.read_token
     cred_dir = tmp_path / "creds"
     cred_dir.mkdir(mode=0o700)
-    (cred_dir / "pm-feishu-agent-app-secret").write_text("sec_agent\n", encoding="utf-8")
-    (cred_dir / "pm-feishu-listener-app-secret").write_text("sec_listener\n", encoding="utf-8")
-    for p in (cred_dir / "pm-feishu-agent-app-secret", cred_dir / "pm-feishu-listener-app-secret"):
+    (cred_dir / "mino-feishu-agent-app-secret").write_text("sec_agent\n", encoding="utf-8")
+    (cred_dir / "mino-feishu-listener-app-secret").write_text("sec_listener\n", encoding="utf-8")
+    for p in (cred_dir / "mino-feishu-agent-app-secret", cred_dir / "mino-feishu-listener-app-secret"):
         p.chmod(0o600)
 
     def _secure_feishu_yaml(*, listener_app_id: str = "cli_listener", open_id: str | None = None) -> str:
@@ -1966,7 +1972,8 @@ def test_disabled_and_invalid_notifications_recover_interrupted_cash_flow_effect
                 calls.append(("send", receipt_key, open_id))
                 return {"message_id": f"om_{receipt_key}"}
 
-        monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "true")
+        monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "true")
+        monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
         svc = CashFlowEffectReceiptService(
             store=store,
             app_id="app",
@@ -2003,13 +2010,14 @@ def test_disabled_and_invalid_notifications_recover_interrupted_cash_flow_effect
     assert len(calls) == 2  # init + send once
 
     # 1. Notifications disabled: CLI reports unknown=1 + interrupted key, exits 1, converts sending -> unknown, keeps pending untouched
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
     capsys.readouterr()
-    exit_disabled = pm.main(["receipts", "dispatch", "--confirm", "--json"])
+    exit_disabled = mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"])
     assert exit_disabled == 1
-    out_disabled = json.loads(capsys.readouterr().out)
-    assert out_disabled["success"] is False
-    eff_branch = out_disabled["branches"]["cash_flow_effects"]
+    env_disabled = json.loads(capsys.readouterr().out)
+    assert env_disabled["success"] is False
+    eff_branch = env_disabled["error"]["details"]["branches"]["cash_flow_effects"]
     assert eff_branch["success"] is False
     assert eff_branch["status"] == "skipped"
     assert eff_branch["reason"] == "notifications_disabled"
@@ -2037,11 +2045,11 @@ def test_disabled_and_invalid_notifications_recover_interrupted_cash_flow_effect
         payload={"scope": "synthetic"},
     )
 
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "flase")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "flase")
     capsys.readouterr()
-    exit_invalid = pm.main(["receipts", "dispatch", "--confirm", "--json"])
+    exit_invalid = mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"])
     assert exit_invalid == 1
-    out_invalid = json.loads(capsys.readouterr().out)
+    out_invalid = json.loads(capsys.readouterr().out)["error"]["details"]
     eff_invalid = out_invalid["branches"]["cash_flow_effects"]
     assert eff_invalid["success"] is False
     assert eff_invalid["status"] == "failed"
@@ -2052,7 +2060,8 @@ def test_disabled_and_invalid_notifications_recover_interrupted_cash_flow_effect
     assert len(calls2) == 2
 
     # 3. Re-enable notifications: interrupted receipt is NOT resent; pending receipt sends cleanly
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
     re_calls: list = []
 
     class _ReClient:
@@ -2086,7 +2095,8 @@ def test_disabled_and_invalid_notifications_recover_interrupted_cash_flow_effect
         receipt_type="runtime_error",
         payload={"scope": "synthetic"},
     )
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
     lock_acquired = threading.Event()
     disabled_result: dict = {}
 
@@ -2190,45 +2200,50 @@ def test_disabled_and_invalid_notifications_allow_expired_operation_receipt_reso
     assert dis_min4["attempted"] == 0
     assert op_store.get_operation_receipt("op_mark_sent")["status"] == "sending"
     assert op_store.get_operation_receipt("op_pending")["status"] == "pending"
-    with pytest.raises(ValueError, match="operation receipt is not unknown: op_mark_sent: sending"):
-        pm.main([
-            "receipts", "resolve",
-            "--receipt-key", "op_mark_sent",
-            "--decision", "mark-sent",
-            "--confirm", "--json",
-        ])
+    capsys.readouterr()
+    rc_non_unk = mino.main([
+        "admin", "audit", "receipts", "resolve",
+        "--receipt-key", "op_mark_sent",
+        "--decision", "mark-sent",
+        "--confirm", "--json",
+    ])
+    assert rc_non_unk != 0
+    assert "operation receipt is not unknown: op_mark_sent: sending" in capsys.readouterr().out
 
     # 2. Minute 6 (op_mark_sent / op_retry_invalid / op_direct_resolve expired; op_inflight at 10:03 NOT expired)
     clock[0] = datetime(2026, 8, 16, 10, 6, 0)
 
     # 2a. Direct resolve WITHOUT prior dispatch succeeds atomically for expired target, rejects non-expired inflight
     capsys.readouterr()
-    assert pm.main([
-        "receipts", "resolve",
+    assert mino.main([
+        "admin", "audit", "receipts", "resolve",
         "--receipt-key", "op_direct_resolve",
         "--decision", "mark-sent",
         "--confirm", "--json",
     ]) == 0
-    direct_out = json.loads(capsys.readouterr().out)
-    assert direct_out["success"] is True
+    direct_env = json.loads(capsys.readouterr().out)
+    assert direct_env["success"] is True
+    direct_out = direct_env["data"]
     assert direct_out["receipt"]["status"] == "sent"
     assert direct_out["receipt"]["claim_id"] is None
     assert "mark-sent" in (direct_out["receipt"]["last_error"] or "")
     assert op_store.get_operation_receipt("op_inflight")["status"] == "sending"
     assert op_store.get_operation_receipt("op_pending")["status"] == "pending"
 
-    with pytest.raises(ValueError, match="operation receipt is not unknown: op_inflight: sending"):
-        pm.main([
-            "receipts", "resolve",
-            "--receipt-key", "op_inflight",
-            "--decision", "mark-sent",
-            "--confirm", "--json",
-        ])
+    capsys.readouterr()
+    rc_inflight = mino.main([
+        "admin", "audit", "receipts", "resolve",
+        "--receipt-key", "op_inflight",
+        "--decision", "mark-sent",
+        "--confirm", "--json",
+    ])
+    assert rc_inflight != 0
+    assert "operation receipt is not unknown: op_inflight: sending" in capsys.readouterr().out
 
     # 2b. Disabled CLI dispatch transitions expired sending -> unknown without claiming pending or sending
     capsys.readouterr()
-    assert pm.main(["receipts", "dispatch", "--confirm", "--json"]) == 0
-    dis_out = json.loads(capsys.readouterr().out)
+    assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"]) == 0
+    dis_out = json.loads(capsys.readouterr().out)["data"]
     assert dis_out["branches"]["operations"]["status"] == "skipped"
     assert dis_out["branches"]["operations"]["attempted"] == 0
     assert op_store.get_operation_receipt("op_mark_sent")["status"] == "unknown"
@@ -2238,21 +2253,23 @@ def test_disabled_and_invalid_notifications_allow_expired_operation_receipt_reso
 
     # Resolve mark-sent while disabled
     capsys.readouterr()
-    assert pm.main([
-        "receipts", "resolve",
+    assert mino.main([
+        "admin", "audit", "receipts", "resolve",
         "--receipt-key", "op_mark_sent",
         "--decision", "mark-sent",
         "--confirm", "--json",
     ]) == 0
-    mark_out = json.loads(capsys.readouterr().out)
-    assert mark_out["success"] is True
+    mark_env = json.loads(capsys.readouterr().out)
+    assert mark_env["success"] is True
+    mark_out = mark_env["data"]
     assert mark_out["receipt"]["status"] == "sent"
     assert "mark-sent" in (mark_out["receipt"]["last_error"] or "")
 
     # 2c. Invalid switch: also expires expired sending on dispatch and allows resolve retry without sending
     _seed_sending("op_invalid_exp", "c5")
     clock[0] = datetime(2026, 8, 16, 10, 12, 0)
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "flase")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "flase")
+    monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
 
     inv_dis = OperationReceiptOutboxService(
         store=op_store,
@@ -2265,19 +2282,20 @@ def test_disabled_and_invalid_notifications_allow_expired_operation_receipt_reso
     assert op_store.get_operation_receipt("op_pending")["status"] == "pending"
 
     capsys.readouterr()
-    assert pm.main([
-        "receipts", "resolve",
+    assert mino.main([
+        "admin", "audit", "receipts", "resolve",
         "--receipt-key", "op_retry_invalid",
         "--decision", "retry",
         "--confirm", "--json",
     ]) == 0
-    retry_out = json.loads(capsys.readouterr().out)
-    assert retry_out["success"] is True
+    retry_env = json.loads(capsys.readouterr().out)
+    assert retry_env["success"] is True
+    retry_out = retry_env["data"]
     assert retry_out["receipt"]["status"] == "failed"
     assert "retry" in (retry_out["receipt"]["last_error"] or "")
 
     # While disabled/invalid, retried receipt is NOT sent
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "false")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "false")
     still_off = OperationReceiptOutboxService(
         store=op_store,
         renderers={"holding_case_discovered": send_mock},
@@ -2288,7 +2306,8 @@ def test_disabled_and_invalid_notifications_allow_expired_operation_receipt_reso
     send_mock.assert_not_called()
 
     # 3. Re-enable notifications: mark-sent receipts are NOT resent; retried + pending receipts send normally
-    monkeypatch.setenv("PM_FEISHU_NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.setenv("MINO_FEISHU_NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.delenv("PM_FEISHU_NOTIFICATIONS_ENABLED", raising=False)
     sent_keys: list[str] = []
     re_res = OperationReceiptOutboxService(
         store=op_store,

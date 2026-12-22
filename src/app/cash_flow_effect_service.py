@@ -11,7 +11,13 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Dict, Optional
 
-from src.domain.cash_flow_effect_inputs import cash_flow_operations
+from src.domain.cash_flow_effect_inputs import (
+    cash_flow_operations,
+    deletion_reversal_baseline,
+    detect_futu_posting_anomalies,
+    is_futu_other_cashflow_type,
+)
+from src.domain.holding_values import holding_broker_scope
 from src import config
 from src.domain.broker_policy import (
     BrokerPolicyError,
@@ -39,7 +45,7 @@ from src.models import (
     Holding,
 )
 from src.process_lock import account_lock_key, host_quiesce_shared, process_lock
-from src.time_utils import bj_now_naive, bj_today
+from src.time_utils import TZ_SHANGHAI, bj_now_naive, bj_today
 
 from .business_calendar_service import BusinessCalendarService
 from .cash_flow_effect_store import (
@@ -773,11 +779,21 @@ class CashFlowEffectService:
                     changed_effect_ids.append(latest["effect_id"])
                     deleted += 1
                 continue
-            mode = (
-                "apply"
-                if latest["state"] == "applied" and latest["mode"] == "apply"
-                else "record_only"
-            )
+            all_versions = [
+                eff for eff in self.store.list_effects(latest_only=False)
+                if eff["effect_kind"] == "cash_flow" and eff["record_id"] == latest["record_id"]
+            ]
+            reversal_base = deletion_reversal_baseline(all_versions)
+            if reversal_base is not None:
+                base_source = self._verified_effect_source(reversal_base)
+                rev_legs = cash_flow_operations(deletion_source, base_source)
+                has_manual_reversal = any(
+                    holding_broker_scope(leg_src.get("broker")) != "futu" and leg_delta != 0
+                    for leg_src, leg_delta in rev_legs
+                )
+            else:
+                has_manual_reversal = False
+            mode = "apply" if has_manual_reversal else "record_only"
             deletion_effect = self.store.create_version(
                 source=deletion_source,
                 source_hash=deletion_hash,
@@ -1851,98 +1867,226 @@ class CashFlowEffectService:
 
     @staticmethod
     def _normalize_futu_posting_input(
-        posting: Optional[Dict[str, str]],
-    ) -> tuple[str, datetime]:
-        if (
-            not isinstance(posting, dict)
-            or not str(posting.get("reference") or "").strip()
-            or not str(posting.get("posted_at") or "").strip()
-        ):
-            raise ValueError("Futu cash flow requires its broker posting reference and timestamp")
-        raw_posted_at = str(posting["posted_at"]).strip()
-        posted = datetime.fromisoformat(raw_posted_at)
-        if posted.tzinfo is None:
-            raise ValueError("Futu cash posting timestamp requires a timezone")
-        return str(posting["reference"]).strip(), posted
+        posting: Optional[Dict[str, Any]],
+    ) -> dict[str, Any]:
+        if not isinstance(posting, dict):
+            raise ValueError(
+                "Futu cash flow requires its broker posting reference and timestamp "
+                "(or posted_date with arrival_confirmed)"
+            )
+        if is_futu_other_cashflow_type(posting.get("cashflow_type")):
+            raise ValueError(
+                "Futu cash flow with cashflow_type='其他' cannot be automatically "
+                "treated as an external deposit/withdraw"
+            )
+        raw_posted_at = str(posting.get("posted_at") or "").strip()
+        raw_posted_date = str(posting.get("posted_date") or "").strip()
+        raw_ref = str(posting.get("reference") or "").strip()
+
+        if raw_posted_at:
+            if not raw_ref:
+                raise ValueError("Futu cash flow requires its broker posting reference and timestamp")
+            posted = datetime.fromisoformat(raw_posted_at)
+            if posted.tzinfo is None:
+                raise ValueError("Futu cash posting timestamp requires a timezone")
+            return {
+                "mode": "voucher",
+                "reference": raw_ref,
+                "posted_at": posted,
+                "posted_date": None,
+                "arrival_confirmed": True,
+            }
+
+        if raw_posted_date:
+            if len(raw_posted_date) != 10:
+                raise ValueError("Futu cash posting date must be YYYY-MM-DD")
+            try:
+                parsed_date = date.fromisoformat(raw_posted_date)
+            except ValueError as exc:
+                raise ValueError(f"invalid Futu cash posting date: {raw_posted_date!r}") from exc
+            if posting.get("arrival_confirmed") is not True:
+                raise ValueError("Futu cash flow requires explicit arrival confirmation")
+            return {
+                "mode": "posted_date",
+                "reference": raw_ref or None,
+                "posted_at": None,
+                "posted_date": parsed_date,
+                "arrival_confirmed": True,
+            }
+
+        raise ValueError(
+            "Futu cash flow requires posting confirmation (posted_date + arrival_confirmed, "
+            "or broker reference + posted_at)"
+        )
 
     def _futu_cash_posting(
         self,
         source: Dict[str, Any],
-        posting: Optional[Dict[str, str]],
+        posting: Optional[Dict[str, Any]],
         *,
         effect_id: Optional[str] = None,
     ) -> dict:
-        reference, posted = self._normalize_futu_posting_input(posting)
+        if is_futu_other_cashflow_type(source.get("cashflow_type")):
+            raise ValueError(
+                "Futu cash flow with cashflow_type='其他' cannot be automatically "
+                "treated as an external deposit/withdraw"
+            )
+        normalized = self._normalize_futu_posting_input(posting)
+        mode = normalized["mode"]
+        reference: Optional[str] = normalized["reference"]
         sync = FutuSyncEvidenceStore().cash_write(source["account"])
         if (
             not sync or sync.get("status") != "verified"
             or not sync.get("cash_read_started_at")
-            or datetime.fromisoformat(sync["cash_read_started_at"]) <= posted
         ):
             raise ValueError("Futu cash flow requires a verified cash sync after the broker posting")
-        for effect in self.store.list_effects(
+        sync_started = datetime.fromisoformat(sync["cash_read_started_at"])
+        if sync_started.tzinfo is None:
+            raise ValueError("Futu cash sync timestamp requires a timezone")
+
+        claimed_effects = self.store.list_effects(
             latest_only=False,
             states=set(_FUTU_POSTING_CLAIMED_STATES),
-        ):
-            prior = (effect.get("confirmation") or {}).get("futu_posting") or {}
-            prior_account = str(prior.get("account") or effect.get("account") or "")
-            if prior_account != source["account"] or prior.get("reference") != reference:
-                continue
-            if prior.get("record_id") != source["record_id"]:
-                raise CashFlowEffectConflictError(
-                    "Futu posting is already assigned to another cash flow",
-                    code="FUTU_POSTING_ALREADY_CLAIMED",
-                    status_code=409,
-                    details={
-                        "account": source["account"],
-                        "reference": reference,
-                        "claimed_by_effect_id": effect.get("effect_id"),
-                        "claimed_by_record_id": prior.get("record_id"),
-                        "claimed_state": effect.get("state"),
-                    },
+        )
+        all_latest_effects = self.store.list_effects(
+            account=source["account"],
+            latest_only=True,
+        )
+
+        if mode == "voucher":
+            posted: datetime = normalized["posted_at"]
+            if sync_started <= posted:
+                raise ValueError("Futu cash flow requires a verified cash sync after the broker posting")
+            sync_date_bj: Optional[date] = None
+            posted_date_obj: Optional[date] = None
+        else:
+            posted_date_obj = normalized["posted_date"]
+            assert posted_date_obj is not None
+            sync_date_bj = sync_started.astimezone(TZ_SHANGHAI).date()
+            if sync_date_bj <= posted_date_obj:
+                raise ValueError(
+                    "Futu cash flow requires a verified balance sync after the posting date"
                 )
-            if (
-                effect_id is not None
-                and str(effect.get("effect_id") or "") != str(effect_id)
-                and (
-                    str(prior.get("signed_amount") or "") != str(source.get("signed_amount") or "")
-                    or str(prior.get("currency") or "").upper() != str(source.get("currency") or "").upper()
+            anomalies = detect_futu_posting_anomalies(
+                source,
+                all_latest_effects,
+                today=bj_today(),
+                posted_date=posted_date_obj,
+            )
+            if anomalies and not reference:
+                raise ValueError(
+                    "Futu anomaly confirmation requires explicit voucher reference: "
+                    + ", ".join(anomalies)
                 )
+
+        if reference:
+            for effect in claimed_effects:
+                prior = (effect.get("confirmation") or {}).get("futu_posting") or {}
+                prior_account = str(prior.get("account") or effect.get("account") or "")
+                if prior_account != source["account"] or prior.get("reference") != reference:
+                    continue
+                if prior.get("record_id") != source["record_id"]:
+                    raise CashFlowEffectConflictError(
+                        "Futu posting is already assigned to another cash flow",
+                        code="FUTU_POSTING_ALREADY_CLAIMED",
+                        status_code=409,
+                        details={
+                            "account": source["account"],
+                            "reference": reference,
+                            "claimed_by_effect_id": effect.get("effect_id"),
+                            "claimed_by_record_id": prior.get("record_id"),
+                            "claimed_state": effect.get("state"),
+                        },
+                    )
+                if (
+                    effect_id is not None
+                    and str(effect.get("effect_id") or "") != str(effect_id)
+                    and (
+                        str(prior.get("signed_amount") or "") != str(source.get("signed_amount") or "")
+                        or str(prior.get("currency") or "").upper() != str(source.get("currency") or "").upper()
+                    )
+                ):
+                    raise CashFlowEffectConflictError(
+                        "Futu posting is already claimed by another effect version of this cash flow",
+                        code="FUTU_POSTING_ALREADY_CLAIMED",
+                        status_code=409,
+                        details={
+                            "account": source["account"],
+                            "reference": reference,
+                            "claimed_by_effect_id": effect.get("effect_id"),
+                            "claimed_by_record_id": prior.get("record_id"),
+                            "claimed_state": effect.get("state"),
+                        },
+                    )
+            sqlite_owner = self._sqlite_futu_posting_owner(
+                account=source["account"],
+                reference=reference,
+            )
+            if sqlite_owner is not None and (
+                effect_id is None or str(sqlite_owner) != str(effect_id)
             ):
                 raise CashFlowEffectConflictError(
-                    "Futu posting is already claimed by another effect version of this cash flow",
+                    "Futu posting is already claimed by another effect in SQLite receipts",
                     code="FUTU_POSTING_ALREADY_CLAIMED",
                     status_code=409,
                     details={
                         "account": source["account"],
                         "reference": reference,
-                        "claimed_by_effect_id": effect.get("effect_id"),
-                        "claimed_by_record_id": prior.get("record_id"),
-                        "claimed_state": effect.get("state"),
+                        "claimed_by_effect_id": sqlite_owner,
                     },
                 )
-        sqlite_owner = self._sqlite_futu_posting_owner(
-            account=source["account"],
-            reference=reference,
-        )
-        if sqlite_owner is not None and (
-            effect_id is None or str(sqlite_owner) != str(effect_id)
-        ):
-            raise CashFlowEffectConflictError(
-                "Futu posting is already claimed by another effect in SQLite receipts",
-                code="FUTU_POSTING_ALREADY_CLAIMED",
-                status_code=409,
-                details={
-                    "account": source["account"],
-                    "reference": reference,
-                    "claimed_by_effect_id": sqlite_owner,
-                },
-            )
+        else:
+            # Routine date-only dedup guard: prevent two different records from claiming
+            # the same (account, posted_date, currency, signed_amount) without explicit vouchers.
+            assert posted_date_obj is not None
+            for effect in claimed_effects:
+                prior = (effect.get("confirmation") or {}).get("futu_posting") or {}
+                prior_account = str(prior.get("account") or effect.get("account") or "")
+                if prior_account != source["account"]:
+                    continue
+                if prior.get("record_id") == source["record_id"]:
+                    continue
+                if (
+                    str(prior.get("posted_date") or "") == posted_date_obj.isoformat()
+                    and str(prior.get("currency") or "").upper() == str(source.get("currency") or "").upper()
+                    and str(prior.get("signed_amount") or "") == str(source.get("signed_amount") or "")
+                ):
+                    raise CashFlowEffectConflictError(
+                        "Futu posting for this date and amount is already claimed by another cash flow; provide explicit voucher reference",
+                        code="FUTU_POSTING_ALREADY_CLAIMED",
+                        status_code=409,
+                        details={
+                            "account": source["account"],
+                            "posted_date": posted_date_obj.isoformat(),
+                            "claimed_by_effect_id": effect.get("effect_id"),
+                            "claimed_by_record_id": prior.get("record_id"),
+                        },
+                    )
+
+        if mode == "voucher":
+            return {
+                "reference": reference,
+                "posted_at": normalized["posted_at"].isoformat(),
+                "account": source["account"],
+                "record_id": source["record_id"],
+                "currency": source["currency"],
+                "signed_amount": source["signed_amount"],
+                "snapshot_id": sync["snapshot_id"],
+                "cash_read_started_at": sync["cash_read_started_at"],
+            }
+        assert posted_date_obj is not None and sync_date_bj is not None
         return {
-            "reference": reference, "posted_at": posted.isoformat(),
-            "account": source["account"], "record_id": source["record_id"],
-            "currency": source["currency"], "signed_amount": source["signed_amount"],
-            "snapshot_id": sync["snapshot_id"], "cash_read_started_at": sync["cash_read_started_at"],
+            "mode": "posted_date",
+            "posted_date": posted_date_obj.isoformat(),
+            "arrival_confirmed": True,
+            "reference": reference,
+            "account": source["account"],
+            "record_id": source["record_id"],
+            "currency": source["currency"],
+            "signed_amount": source["signed_amount"],
+            "snapshot_id": sync["snapshot_id"],
+            "cash_read_started_at": sync["cash_read_started_at"],
+            "sync_date_bj": sync_date_bj.isoformat(),
         }
 
     def _sqlite_account_holding_brokers(self, account_id: str) -> list[str]:
@@ -2625,13 +2769,25 @@ class CashFlowEffectService:
         stored_posting = conf.get("futu_posting")
         if stored_posting and not stored_posting.get("deleted"):
             try:
-                req_ref, req_posted = cls._normalize_futu_posting_input(futu_posting)
+                norm_req = cls._normalize_futu_posting_input(futu_posting)
             except ValueError:
                 return False
-            if req_ref != str(stored_posting.get("reference") or ""):
-                return False
-            if req_posted.isoformat() != str(stored_posting.get("posted_at") or ""):
-                return False
+            if stored_posting.get("mode") == "posted_date" or (
+                stored_posting.get("posted_date") and not stored_posting.get("posted_at")
+            ):
+                if norm_req["mode"] != "posted_date":
+                    return False
+                if norm_req["posted_date"].isoformat() != str(stored_posting.get("posted_date") or ""):
+                    return False
+                if (norm_req["reference"] or None) != (stored_posting.get("reference") or None):
+                    return False
+            else:
+                if norm_req["mode"] != "voucher":
+                    return False
+                if norm_req["reference"] != str(stored_posting.get("reference") or ""):
+                    return False
+                if norm_req["posted_at"].isoformat() != str(stored_posting.get("posted_at") or ""):
+                    return False
         elif futu_posting is not None:
             return False
         return True

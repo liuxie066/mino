@@ -4,7 +4,7 @@
 the HTML report, and writes local static artifacts. It is the only entry point
 that may collect daily-report data for HTML publishing.
 
-Scheduled multi-account NAV recording should use `./pm daily-job`. The
+Scheduled multi-account NAV recording should use `./mino admin job daily-job`. The
 publisher is for report artifact generation: it writes HTML artifacts by default
 while keeping NAV persistence in dry-run. Recording that account's NAV requires
 explicit `--write-nav --confirm`, and same-day overwrite remains disabled.
@@ -44,7 +44,7 @@ python scripts/generate_daily_report_html.py \
 ## Usage
 
 ```bash
-cd /opt/portfolio-management/current
+cd /opt/mino/current
 . .venv/bin/activate  # if using a virtualenv
 python scripts/publish_daily_report.py
 python scripts/publish_daily_report.py --account alice
@@ -57,7 +57,7 @@ python scripts/publish_daily_report.py --account alice --write-nav --confirm
 ```bash
 python scripts/publish_daily_report.py \
   --account alice \
-  --account-label lx \
+  --account-label demo \
   --reports-dir ./reports \
   --publish-root ../prototypes
 
@@ -79,15 +79,15 @@ python scripts/publish_daily_report.py --nav-date 2026-05-22
   only when the returned bundle resolves to that account. An explicit
   `--account-label` applies to the requested report; the actual account is always
   shown alongside it.
-- `--account` controls which portfolio account is loaded; if omitted, the script uses `PORTFOLIO_ACCOUNT` / `config.yaml` default.
+- `--account` controls which portfolio account is loaded; if omitted, the script uses `MINO_ACCOUNT` / `config.yaml` default.
 - `--service-url` overrides the local service endpoint.
 - `--require-service` fails when the local service is unavailable; `--no-service` forces the direct application service path.
 - `--run-id` lets operators supply a trace id; otherwise the script generates one and carries it through NAV, report bundle, HTML, and publish output.
-- `report.sync_futu_cash_mmf` / `PM_SYNC_FUTU_CASH_MMF` controls publisher-side
+- `report.sync_futu_cash_mmf` / `MINO_SYNC_FUTU_CASH_MMF` controls publisher-side
   Futu CASH observation and MMF sync; CLI flags still override config.
-- The embedded `pm daily-job` flags have the same observe-only CASH semantics.
+- The embedded `mino admin job daily-job` flags have the same observe-only CASH semantics.
   Production full non-CASH holdings synchronization is a separate
-  `pm futu sync` step orchestrated by `scripts/portfolio_scheduled_job.sh`.
+  `mino admin audit futu sync` step orchestrated by `scripts/mino_scheduled_job.sh`.
 - `publish_report(...)` returns local artifact paths. `public_url` is always `null` and `public_url_status` is `disabled`.
 - This script is intentionally split into three layers:
   - data collection: `build_report_data(...)`

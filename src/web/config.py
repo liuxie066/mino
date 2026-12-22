@@ -12,12 +12,13 @@ import yaml
 from .network import NetworkPolicy
 from .write_client import validate_api_base_url
 
-CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
+CONFIG_FILE_ENV = "MINO_CONFIG_FILE"
+LEGACY_CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
 
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 8767
 DEFAULT_ALLOWED_CIDRS: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
-DEFAULT_STATE_DIR = Path("/var/lib/portfolio-management-web")
+DEFAULT_STATE_DIR = Path("/var/lib/mino/web")
 DEFAULT_SESSION_TTL_SECONDS = 43200
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 900
 DEFAULT_RATE_LIMIT_MAX_FAILURES = 10
@@ -77,7 +78,34 @@ class WebSettings:
     def __post_init__(self) -> None:
         validate_api_base_url(self.api_base_url, self.port)
         if self.operation_state_db_path is None:
-            object.__setattr__(self, "operation_state_db_path", self.data_dir / "pm_operation_state.sqlite3")
+            object.__setattr__(self, "operation_state_db_path", self.data_dir / "mino_operation_state.sqlite3")
+
+
+def _env_with_legacy(
+    env: Mapping[str, str],
+    canonical: str,
+    legacy: str,
+    *,
+    allow_empty: bool = False,
+) -> str | None:
+    """Read canonical MINO_* env var with fail-closed conflict detection against legacy PM_*/PORTFOLIO_*."""
+    c_present = canonical in env
+    l_present = legacy in env
+    c_val = env.get(canonical)
+    l_val = env.get(legacy)
+    if allow_empty:
+        if c_present and l_present and c_val != l_val:
+            raise ValueError(f"环境变量冲突: {canonical} 与旧变量 {legacy} 同时设置且值不一致")
+        if c_present:
+            return c_val
+        if l_present:
+            return l_val
+        return None
+    c_non_empty = c_val if c_val not in (None, "") else None
+    l_non_empty = l_val if l_val not in (None, "") else None
+    if c_non_empty is not None and l_non_empty is not None and c_non_empty != l_non_empty:
+        raise ValueError(f"环境变量冲突: {canonical} 与旧变量 {legacy} 同时设置且值不一致")
+    return c_non_empty if c_non_empty is not None else l_non_empty
 
 
 def _default_repo_root() -> Path:
@@ -108,14 +136,19 @@ def _resolve_path(raw: str | Path, *, repo_root: Path) -> Path:
 
 def _load_yaml_config(config_path: Path | None, *, env: Mapping[str, str], repo_root: Path) -> dict[str, Any]:
     explicit = False
+    env_config = _env_with_legacy(env, CONFIG_FILE_ENV, LEGACY_CONFIG_FILE_ENV)
     if config_path is not None:
         target = Path(config_path).expanduser()
         explicit = True
-    elif env.get(CONFIG_FILE_ENV):
-        target = Path(env[CONFIG_FILE_ENV]).expanduser()
+    elif env_config:
+        target = Path(env_config).expanduser()
         explicit = True
     else:
-        target = repo_root / "config.yaml"
+        target = Path.home() / ".mino" / "config.yaml"
+        if not target.exists():
+            legacy_repo_cfg = repo_root / "config.yaml"
+            if legacy_repo_cfg.exists():
+                target = legacy_repo_cfg
 
     if not target.exists():
         if explicit:
@@ -155,7 +188,7 @@ def _parse_allowed_cidrs(raw_env: str | None, yaml_value: Any) -> list[str]:
             return []
         parts = [part.strip() for part in stripped.split(",")]
         if any(not part for part in parts):
-            raise ValueError("PM_WEB_ALLOWED_CIDRS 包含空条目")
+            raise ValueError("MINO_WEB_ALLOWED_CIDRS 包含空条目")
         return parts
     if yaml_value is None:
         return list(DEFAULT_ALLOWED_CIDRS)
@@ -244,17 +277,17 @@ def load_web_settings(
     config_data = _load_yaml_config(config_path, env=env, repo_root=root)
     web_section = _validate_web_mapping(config_data.get("web"))
 
-    listen_host_raw = env.get("PM_WEB_LISTEN_HOST")
+    listen_host_raw = _env_with_legacy(env, "MINO_WEB_LISTEN_HOST", "PM_WEB_LISTEN_HOST")
     if listen_host_raw is None or listen_host_raw == "":
         listen_host_raw = web_section.get("listen_host", DEFAULT_LISTEN_HOST)
 
-    port_raw = env.get("PM_WEB_PORT")
+    port_raw = _env_with_legacy(env, "MINO_WEB_PORT", "PM_WEB_PORT")
     if port_raw is None or port_raw == "":
         port_raw = web_section.get("port", DEFAULT_PORT)
     port = _parse_positive_int(port_raw, key="web.port", minimum=1, maximum=65535)
 
     allowed_cidrs = _parse_allowed_cidrs(
-        env.get("PM_WEB_ALLOWED_CIDRS"),
+        _env_with_legacy(env, "MINO_WEB_ALLOWED_CIDRS", "PM_WEB_ALLOWED_CIDRS", allow_empty=True),
         web_section.get("allowed_cidrs"),
     )
     network = NetworkPolicy(listen_host=listen_host_raw, allowed_cidrs=allowed_cidrs)
@@ -268,12 +301,16 @@ def load_web_settings(
     rate_limit = _parse_rate_limit(web_section.get("login_rate_limit"))
     visible_accounts, default_account = _parse_accounts(web_section)
 
-    data_dir_raw = env.get("PM_DATA_DIR")
+    data_dir_raw = _env_with_legacy(env, "MINO_DATA_DIR", "PM_DATA_DIR")
     if not data_dir_raw:
         data_dir_raw = _nested_get(config_data, "data", "dir")
-    data_dir = _resolve_path(data_dir_raw, repo_root=root) if data_dir_raw else (root / ".data")
+    data_dir = (
+        _resolve_path(data_dir_raw, repo_root=root)
+        if data_dir_raw
+        else (Path.home() / ".mino" / "data")
+    )
 
-    sqlite_raw = env.get("PM_SQLITE_DB_PATH")
+    sqlite_raw = _env_with_legacy(env, "MINO_SQLITE_DB_PATH", "PM_SQLITE_DB_PATH")
     if not sqlite_raw:
         sqlite_raw = _nested_get(config_data, "storage", "sqlite", "path")
     sqlite_db_path = (
@@ -282,7 +319,7 @@ def load_web_settings(
         else (data_dir / "portfolio.sqlite3")
     )
 
-    effects_raw = env.get("PM_CASH_FLOW_EFFECTS_DB_PATH")
+    effects_raw = _env_with_legacy(env, "MINO_CASH_FLOW_EFFECTS_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH")
     if not effects_raw:
         effects_raw = _nested_get(config_data, "cash_flow", "effects", "db_path")
     effects_db_path = (
@@ -291,7 +328,7 @@ def load_web_settings(
         else (data_dir / "cash_flow_effects.sqlite3")
     )
 
-    state_dir_raw = env.get("PM_WEB_STATE_DIR")
+    state_dir_raw = _env_with_legacy(env, "MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR")
     if not state_dir_raw:
         state_dir_raw = web_section.get("state_dir")
     state_dir = _resolve_path(state_dir_raw, repo_root=root) if state_dir_raw else DEFAULT_STATE_DIR
@@ -302,8 +339,12 @@ def load_web_settings(
         raise ValueError("web.state_dir 不得等于或位于业务数据目录 data_dir 内部")
 
     auth_db_path = state_dir / "auth" / "auth.sqlite3"
+    api_base_url_env = _env_with_legacy(
+        env, "MINO_WEB_API_BASE_URL", "PM_WEB_API_BASE_URL", allow_empty=True
+    )
+    op_state_env = _env_with_legacy(env, "MINO_OPERATION_STATE_DB_PATH", "PM_OPERATION_STATE_DB_PATH")
     return WebSettings(
-        api_base_url=env.get("PM_WEB_API_BASE_URL", web_section.get("api_base_url") or "http://127.0.0.1:8765"),
+        api_base_url=api_base_url_env if api_base_url_env is not None else (web_section.get("api_base_url") or "http://127.0.0.1:8765"),
         network=network,
         port=port,
         state_dir=state_dir,
@@ -311,8 +352,8 @@ def load_web_settings(
         data_dir=data_dir,
         sqlite_db_path=sqlite_db_path,
         effects_db_path=effects_db_path,
-        operation_state_db_path=_resolve_path(env["PM_OPERATION_STATE_DB_PATH"], repo_root=root)
-        if env.get("PM_OPERATION_STATE_DB_PATH") else data_dir / "pm_operation_state.sqlite3",
+        operation_state_db_path=_resolve_path(op_state_env, repo_root=root)
+        if op_state_env else data_dir / "mino_operation_state.sqlite3",
         session_ttl_seconds=session_ttl_seconds,
         visible_accounts=visible_accounts,
         default_account=default_account,

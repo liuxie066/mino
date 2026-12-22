@@ -88,7 +88,7 @@ def _isolated_env(tmp_path, monkeypatch):
             )
         )
     op_store = OperationStateStore(
-        db_path=data_dir / "pm_operation_state.sqlite3",
+        db_path=data_dir / "mino_operation_state.sqlite3",
         data_dir=data_dir,
     )
     eff_store = CashFlowEffectStore.initialize(
@@ -724,7 +724,7 @@ def test_sqlite_recover_first_insert_existing_update_mixed_and_review_memo_confl
     watched = [
         env["data_dir"] / "portfolio.sqlite3",
         env["data_dir"] / "cash_flow_effects.sqlite3",
-        env["data_dir"] / "pm_operation_state.sqlite3",
+        env["data_dir"] / "mino_operation_state.sqlite3",
         env["data_dir"] / "compensation_tasks.jsonl",
     ]
     before_bytes = _file_snapshot(watched)
@@ -1363,7 +1363,7 @@ def test_legacy_feishu_resolve_single_and_multi_target_with_phase0_gate(tmp_path
 
 
 def test_pm_cli_recover_and_resolve_legacy_applying_wiring(tmp_path, monkeypatch):
-    import scripts.pm as pm
+    from src.cli import admin_ops as pm
 
     env = _isolated_env(tmp_path, monkeypatch)
     storage = env["storage"]
@@ -1400,18 +1400,20 @@ def test_pm_cli_recover_and_resolve_legacy_applying_wiring(tmp_path, monkeypatch
     monkeypatch.setattr(pm, "_cash_flow_effect_components", lambda: (storage, eff_store, eff_service))
 
     # CLI recover dry-run
+    from scripts import mino
+
     out = io.StringIO()
     with redirect_stdout(out):
-        assert pm.main(["cash-flow", "effects", "recover", "--effect-id", eid, "--json"]) == 0
-    payload = json.loads(out.getvalue())
+        assert mino.main(["admin", "audit", "cash-flow", "effects", "recover", "--effect-id", eid, "--json"]) == 0
+    payload = json.loads(out.getvalue())["data"]
     assert payload["dry_run"] is True
     assert payload["resolution"] == "reset_stale_repreview"
 
     # CLI recover --apply --confirm
     out2 = io.StringIO()
     with redirect_stdout(out2):
-        assert pm.main(["cash-flow", "effects", "recover", "--effect-id", eid, "--apply", "--confirm", "--json"]) == 0
-    payload2 = json.loads(out2.getvalue())
+        assert mino.main(["admin", "audit", "cash-flow", "effects", "recover", "--effect-id", eid, "--apply", "--confirm", "--json"]) == 0
+    payload2 = json.loads(out2.getvalue())["data"]
     assert payload2["dry_run"] is False
     assert payload2["effect"]["state"] == "stale"
 
@@ -1421,7 +1423,7 @@ def test_sqlite_recover_first_insert_after_commit_receipt_mismatch_and_both_cli_
 ):
     """Extend review-memo same-identity/same-amount conflict checks to both CLI retries + audit,
     plus pure first-time insert post-commit finalize_applied and receipt mismatch compensation_required."""
-    import scripts.pm as pm
+    from src.cli import admin_ops as pm
 
     env = _isolated_env(tmp_path, monkeypatch)
     storage = env["storage"]
@@ -1508,7 +1510,7 @@ def test_sqlite_recover_first_insert_after_commit_receipt_mismatch_and_both_cli_
     watched = [
         env["data_dir"] / "portfolio.sqlite3",
         env["data_dir"] / "cash_flow_effects.sqlite3",
-        env["data_dir"] / "pm_operation_state.sqlite3",
+        env["data_dir"] / "mino_operation_state.sqlite3",
         env["data_dir"] / "compensation_tasks.jsonl",
     ]
     before_bytes = _file_snapshot(watched)
@@ -1534,32 +1536,35 @@ def test_sqlite_recover_first_insert_after_commit_receipt_mismatch_and_both_cli_
 
     monkeypatch.setattr(app_mod, "PortfolioService", lambda: _FakeService())
 
+    from scripts import mino
+
     out_comp = io.StringIO()
     with redirect_stdout(out_comp):
-        rc1 = pm.main(["compensation", "retry", "--task-id", mm_task_id, "--confirm", "--json"])
+        rc1 = mino.main(["admin", "audit", "compensation", "retry", "--task-id", mm_task_id, "--confirm", "--json"])
     assert rc1 != 0
-    comp_cli_res = json.loads(out_comp.getvalue())
-    assert comp_cli_res["success"] is False
-    assert comp_cli_res["supported"] is False
+    comp_cli_env = json.loads(out_comp.getvalue())
+    assert comp_cli_env["success"] is False
+    assert comp_cli_env["error"]["details"]["supported"] is False
 
     out_eff_retry = io.StringIO()
     with redirect_stdout(out_eff_retry):
-        rc2 = pm.main(["cash-flow", "effects", "retry", "--effect-id", eid_mm, "--confirm", "--json"])
+        rc2 = mino.main(["admin", "audit", "cash-flow", "effects", "retry", "--effect-id", eid_mm, "--confirm", "--json"])
     assert rc2 != 0
-    eff_retry_res = json.loads(out_eff_retry.getvalue())
-    assert eff_retry_res["success"] is False
+    eff_retry_env = json.loads(out_eff_retry.getvalue())
+    assert eff_retry_env["success"] is False
     assert eff_store.get_effect(eid_mm)["state"] == "compensation_pending"
 
     out_audit = io.StringIO()
     with redirect_stdout(out_audit):
-        pm.main(["cash-flow", "effects", "audit", "--account", "lx", "--json"])
-    audit_cli_res = json.loads(out_audit.getvalue())
+        mino.main(["admin", "audit", "cash-flow", "effects", "audit", "--account", "lx", "--json"])
+    audit_env = json.loads(out_audit.getvalue())
+    audit_cli_res = audit_env["data"] if audit_env["success"] else audit_env["error"]["details"]
     assert audit_cli_res["finalized_compensations"] == []
     assert eff_store.get_effect(eid_mm)["state"] == "compensation_pending"
 
 
 def test_pm_cli_resolve_legacy_applying_single_target_observed_balance_shorthand(tmp_path, monkeypatch):
-    import scripts.pm as pm
+    from src.cli import admin_ops as pm
 
     data_dir = tmp_path / "legacy_cli"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -1607,24 +1612,26 @@ def test_pm_cli_resolve_legacy_applying_single_target_observed_balance_shorthand
     )
     monkeypatch.setattr(pm, "_cash_flow_effect_components", lambda: (legacy_storage, eff_store, svc))
 
+    from scripts import mino
+
     out_dry = io.StringIO()
     with redirect_stdout(out_dry):
-        assert pm.main([
-            "cash-flow", "effects", "resolve-legacy-applying",
+        assert mino.main([
+            "admin", "audit", "cash-flow", "effects", "resolve-legacy-applying",
             "--effect-id", eff["effect_id"],
             "--decision", "mark_applied",
             "--observed-balance", "100.00",
             "--reason", "verified on broker statement",
             "--json",
         ]) == 0
-    dry_res = json.loads(out_dry.getvalue())
+    dry_res = json.loads(out_dry.getvalue())["data"]
     assert dry_res["dry_run"] is True
     assert dry_res["decision_valid"] is True
 
     out_apply = io.StringIO()
     with redirect_stdout(out_apply):
-        assert pm.main([
-            "cash-flow", "effects", "resolve-legacy-applying",
+        assert mino.main([
+            "admin", "audit", "cash-flow", "effects", "resolve-legacy-applying",
             "--effect-id", eff["effect_id"],
             "--decision", "mark_applied",
             "--observed-balance", "100.00",
@@ -1632,7 +1639,7 @@ def test_pm_cli_resolve_legacy_applying_single_target_observed_balance_shorthand
             "--confirm",
             "--json",
         ]) == 0
-    apply_res = json.loads(out_apply.getvalue())
+    apply_res = json.loads(out_apply.getvalue())["data"]
     assert apply_res["dry_run"] is False
     assert apply_res["effect"]["state"] == "applied"
 
@@ -1644,7 +1651,7 @@ def test_finding_01_path_b_rejects_sqlite_effects_and_blocks_ordinary_compensati
     tmp_path, monkeypatch
 ):
     """Finding #01 [Critical]: Path B resolve_legacy_applying strictly refuses SQLite backend/effects."""
-    import scripts.pm as pm
+    from src.cli import admin_ops as pm
 
     env = _isolated_env(tmp_path, monkeypatch)
     storage = env["storage"]
@@ -1736,16 +1743,20 @@ def test_finding_01_path_b_rejects_sqlite_effects_and_blocks_ordinary_compensati
         assert b_err.value.status_code == 409
 
     # Even via CLI resolve-legacy-applying on SQLite backend -> rejected!
+    from scripts import mino
+
     monkeypatch.setattr(pm, "_cash_flow_effect_components", lambda: (storage, eff_store, eff_service))
-    with pytest.raises(CashFlowEffectConflictError) as cli_err:
-        pm.main([
-            "cash-flow", "effects", "resolve-legacy-applying",
+    out_bypass = io.StringIO()
+    with redirect_stdout(out_bypass):
+        rc_bypass = mino.main([
+            "admin", "audit", "cash-flow", "effects", "resolve-legacy-applying",
             "--effect-id", e2_id,
             "--decision", "mark_compensation_pending",
             "--reason", "cli bypass attempt",
             "--json",
         ])
-    assert cli_err.value.code == "LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY"
+    assert rc_bypass != 0
+    assert json.loads(out_bypass.getvalue())["error"]["code"] == "LEGACY_OR_UNSUPPORTED_EFFECT_RECOVERY"
 
     # Even if paired with a Feishu backend object, SQLite protocol markers on effect MUST be rejected!
     fake_feishu = _FakeLegacyFeishuStorage(holdings=[], flows=[])
@@ -2200,7 +2211,7 @@ def test_finding_06_cli_manual_fx_correction_preflights_before_primary_write(
     """Finding #06 [High]: CLI reconcile with conflicting FX rejects BEFORE mutating primary DB."""
     import io
     from contextlib import redirect_stdout
-    import scripts.pm as pm
+    from src.cli import admin_ops as pm
     import src.app.operation_state_store as op_mod
     import src.storage as storage_mod
     from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
@@ -2232,25 +2243,29 @@ def test_finding_06_cli_manual_fx_correction_preflights_before_primary_write(
     monkeypatch.setattr(
         op_mod.OperationStateStore,
         "resolve_db_path",
-        classmethod(lambda cls, data_dir=None: op_store.db_path),
+        classmethod(lambda cls, db_path=None, *, data_dir=None: op_store.db_path),
     )
     monkeypatch.setattr(
         op_mod.OperationStateStore,
         "resolve_db_path_read_only",
-        classmethod(lambda cls, data_dir=None: op_store.db_path),
+        classmethod(lambda cls, db_path=None, *, data_dir=None: op_store.db_path),
     )
 
     # Attempt CLI manual override 7.2 -> 7.1 with bank:slip -> MUST fail BEFORE changing primary DB!
-    with pytest.raises(FXConfirmationConflictError) as conflict:
-        pm.main([
-            "cash-flow", "reconcile",
+    from scripts import mino
+
+    out_conflict = io.StringIO()
+    with redirect_stdout(out_conflict):
+        rc_conflict = mino.main([
+            "admin", "audit", "cash-flow", "reconcile",
             "--record-id", rid,
             "--exchange-rate", "7.1",
             "--rate-date", "2026-07-26",
             "--rate-source", "bank:slip",
             "--apply", "--confirm", "--json",
         ])
-    assert conflict.value.code == "FX_CONFIRMATION_CONFLICT"
+    assert rc_conflict != 0
+    assert json.loads(out_conflict.getvalue())["error"]["code"] == "FX_CONFIRMATION_CONFLICT"
 
     # Verify primary DB STILL has 7.2 / 720 (ZERO mutation!) and op store STILL has 7.2 / 720
     live = storage.get_raw_cash_flows(record_id=rid)[0].canonical_fields()
@@ -2274,31 +2289,33 @@ def test_finding_06_cli_manual_fx_correction_preflights_before_primary_write(
         )
     out1 = io.StringIO()
     with redirect_stdout(out1):
-        assert pm.main([
-            "cash-flow", "reconcile",
+        assert mino.main([
+            "admin", "audit", "cash-flow", "reconcile",
             "--record-id", pending_rid,
             "--exchange-rate", "7.15",
             "--rate-date", "2026-07-26",
             "--rate-source", "bank:slip-1",
             "--apply", "--confirm", "--json",
         ]) == 0
-    res1 = json.loads(out1.getvalue())
-    assert res1["success"] is True
+    env1 = json.loads(out1.getvalue())
+    assert env1["success"] is True
+    res1 = env1["data"]
     assert res1["fx_confirmation_id"]
 
     # Same-request replay succeeds idempotently with same confirmation_id!
     out2 = io.StringIO()
     with redirect_stdout(out2):
-        assert pm.main([
-            "cash-flow", "reconcile",
+        assert mino.main([
+            "admin", "audit", "cash-flow", "reconcile",
             "--record-id", pending_rid,
             "--exchange-rate", "7.15",
             "--rate-date", "2026-07-26",
             "--rate-source", "bank:slip-1",
             "--apply", "--confirm", "--json",
         ]) == 0
-    res2 = json.loads(out2.getvalue())
-    assert res2["success"] is True
+    env2 = json.loads(out2.getvalue())
+    assert env2["success"] is True
+    res2 = env2["data"]
     assert res2["fx_confirmation_id"] == res1["fx_confirmation_id"]
 
 
@@ -2608,7 +2625,7 @@ def test_finding_10_cash_target_overflow_rejected_in_preview_without_compensatio
 def test_finding_11_step_b_drift_rejection_leaves_cold_operation_db_uncreated(
     tmp_path, monkeypatch
 ):
-    """Finding #11 [Medium]: Cold-start Step B drift rejection must NOT create pm_operation_state.sqlite3."""
+    """Finding #11 [Medium]: Cold-start Step B drift rejection must NOT create mino_operation_state.sqlite3."""
     data_dir = tmp_path / "cold_step_b"
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "get_data_dir", lambda: data_dir)
@@ -2621,7 +2638,7 @@ def test_finding_11_step_b_drift_rejection_leaves_cold_operation_db_uncreated(
     storage.accounts.create_account(account_id="lx", display_name="LX", sync_mode="manual")
     evidence = FutuSyncEvidenceStore(root=data_dir / "futu_sync_receipts")
 
-    op_db_path = data_dir / "pm_operation_state.sqlite3"
+    op_db_path = data_dir / "mino_operation_state.sqlite3"
     assert not op_db_path.exists()
 
     def _mutate_rate_after_step_a(rid: str, _replayed: bool) -> None:

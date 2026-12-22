@@ -1,37 +1,4 @@
-#!/usr/bin/env python3
-"""portfolio-management CLI for service-first workflows.
-
-Design goals:
-- Provide a few common read-only commands.
-- Prefer the local HTTP service, with direct application fallback.
-- Fast defaults (no writes; avoid slow realtime price fetch unless asked).
-- Human-readable by default; `--json` for automation.
-
-Usage examples:
-  . .venv/bin/activate
-  ./pm daily --json
-  ./pm daily --write --confirm
-  python scripts/pm.py cash
-  python scripts/pm.py cash --account alice
-  python scripts/pm.py futu sync --account alice --json
-  python scripts/pm.py accounts
-  python scripts/pm.py overview --accounts alice,bob --json
-  python scripts/pm.py holdings
-  python scripts/pm.py holdings --include-price --timeout 25
-  python scripts/pm.py nav
-  python scripts/pm.py nav record --write --confirm
-  python scripts/pm.py cash-flow reconcile --account alice
-  python scripts/pm.py cash-flow reconcile --account alice --apply --confirm
-  python scripts/pm.py positions distribution --json
-  python scripts/pm.py report daily --preview
-  python scripts/pm.py report daily --preview --timeout 25 --json
-
-Safety:
-- Write paths default to dry-run and require explicit confirmation.
-- `report` is preview-only. Official daily data/HTML publishing must use
-  `scripts/publish_daily_report.py`.
-"""
-
+"""Operational/admin handlers for `mino admin` commands."""
 from __future__ import annotations
 
 import argparse
@@ -40,15 +7,17 @@ import logging
 import math
 import os
 import json
+import re
 import sys
 import tempfile
 import threading
 from datetime import date
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 # Ensure repo root is on sys.path for direct local imports.
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -1243,7 +1212,33 @@ def cmd_cash_flow_review(args):
 
 def cmd_cash_flow_effects_scan(args):
     def direct():
-        _, store, service = _cash_flow_effect_components()
+        from src import config
+        from src.app.operation_state_store import OperationStateStore
+
+        # Preflight before effects-store construction, locks, and the FX retry handler.
+        if config.get_storage_backend() == "sqlite":
+            path = OperationStateStore.resolve_db_path_read_only(data_dir=config.peek_data_dir())
+            OperationStateStore.assert_no_unmigrated_legacy_db(path)
+        storage, store, service = _cash_flow_effect_components()
+        fx_backfill = None
+        if getattr(storage, "backend_name", None) == "sqlite":
+            from src.app.cash_flow_api_service import CashFlowApiError, CashFlowApiService
+            from src.app.operation_state._base import LegacyMigrationRequiredError
+
+            api = CashFlowApiService(storage=storage, effect_store=store, effect_service=service)
+            api._preflight_operation_store_ready()
+            try:
+                fx_backfill = api.reconcile_pending_fx(
+                    account=getattr(args, "account", None), actor="mino_effects_scan", run_scan=False,
+                )
+            except CashFlowApiError as exc:
+                if exc.code != "ACCOUNT_ARCHIVED":
+                    raise
+                logging.getLogger(__name__).warning("Pending FX backfill skipped for archived account")
+            except (LegacyMigrationRequiredError, config.ConfigEnvConflictError, ValueError):
+                raise
+            except Exception:
+                logging.getLogger(__name__).warning("Pending FX backfill deferred", exc_info=True)
         try:
             result = service.scan(
                 account=getattr(args, "account", None),
@@ -1256,6 +1251,8 @@ def cmd_cash_flow_effects_scan(args):
                 logging.getLogger(__name__).exception("Cash Flow error receipt dispatch failed")
             raise
         result = dict(result)
+        if fx_backfill:
+            result["fx_backfill"] = fx_backfill
         result["receipts"] = _dispatch_effect_receipts(store)
         return result
 
@@ -1833,13 +1830,13 @@ def cmd_ls(args):
     quality_names = [str(item).strip() for item in quality_accounts if str(item).strip()]
     futu_names = sorted(str(item) for item in profiles) if isinstance(profiles, dict) else []
     sdk = _call_backend(args, _futu_sdk) if futu_names else None
-    next_steps = ["pm config doctor"]
+    next_steps = ["mino admin config doctor"]
     if not config_file.exists():
-        next_steps.insert(0, "pm config init")
+        next_steps.insert(0, "mino admin config init")
     if quality_names:
-        next_steps.append("pm config quality-preflight")
+        next_steps.append("mino admin config quality-preflight")
     if futu_names:
-        next_steps.append("pm config futu-preflight")
+        next_steps.append("mino admin config futu-preflight")
     result = {
         "success": True,
         "config_file": str(config_file),
@@ -1880,7 +1877,7 @@ def cmd_config_init(args):
             "status": "preview",
             "config_file": str(target),
             "template": str(template),
-            "next_step": "pm config init --apply --confirm",
+            "next_step": "mino admin config init --apply --confirm",
         }
     elif not args.confirm:
         result = {"success": False, "status": "confirmation_required", "config_file": str(target)}
@@ -1900,7 +1897,7 @@ def cmd_config_init(args):
                 "success": target.read_bytes() == contents,
                 "status": "created",
                 "config_file": str(target),
-                "next_step": "pm config doctor",
+                "next_step": "mino admin config doctor",
             }
         except FileExistsError:
             result = {"success": False, "status": "already_exists", "config_file": str(target)}
@@ -1943,8 +1940,134 @@ def cmd_config_quality_preflight(args):
     return result
 
 
+_SCHEDULED_ACCOUNT_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+def resolve_scheduled_scope() -> dict[str, Any]:
+    """Resolve explicit scheduled NAV and Futu account scopes without network or writes.
+
+    NAV selection (``nav.accounts``) and Futu sync scope (``futu.profiles``) are
+    resolved independently and never guess legacy private account names or expand
+    to all database accounts.
+    """
+    from src import config
+    import yaml
+
+    config_file = config.get_config_file()
+    config_file_exists = config_file.exists()
+    if config_file_exists:
+        try:
+            config._load_structured_config(config_file)
+        except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as exc:
+            return {
+                "success": False,
+                "code": "INVALID_CONFIG_FILE",
+                "error": f"config file is unreadable or invalid: {type(exc).__name__}",
+                "read_only": True,
+                "config_file": str(config_file),
+                "config_file_exists": True,
+                "nav_configured": False,
+                "nav_accounts": [],
+                "futu_configured": False,
+                "futu_accounts": [],
+                "issues": [{"key": "config.file", "error": "config file is unreadable or invalid"}],
+            }
+
+    issues: list[dict[str, str]] = []
+    invalid_config = False
+
+    nav_list, nav_err = config.parse_explicit_nav_accounts(config.get("nav.accounts"))
+    if nav_err in ("missing", "empty"):
+        issues.append({
+            "key": "nav.accounts",
+            "error": "nav.accounts is not explicitly configured",
+        })
+    elif nav_err == "invalid":
+        invalid_config = True
+        issues.append({
+            "key": "nav.accounts",
+            "error": "nav.accounts must be a non-empty list of non-blank account name strings",
+        })
+    else:
+        bad_nav = [acct for acct in nav_list if not _SCHEDULED_ACCOUNT_SLUG_RE.match(acct)]
+        if bad_nav:
+            invalid_config = True
+            issues.append({
+                "key": "nav.accounts",
+                "error": f"invalid account identifier(s) in nav.accounts: {', '.join(bad_nav)}",
+            })
+
+    raw_profiles = config.get("futu.profiles")
+    futu_list: list[str] = []
+    if raw_profiles is None:
+        pass
+    elif not isinstance(raw_profiles, dict):
+        invalid_config = True
+        issues.append({
+            "key": "futu.profiles",
+            "error": "futu.profiles must be a mapping keyed by account",
+        })
+    else:
+        seen_futu: set[str] = set()
+        for raw_key, entry in sorted(raw_profiles.items(), key=lambda item: str(item[0])):
+            if (
+                not isinstance(raw_key, str)
+                or raw_key != raw_key.strip()
+                or not _SCHEDULED_ACCOUNT_SLUG_RE.match(raw_key)
+            ):
+                invalid_config = True
+                issues.append({
+                    "key": f"futu.profiles.{raw_key!r}",
+                    "error": f"invalid account identifier in futu.profiles: {raw_key!r}",
+                })
+                continue
+            if not isinstance(entry, dict):
+                invalid_config = True
+                issues.append({
+                    "key": f"futu.profiles.{raw_key}",
+                    "error": f"futu.profiles.{raw_key} must be a mapping",
+                })
+                continue
+            if raw_key not in seen_futu:
+                seen_futu.add(raw_key)
+                futu_list.append(raw_key)
+
+    if invalid_config:
+        return {
+            "success": False,
+            "code": "INVALID_SCHEDULED_SCOPE",
+            "error": "; ".join(item["error"] for item in issues),
+            "read_only": True,
+            "config_file": str(config_file),
+            "config_file_exists": config_file_exists,
+            "nav_configured": False,
+            "nav_accounts": [],
+            "futu_configured": False,
+            "futu_accounts": [],
+            "issues": issues,
+        }
+
+    return {
+        "success": True,
+        "read_only": True,
+        "config_file": str(config_file),
+        "config_file_exists": config_file_exists,
+        "nav_configured": bool(nav_list),
+        "nav_accounts": nav_list,
+        "futu_configured": bool(futu_list),
+        "futu_accounts": futu_list,
+        "issues": issues,
+    }
+
+
+def cmd_config_scheduled_scope(args):
+    result = resolve_scheduled_scope()
+    _dump(result, bool(getattr(args, "json", False)))
+    return result
+
+
 def cmd_config_futu_preflight(args):
-    """Read-only launchd-context gate for the two scheduled Futu accounts."""
+    """Read-only gate for all explicitly configured Futu profiles and OpenD endpoints."""
     from src import config
 
     issues = []
@@ -1952,14 +2075,26 @@ def cmd_config_futu_preflight(args):
     if sdk is None:
         issues.append({"key": "futu.sdk", "error": "SDK is not importable in this interpreter"})
 
+    raw_profiles = config.get("futu.profiles")
     profiles = {}
-    for account in ("lx", "sy"):
-        try:
-            profiles[account] = config.get_futu_account_settings(account)
-        except (TypeError, ValueError):
-            issues.append({"key": f"futu.profiles.{account}", "error": "invalid account mapping"})
-    if len(profiles) == 2 and profiles["lx"]["acc_id"] == profiles["sy"]["acc_id"]:
-        issues.append({"key": "futu.profiles", "error": "duplicate broker account"})
+    if not isinstance(raw_profiles, dict) or not raw_profiles:
+        issues.append({"key": "futu.profiles", "error": "no Futu profiles configured"})
+    else:
+        for account in sorted(str(key) for key in raw_profiles):
+            try:
+                profiles[account] = config.get_futu_account_settings(account)
+            except (TypeError, ValueError):
+                issues.append({"key": f"futu.profiles.{account}", "error": "invalid account mapping"})
+        seen_acc_ids: dict[int, str] = {}
+        duplicate_reported = False
+        for account in sorted(profiles):
+            acc_id = profiles[account]["acc_id"]
+            if acc_id in seen_acc_ids:
+                if not duplicate_reported:
+                    issues.append({"key": "futu.profiles", "error": "duplicate broker account"})
+                    duplicate_reported = True
+            else:
+                seen_acc_ids[acc_id] = account
 
     opend = []
     if sdk is not None and not issues:
@@ -2148,7 +2283,7 @@ def cmd_storage_init(args):
         res = {
             "success": False,
             "code": "UNSUPPORTED_STORAGE_BACKEND",
-            "error": f"pm storage init only supports --backend sqlite, got {args.backend!r}",
+            "error": f"mino admin storage init only supports --backend sqlite, got {args.backend!r}",
         }
         _dump(res, bool(args.json))
         return res
@@ -2386,829 +2521,6 @@ def cmd_storage_diff_baseline(args):
     return res
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="pm", description="portfolio-management CLI")
-    p.set_defaults(func=cmd_ls)
-    p.add_argument("--json", action="store_true", help="output JSON")
-    p.add_argument("--account", default=None, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p.add_argument("--service-url", default=None, help="local service URL; defaults to config/PORTFOLIO_SERVICE_URL")
-    p.add_argument("--service-timeout", type=float, default=0.5, help="local service timeout seconds before read fallback or write failure")
-    p.add_argument("--no-service", action="store_true", help="bypass local service and call the direct local fallback")
-    p.add_argument("--require-service", action="store_true", help="fail instead of falling back when local service is unavailable")
-    p.add_argument("--debug-internal", action="store_true", help="Do not suppress internal stdout prints (debug only).")
-
-    sp = p.add_subparsers(dest="cmd")
-
-    # Allow putting global flags after the subcommand (e.g. `pm cash --json`).
-    # argparse doesn't support this natively; we implement it by also adding --json
-    # to each subparser.
-    def add_service_args(subparser):
-        subparser.add_argument("--service-url", default=argparse.SUPPRESS, help="local service URL")
-        subparser.add_argument("--service-timeout", type=float, default=argparse.SUPPRESS, help="local service timeout seconds before read fallback or write failure")
-        subparser.add_argument("--no-service", action="store_true", default=argparse.SUPPRESS, help="bypass local service and call the direct local fallback")
-        subparser.add_argument("--require-service", action="store_true", default=argparse.SUPPRESS, help="fail instead of falling back when local service is unavailable")
-
-    def add_nav_write_args(subparser):
-        subparser.add_argument("--timeout", type=int, default=30, help="price timeout seconds (default 30)")
-        subparser.add_argument("--nav-date", default=None, help="NAV date (YYYY-MM-DD); defaults to Beijing today")
-        subparser.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
-        subparser.add_argument("--write", dest="dry_run", action="store_false", help="actually write nav_history")
-        subparser.add_argument("--confirm", action="store_true", help="required with --write")
-        overwrite_group = subparser.add_mutually_exclusive_group()
-        overwrite_group.add_argument(
-            "--overwrite",
-            action="store_true",
-            default=False,
-            help="overwrite an existing NAV row for the same date",
-        )
-        overwrite_group.add_argument(
-            "--no-overwrite",
-            dest="overwrite",
-            action="store_false",
-            help=argparse.SUPPRESS,
-        )
-        subparser.add_argument("--use-bulk-persist", action="store_true", help="use nav_history bulk upsert path")
-        subparser.add_argument("--run-id", default=None, help="operator-supplied run id for tracing")
-        subparser.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-        subparser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-
-    def add_daily_job_args(subparser):
-        subparser.add_argument("--timeout", type=int, default=30, help="price timeout seconds (default 30)")
-        subparser.add_argument("--nav-date", default=None, help="NAV date (YYYY-MM-DD), or auto for previous business day before run date")
-        subparser.add_argument("--run-date", default=None, help="Job run date used when --nav-date is omitted/auto")
-        subparser.add_argument("--accounts", default=None, help="comma-separated accounts; defaults to current non-zero holdings accounts")
-        subparser.add_argument("--account", default=argparse.SUPPRESS, help="single account to operate on")
-        subparser.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
-        subparser.add_argument("--write", dest="dry_run", action="store_false", help="actually write nav_history")
-        subparser.add_argument("--confirm", action="store_true", help="required with --write")
-        subparser.add_argument("--overwrite", action="store_true", help="overwrite an existing NAV row for the same date")
-        subparser.add_argument("--use-bulk-persist", action="store_true", help="use nav_history bulk upsert path")
-        subparser.add_argument("--sync-futu-cash-mmf", action="store_true", help="observe Futu per-currency CASH and sync MMF before each account snapshot")
-        subparser.add_argument("--sync-futu-dry-run", dest="sync_futu_dry_run", action="store_true", default=None, help="preview Futu CASH observation/MMF sync without writes")
-        subparser.add_argument("--sync-futu-write", dest="sync_futu_dry_run", action="store_false", help="persist MMF sync and CASH reconciliation observations when NAV is also writing")
-        subparser.add_argument("--force-non-business-day", action="store_true", help="run even when calendar marks the NAV date non-business")
-        subparser.add_argument("--include-disabled-accounts", action="store_true", help="include archived or nav_enabled=0 accounts in daily NAV job")
-        subparser.add_argument("--run-id", default=None, help="operator-supplied run id for tracing")
-        subparser.add_argument(
-            "--valuation-ref",
-            default=None,
-            help="server-side immutable valuation reference for one-account replay",
-        )
-        subparser.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-
-    p_daily = sp.add_parser("daily", help="calculate daily NAV and position distribution; dry-run by default")
-    add_nav_write_args(p_daily)
-    add_service_args(p_daily)
-    p_daily.set_defaults(func=cmd_daily)
-
-    p_daily_job = sp.add_parser("daily-job", help="run the unified single/multi-account daily NAV job")
-    add_daily_job_args(p_daily_job)
-    add_service_args(p_daily_job)
-    p_daily_job.set_defaults(func=cmd_daily_job)
-
-    p_ls = sp.add_parser("ls", help="show local configuration and next checks")
-    p_ls.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_ls.set_defaults(func=cmd_ls)
-
-    p_config = sp.add_parser("config", help="initialize, inspect and validate deployment config")
-    config_sub = p_config.add_subparsers(dest="config_cmd", required=True)
-    p_config_init = config_sub.add_parser("init", help="preview or create config.yaml from the example without overwriting")
-    p_config_init.add_argument("--apply", action="store_true", help="create the config file only if absent")
-    p_config_init.add_argument("--confirm", action="store_true", help="required with --apply")
-    p_config_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_config_init.set_defaults(func=cmd_config_init)
-    p_config_inspect = config_sub.add_parser("inspect", help="show effective config values and sources")
-    p_config_inspect.add_argument("--keys", default=None, help="comma-separated config keys to inspect")
-    p_config_inspect.add_argument("--show-secrets", action="store_true", help="show unredacted secret values")
-    p_config_inspect.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_config_inspect.set_defaults(func=cmd_config_inspect)
-    p_config_doctor = config_sub.add_parser("doctor", help="validate config needed by scheduled daily NAV jobs")
-    p_config_doctor.add_argument("--require-futu", action="store_true", help="require Futu OpenD settings and SDK importability")
-    p_config_doctor.add_argument("--require-quality", action="store_true", help="require quality producer token and account scope")
-    p_config_doctor.add_argument(
-        "--require-secure-feishu",
-        action="store_true",
-        help="require systemd credentials for both Feishu application roles",
-    )
-    p_config_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_config_doctor.set_defaults(func=cmd_config_doctor)
-    p_config_quality = config_sub.add_parser("quality-preflight", help="check quality token and account scope only")
-    p_config_quality.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_config_quality.set_defaults(func=cmd_config_quality_preflight)
-    p_config_futu = config_sub.add_parser("futu-preflight", help="check same-interpreter Futu SDK, lx/sy profiles, and OpenD login readiness")
-    p_config_futu.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_config_futu.set_defaults(func=cmd_config_futu_preflight)
-
-    p_quality = sp.add_parser("quality", help="read the last published data-quality status")
-    quality_sub = p_quality.add_subparsers(dest="quality_cmd", required=True)
-    p_quality_status = quality_sub.add_parser("status", help="read the last published quality artifact")
-    p_quality_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_quality_status)
-    p_quality_status.set_defaults(func=cmd_quality_status)
-    p_quality_refresh = quality_sub.add_parser(
-        "refresh",
-        help="rebuild and atomically publish the local quality artifact",
-    )
-    p_quality_refresh.add_argument("--accounts", default=None, help="comma-separated account scope")
-    p_quality_refresh.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_quality_refresh.set_defaults(func=cmd_quality_refresh)
-
-    p_receipts = sp.add_parser("receipts", help="durable notification delivery")
-    receipts_sub = p_receipts.add_subparsers(dest="receipts_cmd", required=True)
-    p_receipts_dispatch = receipts_sub.add_parser(
-        "dispatch",
-        help="retry due NAV receipt outbox rows",
-    )
-    p_receipts_dispatch.add_argument("--limit", type=int, default=100)
-    p_receipts_dispatch.add_argument("--confirm", action="store_true")
-    p_receipts_dispatch.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="output JSON",
-    )
-    p_receipts_dispatch.set_defaults(func=cmd_receipts_dispatch)
-    p_receipts_resolve = receipts_sub.add_parser(
-        "resolve",
-        help="explicitly resolve an unknown typed receipt delivery",
-    )
-    p_receipts_resolve.add_argument("--receipt-key", required=True)
-    p_receipts_resolve.add_argument(
-        "--decision",
-        required=True,
-        choices=("retry", "mark-sent"),
-    )
-    p_receipts_resolve.add_argument("--confirm", action="store_true")
-    p_receipts_resolve.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_receipts_resolve.set_defaults(func=cmd_receipts_resolve)
-
-    p_events = sp.add_parser(
-        "events",
-        help="combined exact-resource Feishu Bitable event ingress",
-    )
-    events_sub = p_events.add_subparsers(dest="events_cmd", required=True)
-    p_events_status = events_sub.add_parser(
-        "status",
-        help="show combined local/config readiness without a Feishu request",
-    )
-    p_events_status.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_events_status.set_defaults(func=cmd_events_status)
-    p_events_subscribe = events_sub.add_parser(
-        "subscribe",
-        help="create subscriptions for the configured Base documents",
-    )
-    p_events_subscribe.add_argument("--confirm", action="store_true")
-    p_events_subscribe.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_events_subscribe.set_defaults(func=cmd_events_subscribe)
-    p_events_listen = events_sub.add_parser(
-        "listen",
-        help="run one long connection and both leased local workers",
-    )
-    p_events_listen.add_argument("--confirm", action="store_true")
-    p_events_listen.add_argument("--poll-seconds", type=float, default=1.0)
-    p_events_listen.add_argument("--limit", type=int, default=100)
-    p_events_listen.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_events_listen.set_defaults(func=cmd_events_listen)
-
-    p_hold = sp.add_parser("holdings", help="list or validate holdings")
-    p_hold.add_argument("--include-price", action="store_true", help="include price fields (may be slow)")
-    p_hold.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_hold.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_hold)
-    p_hold.set_defaults(func=cmd_holdings)
-    holdings_sub = p_hold.add_subparsers(dest="holdings_cmd")
-    changes = holdings_sub.add_parser("changes", help="observe non-Futu holding changes without writing Feishu")
-    changes_sub = changes.add_subparsers(dest="changes_cmd", required=True)
-    for operation in ("init", "scan", "status"):
-        command = changes_sub.add_parser(operation)
-        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-        if operation != "status":
-            command.add_argument("--apply", action="store_true")
-            command.add_argument("--confirm", action="store_true")
-        if operation == "init":
-            command.add_argument("--rebuild", action="store_true", help="explicitly replace a baseline; old outbox preserved")
-        command.set_defaults(func=cmd_holdings_changes)
-    p_hold_reconcile = holdings_sub.add_parser(
-        "reconcile",
-        help="fresh-read and validate holdings without writes",
-    )
-    reconcile_scope = p_hold_reconcile.add_mutually_exclusive_group()
-    reconcile_scope.add_argument("--account", default=argparse.SUPPRESS)
-    reconcile_scope.add_argument("--record-id", default=None)
-    reconcile_action = p_hold_reconcile.add_mutually_exclusive_group()
-    reconcile_action.add_argument(
-        "--notify",
-        action="store_true",
-        help="persist cases and queue discovery receipts; never write holdings",
-    )
-    reconcile_action.add_argument(
-        "--apply",
-        action="store_true",
-        help="apply eligible missing fields for exactly one record",
-    )
-    p_hold_reconcile.add_argument("--confirm", action="store_true")
-    p_hold_reconcile.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="output JSON",
-    )
-    p_hold_reconcile.set_defaults(func=cmd_holdings_reconcile)
-    p_hold_cases = holdings_sub.add_parser("cases", help="list or show durable holdings cases")
-    p_hold_cases.add_argument("--account", default=argparse.SUPPRESS)
-    p_hold_cases.add_argument("--state", default=None)
-    p_hold_cases.add_argument("--case-key", default=None)
-    p_hold_cases.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_hold_cases.set_defaults(func=cmd_holdings_cases)
-
-    p_hold_resolve = holdings_sub.add_parser("resolve", help="resolve one conflict case")
-    p_hold_resolve.add_argument("--case-key", required=True)
-    p_hold_resolve.add_argument(
-        "--decision",
-        required=True,
-        choices=("accept-proposed", "keep-current"),
-    )
-    p_hold_resolve.add_argument("--reason", required=True)
-    p_hold_resolve.add_argument("--confirm", action="store_true")
-    p_hold_resolve.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_hold_resolve.set_defaults(func=cmd_holdings_resolve)
-
-    p_hold_recover = holdings_sub.add_parser("recover", help="classify one uncertain apply")
-    p_hold_recover.add_argument("--case-key", required=True)
-    p_hold_recover.add_argument("--confirm", action="store_true")
-    p_hold_recover.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_hold_recover.set_defaults(func=cmd_holdings_recover)
-
-    p_hold_events = holdings_sub.add_parser(
-        "events",
-        help="exact-resource Feishu holdings event ingress",
-    )
-    hold_events_sub = p_hold_events.add_subparsers(
-        dest="holdings_events_cmd",
-        required=True,
-    )
-    p_hold_events_status = hold_events_sub.add_parser(
-        "status",
-        help="show local/config readiness without a Feishu request",
-    )
-    p_hold_events_status.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_hold_events_status.set_defaults(func=cmd_holdings_events_status)
-    p_hold_events_subscribe = hold_events_sub.add_parser(
-        "subscribe",
-        help="create the exact configured Base document event subscription",
-    )
-    p_hold_events_subscribe.add_argument("--confirm", action="store_true")
-    p_hold_events_subscribe.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_hold_events_subscribe.set_defaults(func=cmd_holdings_events_subscribe)
-    p_hold_events_listen = hold_events_sub.add_parser(
-        "listen",
-        help="run the long connection and leased local worker",
-    )
-    p_hold_events_listen.add_argument("--confirm", action="store_true")
-    p_hold_events_listen.add_argument("--poll-seconds", type=float, default=1.0)
-    p_hold_events_listen.add_argument("--limit", type=int, default=100)
-    p_hold_events_listen.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_hold_events_listen.set_defaults(func=cmd_holdings_events_listen)
-
-    p_cash = sp.add_parser("cash", help="show cash positions")
-    p_cash.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_cash.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_cash)
-    p_cash.set_defaults(func=cmd_cash)
-
-    p_futu = sp.add_parser("futu", help="Futu holdings synchronization")
-    futu_sub = p_futu.add_subparsers(dest="futu_cmd", required=True)
-    p_futu_accounts = futu_sub.add_parser(
-        "accounts",
-        help="read the OpenD account list needed for explicit account mapping",
-    )
-    p_futu_accounts.add_argument(
-        "--market",
-        required=True,
-        choices=("US", "HK"),
-        help="explicit Futu trade market context",
-    )
-    p_futu_accounts.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="output JSON",
-    )
-    p_futu_accounts.set_defaults(func=cmd_futu_accounts)
-    p_futu_sync = futu_sub.add_parser("sync", help="observe Futu CASH; sync MMF and stock/ETF quantity + average cost")
-    p_futu_sync.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_futu_sync.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
-    p_futu_sync.add_argument("--write", dest="dry_run", action="store_false", help="write holdings changes")
-    p_futu_sync.add_argument("--confirm", action="store_true", help="required with --write and empty-snapshot override")
-    p_futu_sync.add_argument("--allow-empty-stock-snapshot", action="store_true", help="allow an empty eligible stock snapshot to zero existing Futu stocks")
-    p_futu_sync.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_futu_sync)
-    p_futu_sync.set_defaults(func=cmd_futu_sync)
-
-    p_mmf_record = futu_sub.add_parser("mmf-record", help="confirm a Futu App MMF transfer receipt")
-    p_mmf_reconcile = futu_sub.add_parser("mmf-reconcile", help="check or confirm OpenD settlement flows")
-    for parser in (p_mmf_record, p_mmf_reconcile):
-        parser.add_argument("--account", required=True)
-        parser.add_argument("--snapshot-id", required=True)
-        parser.add_argument("--receipt-id", required=True, help="Futu App receipt reference")
-        parser.add_argument("--confirm", action="store_true", help="persist the reviewed evidence")
-        parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-        parser.set_defaults(func=cmd_futu_mmf_receipt)
-    p_mmf_record.add_argument("--direction", required=True, choices=("subscription", "redemption"))
-    p_mmf_record.add_argument("--currency", required=True, choices=("CNY", "HKD", "USD"))
-    p_mmf_record.add_argument("--request-date", required=True, help="App request date, YYYY-MM-DD")
-    p_mmf_record.add_argument("--cancelled", action="store_true", help="confirm cancellation and no remaining debit")
-    p_mmf_record.add_argument("--amount", required=True)
-    p_mmf_record.add_argument("--source-debit", required=True)
-    p_mmf_record.add_argument("--target-credit", required=True)
-    p_mmf_reconcile.add_argument("--clearing-date", required=True)
-    p_mmf_reconcile.add_argument("--flow-id", action="append", default=[])
-
-    p_mmf_publish = futu_sub.add_parser("mmf-publish", help="publish account evidence to the shared directory")
-    p_mmf_publish.add_argument("--account", required=True)
-    p_mmf_publish.add_argument("--confirm", action="store_true", help="publish the reviewed evidence")
-    p_mmf_publish.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_mmf_publish.set_defaults(func=cmd_futu_mmf_publish)
-
-    p_cash_flow = sp.add_parser("cash-flow", help="cash-flow ledger maintenance")
-    cash_flow_sub = p_cash_flow.add_subparsers(dest="cash_flow_cmd", required=True)
-    p_cash_flow_duplicates = cash_flow_sub.add_parser(
-        "duplicates",
-        help="fresh read-only audit of canonical cash-flow duplicate groups",
-    )
-    p_cash_flow_duplicates.add_argument(
-        "--account",
-        default=argparse.SUPPRESS,
-        help="account to audit; defaults to all accounts",
-    )
-    p_cash_flow_duplicates.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="output JSON",
-    )
-    p_cash_flow_duplicates.set_defaults(func=cmd_cash_flow_duplicates)
-
-    p_cash_flow_reconcile = cash_flow_sub.add_parser(
-        "reconcile",
-        help="fill generated fields for manually entered cash_flow rows",
-    )
-    p_cash_flow_reconcile.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to all accounts")
-    p_cash_flow_reconcile.add_argument("--record-id", help="limit reconciliation to one Feishu cash_flow record")
-    p_cash_flow_reconcile.add_argument("--exchange-rate", type=float, help="manual historical FX rate; requires single-record evidence")
-    p_cash_flow_reconcile.add_argument("--rate-date", help="manual FX evidence date (must equal flow_date)")
-    p_cash_flow_reconcile.add_argument("--rate-source", help="traceable manual FX evidence source")
-    p_cash_flow_reconcile.add_argument("--apply", action="store_true", help="write derived fields back to Feishu")
-    p_cash_flow_reconcile.add_argument("--confirm", action="store_true", help="required with --apply")
-    p_cash_flow_reconcile.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_cash_flow_reconcile.set_defaults(func=cmd_cash_flow_reconcile)
-
-    p_cash_flow_fx = cash_flow_sub.add_parser(
-        "fx-evidence",
-        help="manage local FX confirmation evidence",
-    )
-    cash_flow_fx_sub = p_cash_flow_fx.add_subparsers(
-        dest="cash_flow_fx_cmd",
-        required=True,
-    )
-    p_cash_flow_fx_import = cash_flow_fx_sub.add_parser(
-        "import-legacy",
-        help="idempotently import confirmations from an old effects database",
-    )
-    p_cash_flow_fx_import.add_argument("--legacy-db", default=None)
-    p_cash_flow_fx_import.add_argument("--confirm", action="store_true")
-    p_cash_flow_fx_import.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-    )
-    p_cash_flow_fx_import.set_defaults(func=cmd_cash_flow_fx_import_legacy)
-
-    p_cash_flow_review = cash_flow_sub.add_parser(
-        "review",
-        help="scan Feishu and show unresolved effects",
-    )
-    p_cash_flow_review.add_argument("--account", default=argparse.SUPPRESS)
-    p_cash_flow_review.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_cash_flow_review.set_defaults(func=cmd_cash_flow_review)
-
-    p_cash_flow_effects = cash_flow_sub.add_parser(
-        "effects",
-        help="durable cash-flow holding effect workflow",
-    )
-    cash_flow_effects_sub = p_cash_flow_effects.add_subparsers(
-        dest="cash_flow_effects_cmd",
-        required=True,
-    )
-    p_effects_init = cash_flow_effects_sub.add_parser(
-        "init",
-        help="initialize immutable SQLite workflow and CASH baselines",
-    )
-    p_effects_init.add_argument("--cutover-date", required=True)
-    p_effects_init.add_argument("--confirm", action="store_true")
-    p_effects_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_init.set_defaults(func=cmd_cash_flow_effects_init)
-
-    p_effects_scan = cash_flow_effects_sub.add_parser(
-        "scan",
-        help="read Feishu, discover effects, and deliver durable receipts",
-    )
-    p_effects_scan.add_argument("--account", default=argparse.SUPPRESS)
-    p_effects_scan.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_scan.set_defaults(func=cmd_cash_flow_effects_scan)
-
-    p_effects_list = cash_flow_effects_sub.add_parser("list")
-    p_effects_list.add_argument("--account", default=argparse.SUPPRESS)
-    p_effects_list.add_argument("--all-versions", action="store_true")
-    p_effects_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_list.set_defaults(func=cmd_cash_flow_effects_list)
-
-    p_effects_show = cash_flow_effects_sub.add_parser("show")
-    p_effects_show.add_argument("--effect-id", required=True)
-    p_effects_show.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_show.set_defaults(func=cmd_cash_flow_effects_show)
-
-    p_effects_preview = cash_flow_effects_sub.add_parser("preview")
-    p_effects_preview.add_argument("--effect-id", required=True)
-    p_effects_preview.add_argument(
-        "--external-action",
-        choices=(
-            "accept_current",
-            "restore",
-            "apply_delta",
-            "already_reflected",
-        ),
-    )
-    p_effects_preview.add_argument("--futu-entry-ref")
-    p_effects_preview.add_argument("--futu-posted-at")
-    p_effects_preview.add_argument("--historical-apply", action="store_true")
-    p_effects_preview.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_preview.set_defaults(func=cmd_cash_flow_effects_preview)
-
-    p_effects_confirm = cash_flow_effects_sub.add_parser("confirm")
-    p_effects_confirm.add_argument("--effect-id", required=True)
-    p_effects_confirm.add_argument("--preview-hash", required=True)
-    p_effects_confirm.add_argument(
-        "--external-action",
-        choices=(
-            "accept_current",
-            "restore",
-            "apply_delta",
-            "already_reflected",
-        ),
-    )
-    p_effects_confirm.add_argument("--futu-entry-ref")
-    p_effects_confirm.add_argument("--futu-posted-at")
-    p_effects_confirm.add_argument("--historical-apply", action="store_true")
-    p_effects_confirm.add_argument("--confirm", action="store_true")
-    p_effects_confirm.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_confirm.set_defaults(func=cmd_cash_flow_effects_confirm)
-
-    p_effects_record_only = cash_flow_effects_sub.add_parser("record-only")
-    p_effects_record_only.add_argument("--effect-id", required=True)
-    p_effects_record_only.add_argument("--confirm", action="store_true")
-    p_effects_record_only.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_record_only.set_defaults(func=cmd_cash_flow_effects_record_only)
-
-    p_effects_retry = cash_flow_effects_sub.add_parser("retry")
-    p_effects_retry.add_argument("--effect-id", required=True)
-    p_effects_retry.add_argument("--confirm", action="store_true")
-    p_effects_retry.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_retry.set_defaults(func=cmd_cash_flow_effects_retry)
-
-    p_effects_audit = cash_flow_effects_sub.add_parser("audit")
-    p_effects_audit.add_argument("--account", required=True)
-    p_effects_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_audit.set_defaults(func=cmd_cash_flow_effects_audit)
-
-    p_effects_recover = cash_flow_effects_sub.add_parser(
-        "recover",
-        help="deterministic SQLite receipt recovery for an applying cash_flow effect",
-    )
-    p_effects_recover.add_argument("--effect-id", required=True)
-    p_effects_recover.add_argument("--apply", action="store_true", help="apply recovery transition (default dry-run)")
-    p_effects_recover.add_argument("--confirm", action="store_true", help="required with --apply")
-    p_effects_recover.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_recover.set_defaults(func=cmd_cash_flow_effects_recover)
-
-    p_effects_resolve_legacy = cash_flow_effects_sub.add_parser(
-        "resolve-legacy-applying",
-        help="per-target audited manual resolution for legacy Feishu applying effects",
-    )
-    p_effects_resolve_legacy.add_argument("--effect-id", required=True)
-    p_effects_resolve_legacy.add_argument(
-        "--decision",
-        required=True,
-        choices=("mark_applied", "mark_stale", "mark_compensation_pending"),
-    )
-    p_effects_resolve_legacy.add_argument("--observed-snapshot-digest")
-    p_effects_resolve_legacy.add_argument("--observed-balance")
-    p_effects_resolve_legacy.add_argument("--reason", required=True)
-    p_effects_resolve_legacy.add_argument("--dry-run", action="store_true", help="preview only (default unless --confirm)")
-    p_effects_resolve_legacy.add_argument("--confirm", action="store_true", help="apply audited resolution")
-    p_effects_resolve_legacy.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_resolve_legacy.set_defaults(func=cmd_cash_flow_effects_resolve_legacy_applying)
-
-    p_effects_backup = cash_flow_effects_sub.add_parser(
-        "backup",
-        help="create a verified SQLite online backup without overwriting",
-    )
-    p_effects_backup.add_argument("--output", required=True)
-    p_effects_backup.add_argument("--confirm", action="store_true")
-    p_effects_backup.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_effects_backup.set_defaults(func=cmd_cash_flow_effects_backup)
-
-    p_audit_timestamp = cash_flow_effects_sub.add_parser(
-        "audit-timestamp", help="plan explicit timestamp-only completion recovery (no financial writes)",
-    )
-    p_audit_timestamp.add_argument("--account", required=True)
-    p_audit_timestamp.add_argument("--plan-file", required=True)
-    p_audit_timestamp.add_argument("--apply", action="store_true")
-    p_audit_timestamp.add_argument("--confirm", action="store_true")
-    p_audit_timestamp.add_argument("--backup")
-    p_audit_timestamp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_audit_timestamp.set_defaults(func=cmd_cash_flow_effects_audit_timestamp)
-
-    p_compensation = sp.add_parser("compensation", help="inspect and retry durable compensation tasks")
-    compensation_sub = p_compensation.add_subparsers(dest="compensation_cmd", required=True)
-    p_compensation_list = compensation_sub.add_parser("list", help="list unresolved compensation tasks")
-    p_compensation_list.add_argument("--include-resolved", action="store_true", help="include resolved tasks")
-    p_compensation_list.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_compensation_list.set_defaults(func=cmd_compensation_list)
-    p_compensation_retry = compensation_sub.add_parser("retry", help="retry one supported compensation task")
-    p_compensation_retry.add_argument("--task-id", required=True, help="compensation task id")
-    p_compensation_retry.add_argument("--confirm", action="store_true", help="required to apply target writes")
-    p_compensation_retry.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_compensation_retry.set_defaults(func=cmd_compensation_retry)
-
-    p_accounts = sp.add_parser("accounts", help="list discovered accounts")
-    p_accounts.add_argument("--exclude-default", action="store_true", help="do not include the configured default account when it has no data")
-    p_accounts.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_accounts)
-    p_accounts.set_defaults(func=cmd_accounts)
-
-    p_overview = sp.add_parser("overview", help="show read-only multi-account overview")
-    p_overview.add_argument("--accounts", default=None, help="comma-separated accounts; defaults to discovered accounts")
-    p_overview.add_argument("--timeout", type=int, default=30, help="price timeout seconds (default 30)")
-    p_overview.add_argument("--details", action="store_true", help="include each account's full report payload")
-    p_overview.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_overview)
-    p_overview.set_defaults(func=cmd_overview)
-
-    p_nav = sp.add_parser("nav", help="show latest nav or record today's nav")
-    p_nav.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_nav.add_argument("--days", type=int, default=30, help="history days to read (default 30)")
-    p_nav.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_nav)
-    p_nav.set_defaults(func=cmd_nav)
-    nav_sub = p_nav.add_subparsers(dest="nav_cmd")
-    p_nav_record = nav_sub.add_parser("record", help="calculate and record today's NAV; dry-run by default")
-    add_nav_write_args(p_nav_record)
-    add_service_args(p_nav_record)
-    p_nav_record.set_defaults(func=cmd_nav_record)
-    p_nav_duplicates = nav_sub.add_parser("duplicates", help="audit duplicate nav_history account/date rows")
-    p_nav_duplicates.add_argument("--account", default=argparse.SUPPRESS, help="account to audit; defaults to all accounts")
-    p_nav_duplicates.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_nav_duplicates)
-    p_nav_duplicates.set_defaults(func=cmd_nav_duplicates)
-    p_nav_evidence = nav_sub.add_parser(
-        "evidence",
-        help="prepare immutable NAV valuation evidence",
-    )
-    nav_evidence_sub = p_nav_evidence.add_subparsers(
-        dest="nav_evidence_cmd",
-        required=True,
-    )
-    p_nav_evidence_historical = nav_evidence_sub.add_parser(
-        "prepare-historical",
-        help="prepare one historical valuation artifact; preview by default",
-    )
-    p_nav_evidence_historical.add_argument("--account", required=True)
-    p_nav_evidence_historical.add_argument("--nav-date", required=True)
-    p_nav_evidence_historical.add_argument("--source-run-id", required=True)
-    p_nav_evidence_historical.add_argument(
-        "--expected-holdings-digest", required=True
-    )
-    p_nav_evidence_historical.add_argument(
-        "--expected-cash-flow-fingerprint", required=True
-    )
-    p_nav_evidence_historical.add_argument(
-        "--source-effect-store-revision", required=True
-    )
-    p_nav_evidence_historical.add_argument("--valuation-as-of", required=True)
-    p_nav_evidence_historical.add_argument("--usdcny", required=True)
-    p_nav_evidence_historical.add_argument("--hkdcny", required=True)
-    p_nav_evidence_historical.add_argument(
-        "--write", action="store_true", help="persist the prepared artifact"
-    )
-    p_nav_evidence_historical.add_argument("--confirm", action="store_true")
-    p_nav_evidence_historical.add_argument("--expected-digest")
-    p_nav_evidence_historical.add_argument(
-        "--json", action="store_true", default=argparse.SUPPRESS
-    )
-    p_nav_evidence_historical.set_defaults(
-        func=cmd_nav_evidence_prepare_historical
-    )
-
-    p_positions = sp.add_parser("positions", help="position analytics")
-    positions_sub = p_positions.add_subparsers(dest="positions_cmd", required=True)
-    p_positions_distribution = positions_sub.add_parser("distribution", help="show position distribution by type, broker, currency, or asset")
-    p_positions_distribution.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_positions_distribution.add_argument("--accounts", default=None, help="comma-separated accounts to merge; overrides --account")
-    p_positions_distribution.add_argument("--by-asset", action="store_true", help="group distribution by asset code across accounts")
-    p_positions_distribution.add_argument("--group-cash", action="store_true", help="group by asset and collapse cash/MMF into one 现金及等价物 row")
-    p_positions_distribution.add_argument("--no-value", action="store_true", help="hide market value fields; show quantities only")
-    p_positions_distribution.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_positions_distribution)
-    p_positions_distribution.set_defaults(func=cmd_positions_distribution)
-
-    p_distribution = sp.add_parser("distribution", help="shortcut for positions distribution")
-    p_distribution.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_distribution.add_argument("--accounts", default=None, help="comma-separated accounts to merge; overrides --account")
-    p_distribution.add_argument("--by-asset", action="store_true", help="group distribution by asset code across accounts")
-    p_distribution.add_argument("--group-cash", action="store_true", help="group by asset and collapse cash/MMF into one 现金及等价物 row")
-    p_distribution.add_argument("--no-value", action="store_true", help="hide market value fields; show quantities only")
-    p_distribution.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_distribution)
-    p_distribution.set_defaults(func=cmd_positions_distribution)
-
-    p_rep = sp.add_parser("report", help="preview report data (read-only; not the official daily entry)")
-    p_rep.add_argument("type", choices=["daily", "monthly", "yearly"], help="report type")
-    p_rep.add_argument("--preview", action="store_true", help="acknowledge this command is preview-only")
-    p_rep.add_argument("--timeout", type=int, default=30, help="price timeout seconds (default 30)")
-    p_rep.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_rep.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    add_service_args(p_rep)
-    p_rep.set_defaults(func=cmd_report)
-
-    p_init_nav = sp.add_parser("init-nav", help="initialize first nav_history row for a new account")
-    p_init_nav.add_argument("--date", default=None, help="nav date (YYYY-MM-DD); defaults to today")
-    p_init_nav.add_argument("--timeout", type=int, default=30, help="price timeout seconds (default 30)")
-    p_init_nav.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
-    p_init_nav.add_argument("--write", dest="dry_run", action="store_false", help="actually write nav_history")
-    p_init_nav.add_argument("--confirm", action="store_true", help="required with --write")
-    p_init_nav.add_argument("--use-bulk-persist", action="store_true", help="use nav_history bulk upsert path")
-    p_init_nav.add_argument("--account", default=argparse.SUPPRESS, help="account to operate on; defaults to config/PORTFOLIO_ACCOUNT")
-    p_init_nav.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_init_nav.set_defaults(func=cmd_init_nav)
-
-    p_storage = sp.add_parser("storage", help="SQLite primary storage initialization, export, backup, and restore")
-    storage_sub = p_storage.add_subparsers(dest="storage_cmd", required=True)
-
-    p_storage_init = storage_sub.add_parser("init", help="initialize empty SQLite primary and workflow databases")
-    p_storage_init.add_argument("--backend", required=True, choices=["sqlite"], help="storage backend to initialize")
-    p_storage_init.add_argument("--cutover-date", required=True, help="immutable cash-flow effects cutover date (YYYY-MM-DD)")
-    p_storage_init.add_argument("--confirm", action="store_true", help="execute initialization (preview by default)")
-    p_storage_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_init.set_defaults(func=cmd_storage_init)
-
-    p_storage_export = storage_sub.add_parser("export-readonly", help="export a verified read-only portfolio.sqlite3 snapshot")
-    p_storage_export.add_argument("--out", required=True, help="destination .sqlite3 path (must not exist)")
-    p_storage_export.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_export.set_defaults(func=cmd_storage_export_readonly)
-
-    p_storage_backup = storage_sub.add_parser("backup", help="create a host-quiesced consistent recovery set")
-    p_storage_backup.add_argument("--mode", required=True, choices=["consistent-recovery"], help="backup mode")
-    p_storage_backup.add_argument("--out", required=True, help="destination directory (must be empty or absent)")
-    p_storage_backup.add_argument(
-        "--quiesce-mode",
-        default="maintenance",
-        choices=["maintenance", "online"],
-        help="quiesce mode (maintenance in PR-2; online requires PR-5 API quiesce)",
-    )
-    p_storage_backup.add_argument(
-        "--timeout",
-        type=_parse_finite_non_negative_float,
-        default=30.0,
-        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX",
-    )
-    p_storage_backup.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_backup.set_defaults(func=cmd_storage_backup)
-
-    p_storage_restore = storage_sub.add_parser("restore", help="verify or restore a consistent recovery set into an empty directory")
-    p_storage_restore.add_argument("--from", dest="from_dir", required=True, help="source consistent-recovery directory")
-    p_storage_restore.add_argument("--target-data-dir", required=True, help="empty target data directory")
-    restore_mode = p_storage_restore.add_mutually_exclusive_group()
-    restore_mode.add_argument("--verify-only", action="store_true", default=True, help="verify recovery set without writing (default)")
-    restore_mode.add_argument("--apply", action="store_true", help="restore into empty target directory (requires --confirm)")
-    p_storage_restore.add_argument("--confirm", action="store_true", help="required with --apply")
-    p_storage_restore.add_argument(
-        "--expected-manifest-sha256",
-        default=None,
-        help="optional independently stored SHA-256 of manifest.json to detect full manifest rewrite",
-    )
-    p_storage_restore.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_restore.set_defaults(func=cmd_storage_restore)
-
-    p_storage_audit = storage_sub.add_parser("audit-feishu", help="Phase 0: audit Feishu tables & local workflow state before SQLite migration")
-    p_storage_audit.add_argument("--export-dir", default=None, help="optional empty/new directory to write static raw Feishu export")
-    p_storage_audit.add_argument("--from-export-dir", default=None, help="audit an existing static export directory instead of live Feishu")
-    p_storage_audit.add_argument("--data-dir", default=None, help="local PM data directory for workflow state audit")
-    p_storage_audit.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
-    p_storage_audit.add_argument("--no-transactions", action="store_true", help="skip optional transactions archive table")
-    p_storage_audit.add_argument("--skip-workflow-audit", action="store_true", help="skip local workflow/compensation audit")
-    p_storage_audit.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_audit.set_defaults(func=cmd_storage_audit_feishu)
-
-    p_storage_import = storage_sub.add_parser("import-feishu", help="Phase 1: lossless single-transaction import from Feishu to fresh SQLite")
-    p_storage_import.add_argument("--target", required=True, help="destination staging .sqlite3 path (must not exist)")
-    p_storage_import.add_argument("--from-export-dir", default=None, help="import from static export directory instead of live Feishu")
-    p_storage_import.add_argument("--data-dir", default=None, help="local PM data directory")
-    p_storage_import.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
-    p_storage_import.add_argument("--no-transactions", action="store_true", help="skip optional transactions archive table")
-    p_storage_import.add_argument(
-        "--skip-workflow-audit",
-        action="store_true",
-        help="skip local workflow/compensation audit (diagnostic --dry-run preview only; rejected with --apply)",
-    )
-    import_mode = p_storage_import.add_mutually_exclusive_group()
-    import_mode.add_argument("--dry-run", action="store_true", default=True, help="preview only (default)")
-    import_mode.add_argument("--apply", action="store_true", help="write SQLite staging database (requires --confirm)")
-    p_storage_import.add_argument("--confirm", action="store_true", help="required with --apply")
-    p_storage_import.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_import.set_defaults(func=cmd_storage_import_feishu)
-
-    p_storage_parity = storage_sub.add_parser("parity-check", help="Phase 2: L1 static data + shadow scan + L2 13-route OM HTTP parity")
-    p_storage_parity.add_argument("--sqlite", required=True, help="path to staged SQLite database")
-    p_storage_parity.add_argument("--accounts", default=None, help="comma-separated nav.accounts subset (default: configured NAV scope)")
-    p_storage_parity.add_argument("--as-of-month", default=None, help="YYYY-MM month for capital-facts parity")
-    p_storage_parity.add_argument("--from-export-dir", default=None, help="static export directory (L1-only comparison)")
-    p_storage_parity.add_argument("--data-dir", default=None, help="local PM data directory")
-    p_storage_parity.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
-    p_storage_parity.add_argument("--operation-db", default=None, help="explicit path to pm_operation_state.sqlite3")
-    p_storage_parity.add_argument("--existing-nav-date", default=None, help="existing final NAV date (YYYY-MM-DD) for Scenario A")
-    p_storage_parity.add_argument("--nav-date", default=None, help="calculable trading date (YYYY-MM-DD) for Scenario B")
-    p_storage_parity.add_argument("--shadow-effects-out", default=None, help="new isolated output path to publish verified shadow cash_flow_effects.sqlite3")
-    p_storage_parity.add_argument("--skip-l2", action="store_true", help="skip L2 HTTP & daily-job parity")
-    p_storage_parity.add_argument("--skip-shadow", action="store_true", help="skip Phase 1 shadow scan parity")
-    p_storage_parity.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_parity.set_defaults(func=cmd_storage_parity_check)
-
-    p_storage_cutover = storage_sub.add_parser("cutover-baseline", help="Phase 3: capture dual-baseline under LOCK_EX & run isolated T0 rehearsal")
-    p_storage_cutover.add_argument("--recovery-dir", required=True, help="empty/new output directory for immutable pre-cutover recovery set")
-    p_storage_cutover.add_argument("--out", required=True, help="output path for cutover_baseline.json (must not exist)")
-    p_storage_cutover.add_argument("--data-dir", default=None, help="live PM data directory")
-    p_storage_cutover.add_argument("--quiesce-mode", default="maintenance", choices=["maintenance", "online"])
-    p_storage_cutover.add_argument(
-        "--timeout",
-        type=_parse_finite_non_negative_float,
-        default=30.0,
-        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX",
-    )
-    p_storage_cutover.add_argument("--shadow-effects-db", default=None, help="required independent Phase 1/2 shadow cash_flow_effects.sqlite3 for lag check")
-    p_storage_cutover.add_argument("--rehearsal-accounts", default=None, help="required comma-separated accounts for mandatory isolated T0 daily-job dry-run")
-    p_storage_cutover.add_argument("--rehearsal-nav-date", default=None, help="target nav_date (YYYY-MM-DD) for isolated T0 rehearsal")
-    p_storage_cutover.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_cutover.set_defaults(func=cmd_storage_cutover_baseline)
-
-    p_storage_verify_t0 = storage_sub.add_parser("verify-t0", help="Phase 3: pure-filesystem T0 pre-unfreeze baseline verification")
-    p_storage_verify_t0.add_argument("--baseline", required=True, help="path to cutover_baseline.json")
-    p_storage_verify_t0.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_verify_t0.set_defaults(func=cmd_storage_verify_t0)
-
-    p_storage_diff = storage_sub.add_parser("diff-baseline", help="Phase 4: three-DB row-level diff against immutable cutover recovery set (T1 only)")
-    p_storage_diff.add_argument("--baseline", required=True, help="path to cutover_baseline.json")
-    p_storage_diff.add_argument("--data-dir", default=None, help="override live data directory (defaults to baseline live_target_snapshot.data_dir)")
-    p_storage_diff.add_argument(
-        "--timeout",
-        type=_parse_finite_non_negative_float,
-        default=30.0,
-        help="finite non-negative seconds to wait for host-quiesce.lock LOCK_EX when snapshotting live DBs",
-    )
-    p_storage_diff.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_storage_diff.set_defaults(func=cmd_storage_diff_baseline)
-
-    service = sp.add_parser("service", help="controlled deployment operations")
-    service_commands = service.add_subparsers(dest="service_operation", required=True)
-    upgrade = service_commands.add_parser("upgrade", help="preview or activate a prepared Linux release")
-    upgrade.add_argument("arguments", nargs=argparse.REMAINDER)
-
-    p_web = sp.add_parser("web", help="Mino Web management commands")
-    web_sub = p_web.add_subparsers(dest="web_cmd", required=True)
-    p_web_auth = web_sub.add_parser("auth", help="manage Mino Web authentication credentials")
-    web_auth_sub = p_web_auth.add_subparsers(dest="web_auth_cmd", required=True)
-    p_web_auth_init = web_auth_sub.add_parser("init", help="initialize Mino Web login account in auth.sqlite3")
-    p_web_auth_init.add_argument("--username", default="user", help="login username (default: user)")
-    p_web_auth_init.add_argument("--state-dir", default=None, help="override web state directory")
-    p_web_auth_init.add_argument("--config", default=None, help="optional config.yaml path")
-    p_web_auth_init.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="output JSON")
-    p_web_auth_init.set_defaults(func=cmd_web_auth_init)
-
-    return p
 
 
 def cmd_web_auth_init(args) -> int:
@@ -3223,7 +2535,7 @@ def cmd_web_auth_init(args) -> int:
         config_arg = Path(args.config).expanduser() if getattr(args, "config", None) else None
         env = dict(os.environ)
         if getattr(args, "state_dir", None):
-            env["PM_WEB_STATE_DIR"] = str(args.state_dir)
+            env["MINO_WEB_STATE_DIR"] = str(args.state_dir)
         settings = load_web_settings(config_arg, environ=env, repo_root=REPO_ROOT)
         auth_path = settings.auth_db_path
 
@@ -3252,31 +2564,3 @@ def cmd_web_auth_init(args) -> int:
     else:
         print(f"账号 {args.username} 已初始化；密码以 scrypt-v1 加盐哈希保存。")
     return 0
-
-
-def main(argv=None) -> int:
-    arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments[:2] == ["service", "upgrade"]:
-        from src.maintenance.release_upgrade import cli
-
-        return cli(arguments[2:])
-    logging.basicConfig(level=logging.INFO)
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        return _exit_code(args.func(args))
-    except Exception as exc:
-        from src.service.client import PortfolioServiceError
-
-        if isinstance(exc, PortfolioServiceError):
-            if bool(getattr(args, "json", False)):
-                _dump({"success": False, "error": str(exc)}, True)
-                return 1
-            raise SystemExit(str(exc)) from exc
-        raise
-    except KeyboardInterrupt:
-        return 130
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

@@ -118,7 +118,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Recompute/backfill nav_history derived fields"
     )
-    parser.add_argument("--account", default="lx")
+    parser.add_argument("--account", default=None, help="Account to backfill (required unless configured in 'account')")
     parser.add_argument("--input", help="Input JSON with dates/expected base evidence")
     parser.add_argument("--from", dest="d_from", help="YYYY-MM-DD")
     parser.add_argument("--to", dest="d_to", help="YYYY-MM-DD")
@@ -208,7 +208,14 @@ def run(args: argparse.Namespace) -> Dict[str, Any]:
             "--allow-partial is not supported for CAS-protected derived maintenance"
         )
 
-    context = create_nav_repair_context(account=args.account)
+    resolved_account = str(getattr(args, "account", None) or "").strip()
+    if not resolved_account:
+        configured = config.get("account")
+        resolved_account = str(configured).strip() if configured not in (None, "") else ""
+    if not resolved_account:
+        raise ValueError("account is required: pass --account or configure 'account' in config.yaml")
+
+    context = create_nav_repair_context(account=resolved_account)
     fresh_rows = read_fresh_nav_rows(context)
 
     if args.input:

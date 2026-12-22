@@ -18,8 +18,8 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
         raise ValueError("invalid release version")
     output_dir.mkdir(parents=True, exist_ok=True)
-    archive = output_dir.resolve() / f"portfolio-management-{version}.tar.gz"
-    prefix = f"portfolio-management-{version}/"
+    archive = output_dir.resolve() / f"mino-{version}.tar.gz"
+    prefix = f"mino-{version}/"
     subprocess.run(
         ["git", "archive", "--format=tar.gz", f"--prefix={prefix}",
          f"--output={archive}", ref], cwd=root, check=True,
@@ -27,13 +27,14 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
     with tarfile.open(archive) as source:
         paths = {member.name.removeprefix(prefix) for member in source if member.isfile()}
     required = {
-        "pm", "VERSION", "requirements.txt", "config.example.yaml",
-        "scripts/install.sh", "scripts/pm.py", "scripts/serve.py",
+        "mino", "VERSION", "requirements.txt", "config.example.yaml",
+        "scripts/install.sh", "scripts/mino.py", "scripts/serve.py",
         "scripts/serve_web.py",
         "scripts/install_linux.py", "scripts/install_macos.py",
         "scripts/migrate_feishu_to_sqlite.py",
-        "scripts/portfolio_scheduled_job.sh", "scripts/macos_preflight.sh",
+        "scripts/mino_scheduled_job.sh", "scripts/macos_preflight.sh",
         "scripts/publish_daily_report.py", "scripts/generate_daily_report_html.py",
+        "src/cli/main.py", "src/maintenance/legacy_migration.py",
         "src/service/http.py", "src/service/lynx_http.py", "src/service/auth.py",
         "src/web/__init__.py", "src/web/app.py", "src/web/auth.py",
         "src/web/config.py", "src/web/network.py",
@@ -41,6 +42,8 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         "src/web/templates/base.html", "src/web/templates/login.html",
         "src/web/templates/index.html",
         "src/web/static/theme.css", "src/web/static/site.css",
+        "src/web/static/mino-icons-b.css",
+        "src/web/templates/icons.html",
         "src/web/static/site.js", "src/web/static/favicon.svg",
         "src/web/static/media/shore.mp4",
         "src/web/static/media/shore-poster.jpg",
@@ -50,6 +53,7 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         "contracts/quality-monitoring/quality_status.v1.schema.json",
     }
     forbidden = {
+        "pm", "scripts/pm.py", "scripts/portfolio_scheduled_job.sh",
         "AGENTS.md", "LESSONS.md", "scripts/publish_release.py",
         "scripts/build_release_package.py", "scripts/export_om_openapi.py",
         "scripts/export_lynx_openapi.py",

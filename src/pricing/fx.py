@@ -3,18 +3,34 @@ from __future__ import annotations
 import logging
 
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
 from src import config
-from src.time_utils import bj_now_naive
+from src.time_utils import bj_now_naive, bj_today
 
 from .payload import positive_finite_decimal, remaining_timeout, sleep_with_deadline
 
 
 _REQUIRED_RATES = ("USDCNY", "HKDCNY")
+_HISTORICAL_CURRENCIES = frozenset({"CNY", "USD", "HKD"})
+_HISTORICAL_LOOKBACK_DAYS = 14
+
+
+class FxHistoricalRateUnavailableError(RuntimeError):
+    """Raised when a traceable historical FX quote cannot be obtained."""
+
+    def __init__(self, message: str, *, reason: str) -> None:
+        self.reason = reason
+        super().__init__(message)
+
+
+def _canonical_rate_text(value: Decimal) -> str:
+    text = format(value.normalize(), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 class FxRateService:
@@ -225,3 +241,202 @@ class FxRateService:
         response = self.session.get(url, timeout=remaining_timeout(deadline, 10))
         response.raise_for_status()
         return response.json()["result"]
+
+    def _parse_historical_series(
+        self,
+        payload: Any,
+        *,
+        end_date: date,
+    ) -> Dict[str, Decimal]:
+        if not isinstance(payload, dict):
+            raise ValueError("historical FX payload must be a JSON object")
+        raw_rates = payload.get("rates")
+        if not isinstance(raw_rates, dict):
+            raise ValueError("historical FX payload missing rates object")
+        parsed: Dict[str, Decimal] = {}
+        for day_key, entry in raw_rates.items():
+            try:
+                parsed_day = date.fromisoformat(str(day_key)[:10])
+            except ValueError:
+                continue
+            if parsed_day.isoformat() != str(day_key) or parsed_day > end_date:
+                continue
+            if not isinstance(entry, dict) or "CNY" not in entry:
+                continue
+            rate = positive_finite_decimal(entry["CNY"], f"CNY@{day_key}")
+            parsed[parsed_day.isoformat()] = rate
+        return parsed
+
+    def _fetch_historical_from_frankfurter_app(
+        self,
+        currency: str,
+        start_date: date,
+        end_date: date,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[Dict[str, Decimal], str]:
+        url = (
+            f"https://api.frankfurter.app/{start_date.isoformat()}..{end_date.isoformat()}"
+            f"?from={currency}&to=CNY"
+        )
+        response = self.session.get(url, timeout=remaining_timeout(deadline, 10))
+        response.raise_for_status()
+        return self._parse_historical_series(response.json(), end_date=end_date), "ecb_frankfurter_app"
+
+    def _fetch_historical_from_frankfurter_dev(
+        self,
+        currency: str,
+        start_date: date,
+        end_date: date,
+        *,
+        deadline: float | None = None,
+    ) -> tuple[Dict[str, Decimal], str]:
+        url = (
+            f"https://api.frankfurter.dev/v1/{start_date.isoformat()}..{end_date.isoformat()}"
+            f"?base={currency}&symbols=CNY"
+        )
+        response = self.session.get(url, timeout=remaining_timeout(deadline, 10))
+        response.raise_for_status()
+        return self._parse_historical_series(response.json(), end_date=end_date), "ecb_frankfurter_dev"
+
+    def fetch_historical_rate_with_evidence(
+        self,
+        currency: str,
+        flow_date: date | str,
+        *,
+        deadline: float | None = None,
+        max_retries: int = 2,
+        today: date | None = None,
+    ) -> Dict[str, Any]:
+        """Fetch a traceable historical FX quote for (currency, flow_date).
+
+        Rules:
+        - Never substitutes live /latest/ rates or stale 24h cache for historical dates.
+        - Provider/network errors raise FxHistoricalRateUnavailableError(reason='provider_error')
+          and are NEVER treated as a market holiday.
+        - Only falls back to the latest valid prior quote date (< flow_date within 14 days)
+          when the provider responds cleanly confirming no quote exists on flow_date
+          (weekend or past non-quote holiday).
+        """
+        resolved_currency = str(currency or "").strip().upper()
+        if resolved_currency not in _HISTORICAL_CURRENCIES:
+            raise FxHistoricalRateUnavailableError(
+                f"unsupported currency for historical FX: {currency!r}",
+                reason="invalid_currency",
+            )
+        if isinstance(flow_date, datetime):
+            parsed_date = flow_date.date()
+        elif isinstance(flow_date, date):
+            parsed_date = flow_date
+        else:
+            raw_date = str(flow_date or "").strip()
+            if len(raw_date) != 10:
+                raise FxHistoricalRateUnavailableError(
+                    f"invalid flow_date: {flow_date!r}",
+                    reason="invalid_date",
+                )
+            try:
+                parsed_date = date.fromisoformat(raw_date)
+            except ValueError as exc:
+                raise FxHistoricalRateUnavailableError(
+                    f"invalid flow_date: {flow_date!r}",
+                    reason="invalid_date",
+                ) from exc
+
+        flow_iso = parsed_date.isoformat()
+        fetched_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        if resolved_currency == "CNY":
+            return {
+                "currency": "CNY",
+                "rate": "1",
+                "flow_date": flow_iso,
+                "quote_date": flow_iso,
+                "fetched_at": fetched_at,
+                "source": "cny_fixed",
+                "evidence_type": "provider",
+                "used_prior_quote_date": False,
+            }
+
+        today_bj = today if today is not None else bj_today()
+        if parsed_date > today_bj:
+            raise FxHistoricalRateUnavailableError(
+                f"cannot resolve historical FX for future date {flow_iso}",
+                reason="future_date",
+            )
+
+        start_date = parsed_date - timedelta(days=_HISTORICAL_LOOKBACK_DAYS)
+        # Look ahead up to 7 days (capped at today_bj) so we can verify whether the provider
+        # has published a strictly later trading day (confirming flow_date was a holiday/non-quote day),
+        # rather than mistaking a lagged weekday for a holiday.
+        query_end = min(parsed_date + timedelta(days=7), today_bj)
+        providers = (
+            self._fetch_historical_from_frankfurter_app,
+            self._fetch_historical_from_frankfurter_dev,
+        )
+        series: Optional[Dict[str, Decimal]] = None
+        provider_source: Optional[str] = None
+        last_error: Optional[Exception] = None
+        for provider in providers:
+            for attempt in range(max(1, int(max_retries))):
+                try:
+                    series, provider_source = provider(
+                        resolved_currency,
+                        start_date,
+                        query_end,
+                        deadline=deadline,
+                    )
+                    fetched_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < max(1, int(max_retries)) - 1:
+                        sleep_with_deadline(min(1.0, 0.25 * (2 ** attempt)), deadline)
+            if series is not None:
+                break
+
+        if series is None or provider_source is None:
+            raise FxHistoricalRateUnavailableError(
+                f"historical FX providers failed for {resolved_currency}@{flow_iso}: {last_error}",
+                reason="provider_error",
+            )
+
+        if flow_iso in series:
+            return {
+                "currency": resolved_currency,
+                "rate": _canonical_rate_text(series[flow_iso]),
+                "flow_date": flow_iso,
+                "quote_date": flow_iso,
+                "fetched_at": fetched_at,
+                "source": provider_source,
+                "evidence_type": "provider",
+                "used_prior_quote_date": False,
+            }
+
+        # No quote on flow_date itself. Only fall back to a prior valid quote date when
+        # flow_date is a weekend OR the provider already published a strictly later quote date
+        # (proving flow_date was genuinely skipped as a non-quote holiday, not merely lagged).
+        has_later_quote = any(day > flow_iso for day in series)
+        confirmed_no_quote = parsed_date.weekday() >= 5 or has_later_quote
+        if not confirmed_no_quote:
+            raise FxHistoricalRateUnavailableError(
+                f"historical FX quote for {resolved_currency}@{flow_iso} is not published yet",
+                reason="quote_not_published_yet",
+            )
+
+        prior_dates = sorted(day for day in series if day < flow_iso)
+        if not prior_dates:
+            raise FxHistoricalRateUnavailableError(
+                f"no historical FX quote available within {_HISTORICAL_LOOKBACK_DAYS} days before {flow_iso}",
+                reason="no_quote_in_window",
+            )
+        chosen_quote_date = prior_dates[-1]
+        return {
+            "currency": resolved_currency,
+            "rate": _canonical_rate_text(series[chosen_quote_date]),
+            "flow_date": flow_iso,
+            "quote_date": chosen_quote_date,
+            "fetched_at": fetched_at,
+            "source": provider_source,
+            "evidence_type": "provider",
+            "used_prior_quote_date": True,
+        }

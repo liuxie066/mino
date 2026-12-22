@@ -267,17 +267,18 @@ def test_login_rate_limiter_sliding_window_cooldown_and_1024_eviction():
 
 def test_pm_web_auth_init_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
     import getpass
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     state_dir = tmp_path / "cli-web-state"
     data_dir = tmp_path / "cli-data-dir"
-    monkeypatch.setenv("PM_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("MINO_DATA_DIR", str(data_dir))
+    monkeypatch.delenv("MINO_CONFIG_FILE", raising=False)
     monkeypatch.delenv("PORTFOLIO_CONFIG_FILE", raising=False)
 
     # Mismatch rejected
     prompts = iter(["alpha-1", "alpha-2"])
-    monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(prompts))
-    rc = pm_cli.main(["web", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt="", stream=None: next(prompts))
+    rc = mino_cli.main(["admin", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["success"] is False
@@ -285,20 +286,20 @@ def test_pm_web_auth_init_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, c
     # Valid init succeeds and does not print password
     secret = "cli-secret-98765"
     prompts2 = iter([secret, secret])
-    monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(prompts2))
-    rc2 = pm_cli.main(["web", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt="", stream=None: next(prompts2))
+    rc2 = mino_cli.main(["admin", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
     assert rc2 == 0
     raw_out = capsys.readouterr().out
     assert secret not in raw_out
     payload = json.loads(raw_out)
     assert payload["success"] is True
-    assert payload["username"] == "admin"
+    assert payload["data"]["username"] == "admin"
 
     store = AuthStore(database_path(state_dir))
     assert store.login("admin", secret) is not None
 
     # Re-init refuses overwrite
     prompts3 = iter(["new-secret", "new-secret"])
-    monkeypatch.setattr(getpass, "getpass", lambda _prompt="": next(prompts3))
-    rc3 = pm_cli.main(["web", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt="", stream=None: next(prompts3))
+    rc3 = mino_cli.main(["admin", "auth", "init", "--username", "admin", "--state-dir", str(state_dir), "--json"])
     assert rc3 == 1

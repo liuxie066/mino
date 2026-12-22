@@ -1200,7 +1200,8 @@ def test_attributed_blocker_is_account_local():
     assert sy["validated_snapshot"].account == "sy"
 
 
-def test_global_source_failure_blocks_every_ready_account_without_running_accounts():
+def test_global_source_failure_blocks_every_ready_account_without_running_accounts(nav_scope_config):
+    nav_scope_config(["lx", "sy"])
     class Storage:
         def audit_nav_history_duplicates(self, account=None):
             return {"duplicate_group_count": 0}
@@ -1236,7 +1237,8 @@ def test_global_source_failure_blocks_every_ready_account_without_running_accoun
     assert all("pagination incomplete" in item["error"] for item in result["items"])
 
 
-def test_existing_final_nav_skips_before_global_holdings_gate():
+def test_existing_final_nav_skips_before_global_holdings_gate(nav_scope_config):
+    nav_scope_config(["lx"])
     class Storage:
         def audit_nav_history_duplicates(self, account=None):
             return {"duplicate_group_count": 0}

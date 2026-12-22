@@ -1,18 +1,24 @@
+"""Migrated Mino admin CLI & admin_ops regressions (covering all legacy pm CLI operational & safety cases)."""
 from __future__ import annotations
 
-import json
-import io
-import stat
 from contextlib import redirect_stdout
 from datetime import date
+import io
+import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import pytest
 from pytest import MonkeyPatch
 
-from scripts import pm
+from scripts import mino
+from src.cli import admin_ops
+from src.cli.main import build_parser_and_registry
 
 
 class _PortfolioServicePatch:
@@ -32,41 +38,62 @@ class _PortfolioServicePatch:
         self.app_module.PortfolioService = self.old
 
 
-def test_holdings_changes_status_is_read_only_in_fresh_process(tmp_path):
-    import os
-    import subprocess
-    import sys
+def _parse_mino_envelope(raw: str) -> tuple[dict, dict]:
+    env = json.loads(raw)
+    payload = env["data"] if env.get("success") else (env.get("error") or {}).get("details") or {}
+    return env, payload
 
+
+def test_holdings_changes_status_is_read_only_in_fresh_process(tmp_path):
     data_dir = tmp_path / "data"
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
         f"data:\n  dir: {data_dir}\n"
         "holdings:\n  change_monitor:\n    enabled: false\n    accounts: [example]\n"
-        "feishu:\n  app_token: example-base\n  tables:\n    holdings: example-table\n"
+        "feishu:\n  app_token: example-base\n  tables:\n    holdings: example-table\n",
+        encoding="utf-8",
     )
     result = subprocess.run(
-        [sys.executable, str(pm.REPO_ROOT / "scripts/pm.py"), "holdings", "changes", "status", "--json"],
-        cwd=tmp_path, text=True, capture_output=True, timeout=30,
-        env={"PATH": os.environ["PATH"], "PORTFOLIO_CONFIG_FILE": str(config_file),
-             "PYTHONDONTWRITEBYTECODE": "1"},
+        [
+            sys.executable,
+            str(admin_ops.REPO_ROOT / "scripts/mino.py"),
+            "admin",
+            "audit",
+            "holdings",
+            "changes",
+            "status",
+            "--json",
+        ],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "MINO_CONFIG_FILE": str(config_file),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
     )
     assert result.returncode == 0, result.stderr
-    payload = json.loads(result.stdout)
+    env, payload = _parse_mino_envelope(result.stdout)
+    assert env["success"] is True
     assert payload["status"] == "uninitialized"
     assert payload["source"] == "local" and payload["read_only"] is True
     assert not data_dir.exists()
 
 
-def test_pm_report_requires_preview_flag():
-    try:
-        pm.main(["report", "daily", "--json"])
-    except SystemExit as exc:
-        assert "preview-only" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_mino_report_requires_preview_flag():
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        rc = mino.main(["admin", "job", "report", "daily", "--json"])
+    assert rc != 0
+    env = json.loads(stdout.getvalue())
+    assert env["success"] is False
+    assert "preview-only" in env["error"]["message"]
 
 
-def test_pm_report_preview_marks_noncanonical_output():
+def test_mino_report_preview_marks_noncanonical_output():
     class FakePortfolioService:
         def generate_report(self, **kwargs):
             return {
@@ -77,17 +104,17 @@ def test_pm_report_preview_marks_noncanonical_output():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["report", "daily", "--preview", "--account", "alice", "--no-service", "--json"]) == 0
+        assert mino.main(["admin", "job", "report", "daily", "--preview", "--account", "alice", "--no-service", "--json"]) == 0
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["report_type"] == "daily"
     assert out["account"] == "alice"
     assert out["preview_only"] is True
     assert out["canonical_entrypoint"] == "scripts/publish_daily_report.py"
 
 
-def test_pm_cash_passes_account():
+def test_admin_ops_cash_passes_account():
     class FakePortfolioService:
         def get_cash(self, **kwargs):
             return {
@@ -95,16 +122,24 @@ def test_pm_cash_passes_account():
                 "account": kwargs["account"],
             }
 
+    args = SimpleNamespace(
+        account="bob",
+        no_service=True,
+        require_service=False,
+        service_url=None,
+        service_timeout=0.5,
+        json=True,
+    )
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["cash", "--account", "bob", "--no-service", "--json"]) == 0
+        out = admin_ops.cmd_cash(args)
 
-    out = json.loads(stdout.getvalue())
     assert out["success"] is True
     assert out["account"] == "bob"
+    assert json.loads(stdout.getvalue())["account"] == "bob"
 
 
-def test_pm_holdings_without_subcommand_keeps_list_behavior():
+def test_admin_ops_holdings_without_subcommand_keeps_list_behavior():
     class FakePortfolioService:
         def get_holdings(self, **kwargs):
             return {
@@ -114,13 +149,19 @@ def test_pm_holdings_without_subcommand_keeps_list_behavior():
                 "mode": "list",
             }
 
+    args = SimpleNamespace(
+        account="alice",
+        include_price=False,
+        no_service=True,
+        require_service=False,
+        service_url=None,
+        service_timeout=0.5,
+        json=True,
+    )
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(
-            ["holdings", "--account", "alice", "--no-service", "--json"]
-        ) == 0
+        out = admin_ops.cmd_holdings(args)
 
-    out = json.loads(stdout.getvalue())
     assert out == {
         "success": True,
         "account": "alice",
@@ -129,7 +170,7 @@ def test_pm_holdings_without_subcommand_keeps_list_behavior():
     }
 
 
-def test_pm_holdings_reconcile_uses_fresh_read_only_service():
+def test_mino_holdings_reconcile_uses_fresh_read_only_service():
     import src.app.holdings_reconciliation_service as reconciliation_module
 
     calls = []
@@ -155,13 +196,14 @@ def test_pm_holdings_reconcile_uses_fresh_read_only_service():
     try:
         reconciliation_module.HoldingsReconciliationService = FakeReconciliationService
         with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-            assert pm.main(
-                ["holdings", "reconcile", "--account", "alice", "--json"]
+            assert mino.main(
+                ["admin", "audit", "holdings", "reconcile", "--account", "alice", "--json"]
             ) == 0
     finally:
         reconciliation_module.HoldingsReconciliationService = old_reconciliation
 
-    out = json.loads(stdout.getvalue())
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["read_only"] is True
     assert out["scope"] == {"account": "alice", "record_id": None}
     assert calls[0][0] == "init"
@@ -171,46 +213,43 @@ def test_pm_holdings_reconcile_uses_fresh_read_only_service():
     )
 
 
-def test_pm_holdings_apply_requires_exact_record_and_confirmation_before_backend():
+def test_mino_holdings_apply_requires_exact_record_and_confirmation_before_backend():
     for argv, expected in (
-        (["holdings", "reconcile", "--record-id", "rec-1", "--apply"], "requires --confirm"),
-        (["holdings", "reconcile", "--apply", "--confirm"], "requires exactly one"),
+        (["admin", "audit", "holdings", "reconcile", "--record-id", "rec-1", "--apply", "--json"], "requires --confirm"),
+        (["admin", "audit", "holdings", "reconcile", "--apply", "--confirm", "--json"], "requires exactly one"),
     ):
-        try:
-            pm.main(argv)
-        except SystemExit as exc:
-            assert expected in str(exc)
-        else:
-            raise AssertionError("expected holdings apply safety rejection")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = mino.main(argv)
+        assert rc != 0
+        assert expected in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_holdings_event_mutations_require_confirmation_before_backend():
+def test_mino_holdings_event_mutations_require_confirmation_before_backend():
     for argv, expected in (
-        (["holdings", "events", "subscribe"], "subscribe requires --confirm"),
-        (["holdings", "events", "listen"], "listen requires --confirm"),
+        (["admin", "audit", "holdings", "events", "subscribe", "--json"], "subscribe requires --confirm"),
+        (["admin", "audit", "holdings", "events", "listen", "--json"], "listen requires --confirm"),
     ):
-        try:
-            pm.main(argv)
-        except SystemExit as exc:
-            assert expected in str(exc)
-        else:
-            raise AssertionError("expected holdings event safety rejection")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = mino.main(argv)
+        assert rc != 0
+        assert expected in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_combined_event_mutations_require_confirmation_before_backend():
+def test_mino_combined_event_mutations_require_confirmation_before_backend():
     for argv, expected in (
-        (["events", "subscribe"], "subscribe requires --confirm"),
-        (["events", "listen"], "listen requires --confirm"),
+        (["admin", "audit", "events", "subscribe", "--json"], "subscribe requires --confirm"),
+        (["admin", "audit", "events", "listen", "--json"], "listen requires --confirm"),
     ):
-        try:
-            pm.main(argv)
-        except SystemExit as exc:
-            assert expected in str(exc)
-        else:
-            raise AssertionError("expected combined event safety rejection")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = mino.main(argv)
+        assert rc != 0
+        assert expected in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_holdings_event_status_is_local_only_and_does_not_claim_remote_health():
+def test_mino_holdings_event_status_is_local_only_and_does_not_claim_remote_health():
     from src import config as config_module
     import src.app.holdings_event_service as event_module
     import src.app.operation_state_store as store_module
@@ -256,11 +295,12 @@ def test_pm_holdings_event_status_is_local_only_and_does_not_claim_remote_health
         patch.setattr(adapter_module, "FeishuHoldingsEventAdapter", Adapter)
         patch.setattr(config_module, "get", configured)
         with redirect_stdout(stdout):
-            assert pm.main(["holdings", "events", "status", "--json"]) == 0
+            assert mino.main(["admin", "audit", "holdings", "events", "status", "--json"]) == 0
     finally:
         patch.undo()
 
-    result = json.loads(stdout.getvalue())
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert result["sdk_available"] is True
     assert result["read_only"] is True
     assert result["remote_subscription_verified"] is False
@@ -276,7 +316,7 @@ def test_pm_holdings_event_status_is_local_only_and_does_not_claim_remote_health
     assert "no Feishu request" in result["note"]
 
 
-def test_pm_holdings_event_status_separates_identity_from_target_failure():
+def test_mino_holdings_event_status_separates_identity_from_target_failure():
     from src import config as config_module
     import src.app.holdings_event_service as event_module
     import src.app.operation_state_store as store_module
@@ -305,11 +345,12 @@ def test_pm_holdings_event_status_separates_identity_from_target_failure():
         patch.setattr(adapter_module, "FeishuHoldingsEventAdapter", Adapter)
         patch.setattr(config_module, "get", lambda key, default=None: "configured")
         with redirect_stdout(stdout):
-            assert pm.main(["holdings", "events", "status", "--json"]) == 1
+            assert mino.main(["admin", "audit", "holdings", "events", "status", "--json"]) == 1
     finally:
         patch.undo()
 
-    result = json.loads(stdout.getvalue())
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert result["target_status"] == {
         "valid": False,
         "error": "missing holdings table reference",
@@ -331,7 +372,7 @@ def test_pm_holdings_event_status_separates_identity_from_target_failure():
     assert result["credentials"]["issues"] == []
 
 
-def test_pm_combined_event_status_is_local_only_and_reports_both_inboxes():
+def test_mino_combined_event_status_is_local_only_and_reports_both_inboxes():
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
@@ -396,12 +437,12 @@ def test_pm_combined_event_status_is_local_only_and_reports_both_inboxes():
         patch.setattr(adapter_module, "FeishuBitableEventAdapter", Adapter)
         patch.setattr(config_module, "get", configured)
         with redirect_stdout(stdout):
-            assert pm.main(["events", "status", "--json"]) == 0
+            assert mino.main(["admin", "audit", "events", "status", "--json"]) == 0
     finally:
         patch.undo()
 
-    result = json.loads(stdout.getvalue())
-    assert result["success"] is True
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert result["read_only"] is True
     assert result["target_registry"]["valid"] is True
     assert [
@@ -422,7 +463,7 @@ def test_pm_combined_event_status_is_local_only_and_reports_both_inboxes():
     ]
 
 
-def test_pm_combined_event_status_reports_redacted_bitable_credential_issue():
+def test_mino_combined_event_status_reports_redacted_bitable_credential_issue():
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
@@ -471,11 +512,12 @@ def test_pm_combined_event_status_reports_redacted_bitable_credential_issue():
         patch.setattr(store_module, "OperationStateStore", Store)
         patch.setattr(config_module, "get", configured)
         with redirect_stdout(stdout):
-            assert pm.main(["events", "status", "--json"]) == 1
+            assert mino.main(["admin", "audit", "events", "status", "--json"]) == 1
     finally:
         patch.undo()
 
-    result = json.loads(stdout.getvalue())
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert result["credentials"]["listener_ingress"] == {
         "role": "listener",
         "ready": False,
@@ -497,7 +539,7 @@ def test_pm_combined_event_status_reports_redacted_bitable_credential_issue():
     ]
 
 
-def test_pm_combined_event_target_collision_is_reported_and_refuses_mutations():
+def test_mino_combined_event_target_collision_is_reported_and_refuses_mutations():
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
@@ -543,27 +585,26 @@ def test_pm_combined_event_target_collision_is_reported_and_refuses_mutations():
         patch.setattr(adapter_module, "FeishuBitableEventAdapter", Adapter)
         patch.setattr(config_module, "get", lambda key, default=None: "configured")
         with redirect_stdout(stdout):
-            assert pm.main(["events", "status", "--json"]) == 1
+            assert mino.main(["admin", "audit", "events", "status", "--json"]) == 1
         for argv in (
-            ["events", "subscribe", "--confirm"],
-            ["events", "listen", "--confirm"],
+            ["admin", "audit", "events", "subscribe", "--confirm", "--json"],
+            ["admin", "audit", "events", "listen", "--confirm", "--json"],
         ):
-            try:
-                pm.main(argv)
-            except ValueError as exc:
-                assert "target collision" in str(exc)
-            else:
-                raise AssertionError("expected target collision rejection")
+            out_mut = io.StringIO()
+            with redirect_stdout(out_mut):
+                rc = mino.main(argv)
+            assert rc != 0
+            assert "target collision" in json.loads(out_mut.getvalue())["error"]["message"]
     finally:
         patch.undo()
 
-    result = json.loads(stdout.getvalue())
-    assert result["success"] is False
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert result["target_registry"]["valid"] is False
     assert "target collision" in result["target_registry"]["error"]
 
 
-def test_pm_combined_listener_fans_out_and_joins_both_workers():
+def test_mino_combined_listener_fans_out_and_joins_both_workers():
     import src.app.cash_flow_event_completion_service as completion_module
     import src.app.cash_flow_event_inbox_service as cash_inbox_module
     import src.app.cash_flow_event_service as cash_event_module
@@ -617,15 +658,7 @@ def test_pm_combined_listener_fans_out_and_joins_both_workers():
         def __init__(self, *, storage=None, store, target, **kwargs):
             self.store = store
             self.target = target
-            calls.append(
-                (
-                    "inbox",
-                    self.table_id,
-                    storage,
-                    store,
-                    sorted(kwargs),
-                )
-            )
+            calls.append(("inbox", self.table_id, storage, store, sorted(kwargs)))
 
         def accept(self, payload):
             accepted = payload["table_id"] == self.table_id
@@ -675,13 +708,15 @@ def test_pm_combined_listener_fans_out_and_joins_both_workers():
         patch.setattr(holdings_inbox_module, "HoldingEventInboxService", HoldingsInbox)
         patch.setattr(cash_inbox_module, "CashFlowEventInboxService", CashFlowInbox)
         patch.setattr(adapter_module, "FeishuBitableEventAdapter", Adapter)
-        patch.setattr(pm.threading, "Thread", Thread)
+        patch.setattr(admin_ops.threading, "Thread", Thread)
         with _PortfolioServicePatch(PortfolioService), redirect_stdout(stdout):
-            assert pm.main(["events", "listen", "--confirm", "--json"]) == 0
+            assert mino.main(["admin", "audit", "events", "listen", "--confirm", "--json"]) == 0
     finally:
         patch.undo()
 
-    assert json.loads(stdout.getvalue()) == {"success": True, "status": "stopped"}
+    env, data = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
+    assert data == {"status": "stopped"}
     assert ("adapter", ["holdings", "cash_flow"]) in calls
     assert ("fanout", "holdings", ["holdings"]) in calls
     assert ("fanout", "cash_flow", ["cash_flow"]) in calls
@@ -698,11 +733,11 @@ def test_pm_combined_listener_fans_out_and_joins_both_workers():
     assert len(stores) == 2 and stores[0] is stores[1]
 
 
-def test_pm_receipts_dispatch_attempts_typed_branch_when_nav_branch_raises(tmp_path, monkeypatch):
+def test_mino_receipts_dispatch_attempts_typed_branch_when_nav_branch_raises(tmp_path, monkeypatch):
     import src.app.nav_receipt_outbox_service as nav_module
     import src.app.operation_receipt_outbox_service as operation_module
-
     from src.app.cash_flow_effect_store import CashFlowEffectStore
+
     monkeypatch.setattr(CashFlowEffectStore, "resolve_db_path", staticmethod(lambda *args: tmp_path / "unactivated.sqlite3"))
 
     calls = []
@@ -724,19 +759,20 @@ def test_pm_receipts_dispatch_attempts_typed_branch_when_nav_branch_raises(tmp_p
         nav_module.NavReceiptOutboxService = FailingNav
         operation_module.OperationReceiptOutboxService = Typed
         with redirect_stdout(stdout):
-            assert pm.main(["receipts", "dispatch", "--confirm", "--json"]) == 1
+            assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"]) == 1
     finally:
         nav_module.NavReceiptOutboxService = old_nav
         operation_module.OperationReceiptOutboxService = old_operation
 
-    result = json.loads(stdout.getvalue())
+    env, result = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert result["branches"]["nav"]["success"] is False
     assert result["branches"]["operations"]["sent"] == 1
     assert [item[0] for item in calls] == ["nav", "operations"]
     assert result["branches"]["cash_flow_effects"]["status"] == "not_activated"
 
 
-def test_pm_quality_status_uses_same_published_application_payload():
+def test_admin_ops_quality_status_uses_same_published_application_payload():
     expected = {
         "schema_version": "investment.quality_status.v1",
         "producer": {"service": "portfolio-management"},
@@ -747,10 +783,18 @@ def test_pm_quality_status_uses_same_published_application_payload():
         def quality_status(self):
             return expected
 
+    args = SimpleNamespace(
+        no_service=True,
+        require_service=False,
+        service_url=None,
+        service_timeout=0.5,
+        json=True,
+    )
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["quality", "status", "--no-service", "--json"]) == 0
+        res = admin_ops.cmd_quality_status(args)
 
+    assert res == expected
     assert json.loads(stdout.getvalue()) == expected
 
 
@@ -768,7 +812,7 @@ def test_failed_cash_scan_attempts_receipt_without_masking_scan_error(tmp_path, 
 
     storage = SimpleNamespace(get_cash_flows=lambda: [], get_cash_holdings_fresh=broken_read)
     service = CashFlowEffectService(storage=storage, store=store)
-    monkeypatch.setattr(pm, "_cash_flow_effect_components", lambda: (storage, store, service))
+    monkeypatch.setattr(admin_ops, "_cash_flow_effect_components", lambda: (storage, store, service))
     calls = []
 
     def dispatch(receipt_store):
@@ -778,10 +822,13 @@ def test_failed_cash_scan_attempts_receipt_without_masking_scan_error(tmp_path, 
             raise RuntimeError("receipt transport unavailable")
         return {"success": False, "failed": 1}
 
-    monkeypatch.setattr(pm, "_dispatch_effect_receipts", dispatch)
+    monkeypatch.setattr(admin_ops, "_dispatch_effect_receipts", dispatch)
     for _ in range(2):
-        with pytest.raises(ValueError, match="invalid cash amount"):
-            pm.main(["cash-flow", "effects", "scan", "--json"])
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = mino.main(["admin", "audit", "cash-flow", "effects", "scan", "--json"])
+        assert rc != 0
+        assert "invalid cash amount" in json.loads(stdout.getvalue())["error"]["message"]
     assert len(calls) == 2
     assert len(store.list_pending_receipts()) == 1
     assert store.latest_scan()["status"] == "failed"
@@ -804,13 +851,27 @@ def test_receipt_timer_distinguishes_failed_and_unknown_cash_delivery(
     store = CashFlowEffectStore.initialize(cutover_date="2026-10-01")
     run_id = store.begin_scan(scope="hb")
     failed = store.finish_scan(run_id, status="failed", error="invalid cash amount")
-    store.enqueue_receipt(receipt_key="error:1", receipt_type="runtime_error", scan_run_id=run_id,
-                          payload={"scope": "hb", "scan_run_id": run_id, "error": "invalid cash amount",
-                                   "occurred_at": failed["completed_at"]})
-    monkeypatch.setattr(nav_module.NavReceiptOutboxService, "dispatch_pending",
-                        lambda self, **kwargs: (_ for _ in ()).throw(RuntimeError("NAV unavailable")))
-    monkeypatch.setattr(operation_module.OperationReceiptOutboxService, "dispatch_pending",
-                        lambda self, **kwargs: {"success": True})
+    store.enqueue_receipt(
+        receipt_key="error:1",
+        receipt_type="runtime_error",
+        scan_run_id=run_id,
+        payload={
+            "scope": "hb",
+            "scan_run_id": run_id,
+            "error": "invalid cash amount",
+            "occurred_at": failed["completed_at"],
+        },
+    )
+    monkeypatch.setattr(
+        nav_module.NavReceiptOutboxService,
+        "dispatch_pending",
+        lambda self, **kwargs: (_ for _ in ()).throw(RuntimeError("NAV unavailable")),
+    )
+    monkeypatch.setattr(
+        operation_module.OperationReceiptOutboxService,
+        "dispatch_pending",
+        lambda self, **kwargs: {"success": True},
+    )
     messages = []
     clients = []
 
@@ -837,8 +898,8 @@ def test_receipt_timer_distinguishes_failed_and_unknown_cash_delivery(
     for expected_sent, expected_unknown in expected:
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            assert pm.main(["receipts", "dispatch", "--confirm", "--limit", "1", "--json"]) == 1
-        result = json.loads(stdout.getvalue())
+            assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--limit", "1", "--json"]) == 1
+        _, result = _parse_mino_envelope(stdout.getvalue())
         assert result["branches"]["cash_flow_effects"]["sent"] == expected_sent
         assert result["branches"]["cash_flow_effects"]["unknown"] == expected_unknown
     assert store.list_pending_receipts() == []
@@ -860,12 +921,13 @@ def test_cash_receipt_dispatch_rejects_corrupt_existing_database(tmp_path, monke
         monkeypatch.setattr(getattr(module, name), "dispatch_pending", lambda self, **kwargs: {"success": True})
     stdout = io.StringIO()
     with redirect_stdout(stdout):
-        assert pm.main(["receipts", "dispatch", "--confirm", "--json"]) == 1
-    branch = json.loads(stdout.getvalue())["branches"]["cash_flow_effects"]
+        assert mino.main(["admin", "audit", "receipts", "dispatch", "--confirm", "--json"]) == 1
+    _, result = _parse_mino_envelope(stdout.getvalue())
+    branch = result["branches"]["cash_flow_effects"]
     assert branch["success"] is False and branch["error"]
 
 
-def test_pm_quality_refresh_publishes_for_explicit_accounts():
+def test_mino_quality_refresh_publishes_for_explicit_accounts():
     class FakePortfolioService:
         def refresh_quality_status(self, **kwargs):
             return {
@@ -875,30 +937,32 @@ def test_pm_quality_refresh_publishes_for_explicit_accounts():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["quality", "refresh", "--accounts", "LX,sy", "--json"]) == 0
+        assert mino.main(["admin", "job", "quality-refresh", "--accounts", "LX,sy", "--json"]) == 0
 
-    assert json.loads(stdout.getvalue())["accounts"] == ["lx", "sy"]
+    _, data = _parse_mino_envelope(stdout.getvalue())
+    assert data["accounts"] == ["lx", "sy"]
 
 
-def test_pm_json_suppresses_internal_stdout_by_default():
+def test_mino_json_suppresses_internal_stdout_by_default():
     class FakePortfolioService:
-        def get_cash(self, **kwargs):
+        def generate_report(self, **kwargs):
             print("internal log")
-            return {"success": True, "account": kwargs["account"]}
+            return {"success": True, "report_type": kwargs["report_type"], "account": kwargs["account"]}
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["cash", "--account", "bob", "--no-service", "--json"]) == 0
+        assert mino.main(["admin", "job", "report", "daily", "--preview", "--account", "bob", "--no-service", "--json"]) == 0
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    raw = stdout.getvalue()
+    env, out = _parse_mino_envelope(raw)
+    assert env["success"] is True
     assert out["account"] == "bob"
-    assert "internal log" not in stdout.getvalue()
+    assert "internal log" not in raw
 
 
-def test_pm_failure_payload_returns_nonzero_exit_code():
+def test_mino_failure_payload_returns_nonzero_exit_code():
     class FakePortfolioService:
-        def get_distribution(self, **_kwargs):
+        def generate_report(self, **_kwargs):
             return {
                 "success": False,
                 "error": "missing holdings table",
@@ -906,14 +970,14 @@ def test_pm_failure_payload_returns_nonzero_exit_code():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["positions", "distribution", "--account", "bob", "--no-service", "--json"]) == 1
+        assert mino.main(["admin", "job", "report", "daily", "--preview", "--account", "bob", "--no-service", "--json"]) == 1
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is False
-    assert out["error"] == "missing holdings table"
+    env = json.loads(stdout.getvalue())
+    assert env["success"] is False
+    assert env["error"]["message"] == "missing holdings table"
 
 
-def test_pm_accounts_lists_discovered_accounts():
+def test_admin_ops_accounts_lists_discovered_accounts():
     class FakePortfolioService:
         def list_accounts(self, **kwargs):
             return {
@@ -922,17 +986,24 @@ def test_pm_accounts_lists_discovered_accounts():
                 "accounts": ["alice"],
             }
 
+    args = SimpleNamespace(
+        exclude_default=True,
+        no_service=True,
+        require_service=False,
+        service_url=None,
+        service_timeout=0.5,
+        json=True,
+    )
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["accounts", "--exclude-default", "--no-service", "--json"]) == 0
+        out = admin_ops.cmd_accounts(args)
 
-    out = json.loads(stdout.getvalue())
     assert out["success"] is True
     assert out["include_default"] is False
     assert out["accounts"] == ["alice"]
 
 
-def test_pm_overview_passes_accounts_and_timeout():
+def test_admin_ops_overview_passes_accounts_and_timeout():
     class FakePortfolioService:
         def multi_account_overview(self, **kwargs):
             return {
@@ -942,18 +1013,27 @@ def test_pm_overview_passes_accounts_and_timeout():
                 "include_details": kwargs["include_details"],
             }
 
+    args = SimpleNamespace(
+        accounts="alice,bob",
+        timeout=7,
+        details=True,
+        no_service=True,
+        require_service=False,
+        service_url=None,
+        service_timeout=0.5,
+        json=True,
+    )
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["overview", "--accounts", "alice,bob", "--timeout", "7", "--details", "--no-service", "--json"]) == 0
+        out = admin_ops.cmd_overview(args)
 
-    out = json.loads(stdout.getvalue())
     assert out["success"] is True
     assert out["accounts"] == "alice,bob"
     assert out["price_timeout"] == 7
     assert out["include_details"] is True
 
 
-def test_pm_cash_prefers_service_when_available():
+def test_admin_ops_prefers_service_when_available():
     import src.service.client as client_module
 
     calls = []
@@ -966,22 +1046,29 @@ def test_pm_cash_prefers_service_when_available():
             calls.append(("get_cash", account))
             return {"success": True, "account": account, "source": "service"}
 
+    args = SimpleNamespace(
+        account="bob",
+        no_service=False,
+        require_service=False,
+        service_url="http://local",
+        service_timeout=1.0,
+        json=True,
+    )
     old_client = client_module.PortfolioServiceClient
     try:
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            assert pm.main(["cash", "--account", "bob", "--service-url", "http://local", "--service-timeout", "1", "--json"]) == 0
+            out = admin_ops.cmd_cash(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    out = json.loads(stdout.getvalue())
     assert out["source"] == "service"
     assert out["account"] == "bob"
     assert calls == [("init", "http://local", 1.0), ("get_cash", "bob")]
 
 
-def test_pm_service_response_error_does_not_fallback():
+def test_admin_ops_service_response_error_does_not_fallback():
     import src.service.client as client_module
     from src.service.client import PortfolioServiceResponseError
 
@@ -995,22 +1082,26 @@ def test_pm_service_response_error_does_not_fallback():
             calls.append(("get_cash", account))
             raise PortfolioServiceResponseError("bad service payload")
 
+    args = SimpleNamespace(
+        account="bob",
+        no_service=False,
+        require_service=False,
+        service_url="http://local",
+        service_timeout=0.5,
+        json=True,
+    )
     old_client = client_module.PortfolioServiceClient
     try:
         client_module.PortfolioServiceClient = FakeClient
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            assert pm.main(["cash", "--account", "bob", "--service-url", "http://local", "--json"]) == 1
+        with pytest.raises(PortfolioServiceResponseError, match="bad service payload"):
+            admin_ops.cmd_cash(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
     assert calls == [("init", "http://local", 0.5), ("get_cash", "bob")]
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is False
-    assert "bad service payload" in out["error"]
 
 
-def test_pm_require_service_fails_instead_of_fallback():
+def test_admin_ops_require_service_fails_instead_of_fallback():
     import src.service.client as client_module
     from src.service.client import PortfolioServiceUnavailable
 
@@ -1024,22 +1115,27 @@ def test_pm_require_service_fails_instead_of_fallback():
             calls.append(("get_cash", account))
             raise PortfolioServiceUnavailable("down")
 
+    args = SimpleNamespace(
+        account="bob",
+        no_service=False,
+        require_service=True,
+        service_url="http://local",
+        service_timeout=0.5,
+        json=True,
+    )
     old_client = client_module.PortfolioServiceClient
     try:
         client_module.PortfolioServiceClient = FakeClient
-        try:
-            pm.main(["cash", "--account", "bob", "--service-url", "http://local", "--require-service", "--json"])
-        except SystemExit as exc:
-            assert "--require-service" in str(exc)
-        else:
-            raise AssertionError("expected SystemExit")
+        with pytest.raises(SystemExit) as exc:
+            admin_ops.cmd_cash(args)
+        assert "--require-service" in str(exc.value)
     finally:
         client_module.PortfolioServiceClient = old_client
 
     assert calls == [("init", "http://local", 0.5), ("get_cash", "bob")]
 
 
-def test_pm_read_unavailable_falls_back_once():
+def test_admin_ops_read_unavailable_falls_back_once():
     import src.service.client as client_module
     from src.service.client import PortfolioServiceUnavailable
 
@@ -1058,16 +1154,24 @@ def test_pm_read_unavailable_falls_back_once():
             calls.append(("direct", account))
             return {"success": True, "account": account, "source": "direct"}
 
+    args = SimpleNamespace(
+        account="bob",
+        no_service=False,
+        require_service=False,
+        service_url="http://local",
+        service_timeout=0.5,
+        json=True,
+    )
     old_client = client_module.PortfolioServiceClient
     try:
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-            assert pm.main(["cash", "--account", "bob", "--service-url", "http://local", "--json"]) == 0
+            out = admin_ops.cmd_cash(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    assert json.loads(stdout.getvalue())["source"] == "direct"
+    assert out["source"] == "direct"
     assert calls == [
         ("client", "http://local", 0.5),
         ("service", "bob"),
@@ -1075,7 +1179,7 @@ def test_pm_read_unavailable_falls_back_once():
     ]
 
 
-def test_pm_write_unavailable_never_falls_back():
+def test_mino_write_unavailable_never_falls_back():
     import src.service.client as client_module
     from src.service.client import PortfolioServiceUnavailable
 
@@ -1099,11 +1203,11 @@ def test_pm_write_unavailable_never_falls_back():
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-            assert pm.main(["futu", "sync", "--account", "lx", "--service-url", "http://local", "--json"]) == 1
+            assert mino.main(["admin", "audit", "futu", "sync", "--account", "lx", "--service-url", "http://local", "--json"]) == 1
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    error = json.loads(stdout.getvalue())["error"]
+    error = json.loads(stdout.getvalue())["error"]["message"]
     assert "outcome is unknown" in error
     assert "request may already have executed" in error
     assert "direct fallback was not attempted" in error
@@ -1120,7 +1224,7 @@ def test_pm_write_unavailable_never_falls_back():
     ]
 
 
-def test_pm_init_nav_passes_account_and_write_flags():
+def test_mino_init_nav_passes_account_and_write_flags():
     class FakePortfolioService:
         def init_nav_history(self, **kwargs):
             return {
@@ -1133,7 +1237,9 @@ def test_pm_init_nav_passes_account_and_write_flags():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main([
+        assert mino.main([
+            "admin",
+            "job",
             "init-nav",
             "--account", "sy",
             "--date", "2026-04-20",
@@ -1142,24 +1248,23 @@ def test_pm_init_nav_passes_account_and_write_flags():
             "--json",
         ]) == 0
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["account"] == "sy"
     assert out["date"] == "2026-04-20"
     assert out["dry_run"] is False
     assert out["confirm"] is True
 
 
-def test_pm_init_nav_write_requires_confirm():
-    try:
-        pm.main(["init-nav", "--account", "hb", "--write"])
-    except SystemExit as exc:
-        assert "--confirm" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_mino_init_nav_write_requires_confirm():
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        rc = mino.main(["admin", "job", "init-nav", "--account", "hb", "--write", "--json"])
+    assert rc != 0
+    assert "--confirm" in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_nav_record_passes_account_and_write_flags():
+def test_mino_nav_record_passes_account_and_write_flags():
     class FakePortfolioService:
         def record_nav(self, **kwargs):
             return {
@@ -1174,9 +1279,10 @@ def test_pm_nav_record_passes_account_and_write_flags():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main([
-            "nav",
-            "record",
+        assert mino.main([
+            "admin",
+            "job",
+            "nav-record",
             "--account", "alice",
             "--timeout", "9",
             "--write",
@@ -1187,8 +1293,8 @@ def test_pm_nav_record_passes_account_and_write_flags():
             "--json",
         ]) == 0
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["account"] == "alice"
     assert out["dry_run"] is False
     assert out["confirm"] is True
@@ -1197,16 +1303,15 @@ def test_pm_nav_record_passes_account_and_write_flags():
     assert out["price_timeout"] == 9
 
 
-def test_pm_nav_record_write_requires_confirm():
-    try:
-        pm.main(["nav", "record", "--account", "hb", "--write"])
-    except SystemExit as exc:
-        assert "--confirm" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_mino_nav_record_write_requires_confirm():
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        rc = mino.main(["admin", "job", "nav-record", "--account", "hb", "--write", "--json"])
+    assert rc != 0
+    assert "--confirm" in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_daily_runs_nav_record_and_distribution():
+def test_mino_daily_runs_nav_record_and_distribution():
     import src.service.application as app_module
 
     calls = []
@@ -1236,16 +1341,16 @@ def test_pm_daily_runs_nav_record_and_distribution():
     try:
         app_module.PortfolioService = FakePortfolioService
         with redirect_stdout(stdout):
-            assert pm.main(["daily", "--account", "alice", "--timeout", "8", "--no-service", "--json"]) == 0
+            assert mino.main(["admin", "job", "daily", "--account", "alice", "--timeout", "8", "--no-service", "--json"]) == 0
     finally:
         app_module.PortfolioService = old_service
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["command"] == "daily"
     assert out["account"] == "alice"
     assert out["dry_run"] is True
-    assert out["nav"]["nav"] == 1.2345
+    assert out["nav"]["nav"] == "1.2345"
     assert out["distribution"]["by_type"][0]["type"] == "stock"
     assert calls == [
         ("daily_report_bundle", {
@@ -1259,16 +1364,15 @@ def test_pm_daily_runs_nav_record_and_distribution():
     ]
 
 
-def test_pm_daily_write_requires_confirm():
-    try:
-        pm.main(["daily", "--account", "hb", "--write"])
-    except SystemExit as exc:
-        assert "--confirm" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_mino_daily_write_requires_confirm():
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        rc = mino.main(["admin", "job", "daily", "--account", "hb", "--write", "--json"])
+    assert rc != 0
+    assert "--confirm" in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_daily_failure_payload_returns_nonzero_exit_code():
+def test_mino_daily_failure_payload_returns_nonzero_exit_code():
     import src.service.application as app_module
 
     class FakePortfolioService:
@@ -1280,71 +1384,17 @@ def test_pm_daily_failure_payload_returns_nonzero_exit_code():
     try:
         app_module.PortfolioService = FakePortfolioService
         with redirect_stdout(stdout):
-            assert pm.main(["daily", "--account", "alice", "--no-service", "--json"]) == 1
+            assert mino.main(["admin", "job", "daily", "--account", "alice", "--no-service", "--json"]) == 1
     finally:
         app_module.PortfolioService = old_service
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is False
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert out["status"] == "failed"
     assert out["nav"]["error"] == "nav failed"
 
 
-def test_pm_positions_distribution_prefers_service_when_available():
-    import src.service.client as client_module
-
-    calls = []
-
-    class FakeClient:
-        def __init__(self, base_url=None, timeout=0.5):
-            calls.append(("init", base_url, timeout))
-
-        def get_distribution(self, *, account, accounts=None, by_asset=False, include_value=True):
-            calls.append(("get_distribution", account, accounts, by_asset, include_value))
-            return {"success": True, "total_value": 10, "source": "service"}
-
-    old_client = client_module.PortfolioServiceClient
-    try:
-        client_module.PortfolioServiceClient = FakeClient
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            assert pm.main(["positions", "distribution", "--account", "bob", "--service-url", "http://local", "--json"]) == 0
-    finally:
-        client_module.PortfolioServiceClient = old_client
-
-    out = json.loads(stdout.getvalue())
-    assert out["source"] == "service"
-    assert calls == [("init", "http://local", 0.5), ("get_distribution", "bob", None, False, True)]
-
-
-def test_pm_positions_distribution_by_asset_no_value_flags_passed_to_service():
-    import src.service.client as client_module
-
-    calls = []
-
-    class FakeClient:
-        def __init__(self, base_url=None, timeout=0.5):
-            calls.append(("init", base_url, timeout))
-
-        def get_distribution(self, *, account=None, accounts=None, by_asset=False, include_value=True):
-            calls.append(("get_distribution", account, accounts, by_asset, include_value))
-            return {"success": True, "by_asset": []}
-
-    old_client = client_module.PortfolioServiceClient
-    try:
-        client_module.PortfolioServiceClient = FakeClient
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            assert pm.main(["positions", "distribution", "--accounts", "alice,bob", "--by-asset", "--no-value", "--service-url", "http://local", "--json"]) == 0
-    finally:
-        client_module.PortfolioServiceClient = old_client
-
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
-    assert calls == [("init", "http://local", 0.5), ("get_distribution", None, "alice,bob", True, False)]
-
-
-def test_pm_positions_distribution_group_cash_implies_asset_merge():
+def test_admin_ops_positions_distribution_flags_and_group_cash():
     import src.service.client as client_module
 
     calls = []
@@ -1362,42 +1412,33 @@ def test_pm_positions_distribution_group_cash_implies_asset_merge():
             include_value=True,
             group_cash=False,
         ):
-            calls.append((
-                "get_distribution",
-                account,
-                accounts,
-                by_asset,
-                include_value,
-                group_cash,
-            ))
-            return {"success": True, "by_asset": []}
+            calls.append(("get_distribution", account, accounts, by_asset, include_value, group_cash))
+            return {"success": True, "by_asset": [], "source": "service"}
 
     old_client = client_module.PortfolioServiceClient
     try:
         client_module.PortfolioServiceClient = FakeClient
-        stdout = io.StringIO()
-        with redirect_stdout(stdout):
-            assert pm.main([
-                "positions",
-                "distribution",
-                "--accounts",
-                "lx,sy",
-                "--group-cash",
-                "--service-url",
-                "http://local",
-                "--json",
-            ]) == 0
+        for ns in (
+            SimpleNamespace(account="bob", accounts=None, by_asset=False, no_value=False, group_cash=False, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
+            SimpleNamespace(account=None, accounts="alice,bob", by_asset=True, no_value=True, group_cash=False, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
+            SimpleNamespace(account=None, accounts="lx,sy", by_asset=False, no_value=False, group_cash=True, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
+        ):
+            with redirect_stdout(io.StringIO()):
+                assert admin_ops.cmd_positions_distribution(ns)["success"] is True
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    assert json.loads(stdout.getvalue())["success"] is True
     assert calls == [
+        ("init", "http://local", 0.5),
+        ("get_distribution", "bob", None, False, True, False),
+        ("init", "http://local", 0.5),
+        ("get_distribution", None, "alice,bob", True, False, False),
         ("init", "http://local", 0.5),
         ("get_distribution", None, "lx,sy", True, True, True),
     ]
 
 
-def test_pm_nav_record_prefers_service_when_available():
+def test_mino_nav_record_prefers_service_when_available():
     import src.service.client as client_module
 
     calls = []
@@ -1415,9 +1456,10 @@ def test_pm_nav_record_prefers_service_when_available():
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            assert pm.main([
-                "nav",
-                "record",
+            assert mino.main([
+                "admin",
+                "job",
+                "nav-record",
                 "--account", "alice",
                 "--timeout", "9",
                 "--write",
@@ -1431,7 +1473,7 @@ def test_pm_nav_record_prefers_service_when_available():
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    out = json.loads(stdout.getvalue())
+    _, out = _parse_mino_envelope(stdout.getvalue())
     assert out["source"] == "service"
     assert out["account"] == "alice"
     assert calls == [
@@ -1448,7 +1490,7 @@ def test_pm_nav_record_prefers_service_when_available():
     ]
 
 
-def test_pm_daily_prefers_service_for_nav_and_distribution():
+def test_mino_daily_prefers_service_for_nav_and_distribution():
     import src.service.client as client_module
 
     calls = []
@@ -1471,13 +1513,13 @@ def test_pm_daily_prefers_service_for_nav_and_distribution():
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            assert pm.main(["daily", "--account", "alice", "--timeout", "8", "--run-id", "run-daily-1", "--service-url", "http://local", "--json"]) == 0
+            assert mino.main(["admin", "job", "daily", "--account", "alice", "--timeout", "8", "--run-id", "run-daily-1", "--service-url", "http://local", "--json"]) == 0
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
-    assert out["nav"]["nav"] == 1.23
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
+    assert out["nav"]["nav"] == "1.23"
     assert out["run_id"] == "run-daily-1"
     assert calls == [
         ("init", "http://local", 0.5),
@@ -1493,8 +1535,8 @@ def test_pm_daily_prefers_service_for_nav_and_distribution():
     ]
 
 
-def test_pm_daily_job_prefers_service_client(nav_scope_config):
-    nav_scope_config(['alice', 'bob'])
+def test_mino_daily_job_prefers_service_client(nav_scope_config):
+    nav_scope_config(["alice", "bob"])
     import src.service.client as client_module
 
     calls = []
@@ -1512,7 +1554,9 @@ def test_pm_daily_job_prefers_service_client(nav_scope_config):
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            assert pm.main([
+            assert mino.main([
+                "admin",
+                "job",
                 "daily-job",
                 "--accounts", "alice,bob",
                 "--nav-date", "2026-05-22",
@@ -1526,7 +1570,7 @@ def test_pm_daily_job_prefers_service_client(nav_scope_config):
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    out = json.loads(stdout.getvalue())
+    _, out = _parse_mino_envelope(stdout.getvalue())
     assert out["status"] == "completed"
     assert calls == [
         ("init", "http://local", 0.5),
@@ -1545,7 +1589,8 @@ def test_pm_daily_job_prefers_service_client(nav_scope_config):
     ]
 
 
-def test_pm_daily_job_passes_valuation_reference():
+def test_mino_daily_job_passes_valuation_reference(nav_scope_config):
+    nav_scope_config(["lx"])
     import src.service.client as client_module
 
     calls = []
@@ -1562,7 +1607,9 @@ def test_pm_daily_job_passes_valuation_reference():
     try:
         client_module.PortfolioServiceClient = FakeClient
         with redirect_stdout(io.StringIO()):
-            assert pm.main([
+            assert mino.main([
+                "admin",
+                "job",
                 "daily-job",
                 "--account", "lx",
                 "--nav-date", "2026-08-13",
@@ -1577,7 +1624,7 @@ def test_pm_daily_job_passes_valuation_reference():
     assert calls[0]["valuation_ref"].startswith("nav-valuation-evidence:v1:lx:")
 
 
-def test_pm_historical_evidence_preview_and_write_guard():
+def test_mino_historical_evidence_preview_and_write_guard():
     calls = []
 
     class FakePortfolioService:
@@ -1590,45 +1637,35 @@ def test_pm_historical_evidence_preview_and_write_guard():
             }
 
     base = [
-        "nav",
-        "evidence",
-        "prepare-historical",
-        "--account",
-        "lx",
-        "--nav-date",
-        "2026-08-13",
-        "--source-run-id",
-        "daily-nav-job-source:lx",
-        "--expected-holdings-digest",
-        "1" * 64,
-        "--expected-cash-flow-fingerprint",
-        "2" * 64,
-        "--source-effect-store-revision",
-        "cfs_source",
-        "--valuation-as-of",
-        "2026-08-14T08:11:45.216546",
-        "--usdcny",
-        "6.757",
-        "--hkdcny",
-        "0.8611",
+        "admin",
+        "job",
+        "nav-evidence",
+        "--account", "lx",
+        "--nav-date", "2026-08-13",
+        "--source-run-id", "daily-nav-job-source:lx",
+        "--expected-holdings-digest", "1" * 64,
+        "--expected-cash-flow-fingerprint", "2" * 64,
+        "--source-effect-store-revision", "cfs_source",
+        "--valuation-as-of", "2026-08-14T08:11:45.216546",
+        "--usdcny", "6.757",
+        "--hkdcny", "0.8611",
     ]
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main([*base, "--json"]) == 0
+        assert mino.main([*base, "--json"]) == 0
 
-    assert json.loads(stdout.getvalue())["status"] == "preview"
+    _, data = _parse_mino_envelope(stdout.getvalue())
+    assert data["status"] == "preview"
     assert calls[0]["write"] is False
 
-    with _PortfolioServicePatch(FakePortfolioService):
-        try:
-            pm.main([*base, "--write", "--json"])
-        except SystemExit as exc:
-            assert "--confirm and --expected-digest" in str(exc)
-        else:
-            raise AssertionError("expected historical evidence write guard")
+    stdout2 = io.StringIO()
+    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout2):
+        rc = mino.main([*base, "--write", "--json"])
+    assert rc != 0
+    assert "--confirm and --expected-digest" in json.loads(stdout2.getvalue())["error"]["message"]
 
 
-def test_pm_config_inspect_outputs_yaml_sources_and_redacts_secrets():
+def test_mino_config_inspect_outputs_yaml_sources_and_redacts_secrets():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1646,12 +1683,14 @@ feishu:
         stdout = io.StringIO()
         try:
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
+            patch.delenv("MINO_ACCOUNT", raising=False)
             patch.delenv("PORTFOLIO_ACCOUNT", raising=False)
             patch.delenv("FEISHU_APP_SECRET", raising=False)
             config.reload_config()
 
             with redirect_stdout(stdout):
-                assert pm.main([
+                assert mino.main([
+                    "admin",
                     "config",
                     "inspect",
                     "--keys", "account,feishu.app_secret",
@@ -1661,15 +1700,15 @@ feishu:
             patch.undo()
             config.reload_config()
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is True
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
     assert out["config_format"] == "yaml"
     assert out["values"]["account"]["value"] == "lx"
     assert out["values"]["feishu.app_secret"]["value"] == "sec...456"
     assert out["values"]["feishu.app_secret"]["source"] == f"legacy-file:{config_file}"
 
 
-def test_pm_ls_shows_configured_accounts_without_broker_account_ids():
+def test_mino_admin_ls_shows_configured_accounts_without_broker_account_ids():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1683,34 +1722,30 @@ def test_pm_ls_shows_configured_accounts_without_broker_account_ids():
         stdout = io.StringIO()
         try:
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
-            patch.setattr(pm, "_futu_sdk", lambda: SimpleNamespace(__name__="futu", __version__="test"))
+            patch.setattr(admin_ops, "_futu_sdk", lambda: SimpleNamespace(__name__="futu", __version__="test"))
             config.reload_config()
             with redirect_stdout(stdout):
-                assert pm.main(["ls", "--json"]) == 0
-            result = json.loads(stdout.getvalue())
+                assert mino.main(["admin", "ls", "--json"]) == 0
+            _, result = _parse_mino_envelope(stdout.getvalue())
             assert result["account"]["value"] == "lx"
             assert result["quality_accounts"]["values"] == ["lx", "sy"]
             assert result["futu_accounts"]["values"] == ["lx"]
             assert result["futu_sdk"] == {"importable": True, "module": "futu", "version": "test"}
-            assert "pm config futu-preflight" in result["next_steps"]
+            assert "mino admin config futu-preflight" in result["next_steps"]
             assert "123456789" not in stdout.getvalue()
 
             stdout = io.StringIO()
             with redirect_stdout(stdout):
-                assert pm.main(["config", "inspect", "--keys", "futu.profiles", "--show-secrets", "--json"]) == 0
-            assert json.loads(stdout.getvalue())["values"]["futu.profiles"]["value"] == ["lx"]
+                assert mino.main(["admin", "config", "inspect", "--keys", "futu.profiles", "--show-secrets", "--json"]) == 0
+            _, insp = _parse_mino_envelope(stdout.getvalue())
+            assert insp["values"]["futu.profiles"]["value"] == ["lx"]
             assert "123456789" not in stdout.getvalue()
-
-            stdout = io.StringIO()
-            with redirect_stdout(stdout):
-                assert pm.main(["--json"]) == 0
-            assert json.loads(stdout.getvalue())["futu_accounts"]["values"] == ["lx"]
         finally:
             patch.undo()
             config.reload_config()
 
 
-def test_pm_ls_rejects_invalid_config_without_echoing_yaml(caplog):
+def test_mino_admin_ls_rejects_invalid_config_without_echoing_yaml(caplog):
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1722,8 +1757,10 @@ def test_pm_ls_rejects_invalid_config_without_echoing_yaml(caplog):
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
             config.reload_config()
             with redirect_stdout(stdout):
-                assert pm.main(["ls", "--json"]) == 1
-            assert json.loads(stdout.getvalue())["error"] == "config file is unreadable or invalid"
+                assert mino.main(["admin", "ls", "--json"]) == 1
+            env = json.loads(stdout.getvalue())
+            assert env["success"] is False
+            assert env["error"]["message"] == "config file is unreadable or invalid"
             assert "private-value" not in stdout.getvalue()
             assert "private-value" not in caplog.text
         finally:
@@ -1731,7 +1768,7 @@ def test_pm_ls_rejects_invalid_config_without_echoing_yaml(caplog):
             config.reload_config()
 
 
-def test_pm_config_init_previews_creates_once_and_reads_back():
+def test_mino_config_init_previews_creates_once_and_reads_back():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1741,31 +1778,33 @@ def test_pm_config_init_previews_creates_once_and_reads_back():
             patch.setenv(config.CONFIG_FILE_ENV, str(config_file))
             config.reload_config()
             for argv, expected_status, expected_code in (
-                (["config", "init"], "preview", 0),
-                (["config", "init", "--apply"], "confirmation_required", 1),
-                (["config", "init", "--apply", "--confirm"], "created", 0),
+                (["admin", "config", "init"], "preview", 0),
+                (["admin", "config", "init", "--apply"], "confirmation_required", 1),
+                (["admin", "config", "init", "--apply", "--confirm"], "created", 0),
             ):
                 stdout = io.StringIO()
                 with redirect_stdout(stdout):
-                    assert pm.main([*argv, "--json"]) == expected_code
-                assert json.loads(stdout.getvalue())["status"] == expected_status
+                    assert mino.main([*argv, "--json"]) == expected_code
+                _, payload = _parse_mino_envelope(stdout.getvalue())
+                assert payload["status"] == expected_status
                 if expected_status != "created":
                     assert not config_file.exists()
-            assert config_file.read_bytes() == (pm.REPO_ROOT / "config.example.yaml").read_bytes()
+            assert config_file.read_bytes() == (admin_ops.REPO_ROOT / "config.example.yaml").read_bytes()
             assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
-            assert config.get("account") == "lx"
+            assert config.get("account") == "demo"
             config_file.write_text("account: custom\n", encoding="utf-8")
             stdout = io.StringIO()
             with redirect_stdout(stdout):
-                assert pm.main(["config", "init", "--apply", "--confirm", "--json"]) == 0
-            assert json.loads(stdout.getvalue())["status"] == "unchanged"
+                assert mino.main(["admin", "config", "init", "--apply", "--confirm", "--json"]) == 0
+            _, unchanged = _parse_mino_envelope(stdout.getvalue())
+            assert unchanged["status"] == "unchanged"
             assert config_file.read_text(encoding="utf-8") == "account: custom\n"
         finally:
             patch.undo()
             config.reload_config()
 
 
-def test_pm_config_inspect_never_discloses_feishu_secret_with_show_secrets():
+def test_mino_config_inspect_never_discloses_feishu_secret_with_show_secrets():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1774,15 +1813,9 @@ def test_pm_config_inspect_never_discloses_feishu_secret_with_show_secrets():
         config_file = Path(tmp) / "config.yaml"
         config_file.write_text("{}\n", encoding="utf-8")
         secret = "never-return-this-feishu-secret"
-        (credential_dir / config.AGENT_APP_SECRET_CREDENTIAL).write_text(
-            secret,
-            encoding="utf-8",
-        )
+        (credential_dir / config.AGENT_APP_SECRET_CREDENTIAL).write_text(secret, encoding="utf-8")
         listener_secret = "never-return-listener-secret"
-        (credential_dir / config.LISTENER_APP_SECRET_CREDENTIAL).write_text(
-            listener_secret,
-            encoding="utf-8",
-        )
+        (credential_dir / config.LISTENER_APP_SECRET_CREDENTIAL).write_text(listener_secret, encoding="utf-8")
         patch = MonkeyPatch()
         stdout = io.StringIO()
         try:
@@ -1793,8 +1826,9 @@ def test_pm_config_inspect_never_discloses_feishu_secret_with_show_secrets():
             patch.setenv("FEISHU_LISTENER_APP_ID", "cli_listener_private")
             config.reload_config()
             with redirect_stdout(stdout):
-                assert pm.main(
+                assert mino.main(
                     [
+                        "admin",
                         "config",
                         "inspect",
                         "--keys",
@@ -1811,7 +1845,7 @@ def test_pm_config_inspect_never_discloses_feishu_secret_with_show_secrets():
             config.reload_config()
 
         encoded = stdout.getvalue()
-        out = json.loads(encoded)
+        _, out = _parse_mino_envelope(encoded)
         assert secret not in encoded
         assert listener_secret not in encoded
         assert "cli_agent_private" not in encoded
@@ -1824,20 +1858,21 @@ def test_pm_config_inspect_never_discloses_feishu_secret_with_show_secrets():
         assert out["values"]["feishu.listener.app_secret"]["value"] == "nev...ret"
 
 
-def test_pm_config_doctor_rejects_invalid_secure_mode_without_secret_leak():
+def test_mino_config_doctor_rejects_invalid_secure_mode_without_secret_leak():
     stdout = io.StringIO()
     patch = MonkeyPatch()
     try:
-        patch.setenv("PM_REQUIRE_SECURE_FEISHU_CREDENTIALS", "treu")
+        patch.setenv("MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS", "treu")
+        patch.delenv("PM_REQUIRE_SECURE_FEISHU_CREDENTIALS", raising=False)
         patch.setenv("FEISHU_APP_SECRET", "doctor-plaintext-must-not-leak")
         patch.delenv("CREDENTIALS_DIRECTORY", raising=False)
         with redirect_stdout(stdout):
-            assert pm.main(["config", "doctor", "--json"]) == 1
+            assert mino.main(["admin", "config", "doctor", "--json"]) == 1
     finally:
         patch.undo()
 
     encoded = stdout.getvalue()
-    out = json.loads(encoded)
+    _, out = _parse_mino_envelope(encoded)
     assert "doctor-plaintext-must-not-leak" not in encoded
     assert {
         (issue["key"], issue["error"])
@@ -1847,7 +1882,7 @@ def test_pm_config_doctor_rejects_invalid_secure_mode_without_secret_leak():
     assert out["secure_feishu_mode_valid"] is False
 
 
-def test_pm_config_doctor_can_require_both_secure_feishu_roles():
+def test_mino_config_doctor_can_require_both_secure_feishu_roles():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1872,14 +1907,8 @@ feishu:
         )
         credential_dir = root / "credentials"
         credential_dir.mkdir()
-        (credential_dir / config.AGENT_APP_SECRET_CREDENTIAL).write_text(
-            "agent-secret",
-            encoding="utf-8",
-        )
-        (credential_dir / config.LISTENER_APP_SECRET_CREDENTIAL).write_text(
-            "listener-secret",
-            encoding="utf-8",
-        )
+        (credential_dir / config.AGENT_APP_SECRET_CREDENTIAL).write_text("agent-secret", encoding="utf-8")
+        (credential_dir / config.LISTENER_APP_SECRET_CREDENTIAL).write_text("listener-secret", encoding="utf-8")
         patch = MonkeyPatch()
         stdout = io.StringIO()
         try:
@@ -1887,22 +1916,20 @@ feishu:
             patch.setenv("CREDENTIALS_DIRECTORY", str(credential_dir))
             config.reload_config()
             with redirect_stdout(stdout):
-                assert pm.main(
-                    ["config", "doctor", "--require-secure-feishu", "--json"]
-                ) == 0
+                assert mino.main(["admin", "config", "doctor", "--require-secure-feishu", "--json"]) == 0
         finally:
             patch.undo()
             config.reload_config()
 
-    out = json.loads(stdout.getvalue())
+    env, out = _parse_mino_envelope(stdout.getvalue())
     encoded = json.dumps(out, ensure_ascii=False)
-    assert out["success"] is True
+    assert env["success"] is True
     assert out["secure_feishu_required"] is True
     assert "agent-secret" not in encoded
     assert "listener-secret" not in encoded
 
 
-def test_pm_config_doctor_returns_nonzero_for_missing_deploy_config():
+def test_mino_config_doctor_returns_nonzero_for_missing_deploy_config():
     from src import config
 
     with TemporaryDirectory() as tmp:
@@ -1920,17 +1947,17 @@ def test_pm_config_doctor_returns_nonzero_for_missing_deploy_config():
             config.reload_config()
 
             with redirect_stdout(stdout):
-                assert pm.main(["config", "doctor", "--json"]) == 1
+                assert mino.main(["admin", "config", "doctor", "--json"]) == 1
         finally:
             patch.undo()
             config.reload_config()
 
-    out = json.loads(stdout.getvalue())
-    assert out["success"] is False
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is False
     assert {issue["key"] for issue in out["issues"]} >= set(config.REQUIRED_DAILY_JOB_KEYS)
 
 
-def test_pm_futu_sync_defaults_to_dry_run_and_passes_safety_flags():
+def test_mino_futu_sync_defaults_to_dry_run_and_passes_safety_flags():
     calls = []
 
     class FakePortfolioService:
@@ -1940,9 +1967,9 @@ def test_pm_futu_sync_defaults_to_dry_run_and_passes_safety_flags():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main(["futu", "sync", "--account", "lx", "--no-service", "--json"]) == 0
+        assert mino.main(["admin", "audit", "futu", "sync", "--account", "lx", "--no-service", "--json"]) == 0
 
-    out = json.loads(stdout.getvalue())
+    _, out = _parse_mino_envelope(stdout.getvalue())
     assert out["dry_run"] is True
     assert calls == [{
         "account": "lx",
@@ -1952,9 +1979,7 @@ def test_pm_futu_sync_defaults_to_dry_run_and_passes_safety_flags():
     }]
 
 
-def test_pm_futu_accounts_is_direct_read_only_and_requires_explicit_market(
-    monkeypatch,
-):
+def test_mino_futu_accounts_is_direct_read_only_and_requires_explicit_market(monkeypatch):
     calls = []
 
     class FakeProvider:
@@ -1973,20 +1998,18 @@ def test_pm_futu_accounts_is_direct_read_only_and_requires_explicit_market(
     monkeypatch.setattr(app_module, "FutuOpenApiBalanceProvider", FakeProvider)
     stdout = io.StringIO()
     with redirect_stdout(stdout):
-        assert pm.main(["futu", "accounts", "--market", "US", "--json"]) == 0
+        assert mino.main(["admin", "audit", "futu", "accounts", "--market", "US", "--json"]) == 0
 
-    assert json.loads(stdout.getvalue())["read_only"] is True
+    _, data = _parse_mino_envelope(stdout.getvalue())
+    assert data["read_only"] is True
     assert calls == [{"trd_market": "US", "verify_account": False}]
 
-    try:
-        pm.main(["futu", "accounts", "--json"])
-    except SystemExit as exc:
-        assert exc.code == 2
-    else:
-        raise AssertionError("expected --market to be required")
+    stdout_err = io.StringIO()
+    with redirect_stdout(stdout_err):
+        assert mino.main(["admin", "audit", "futu", "accounts", "--json"]) == 2
 
 
-def test_pm_futu_accounts_returns_safe_error_without_upstream_details(monkeypatch):
+def test_mino_futu_accounts_returns_safe_error_without_upstream_details(monkeypatch):
     class FailingProvider:
         def __init__(self, **kwargs):
             pass
@@ -1999,27 +2022,26 @@ def test_pm_futu_accounts_returns_safe_error_without_upstream_details(monkeypatc
     monkeypatch.setattr(app_module, "FutuOpenApiBalanceProvider", FailingProvider)
     stdout = io.StringIO()
     with redirect_stdout(stdout):
-        assert pm.main(["futu", "accounts", "--market", "US", "--json"]) == 1
+        assert mino.main(["admin", "audit", "futu", "accounts", "--market", "US", "--json"]) == 1
 
     output = stdout.getvalue()
     assert "FUTU_ACCOUNT_DISCOVERY_FAILED" in output
     assert "sensitive upstream detail" not in output
 
 
-def test_pm_futu_sync_write_and_empty_override_require_confirm():
+def test_mino_futu_sync_write_and_empty_override_require_confirm():
     for argv in (
-        ["futu", "sync", "--account", "lx", "--write"],
-        ["futu", "sync", "--account", "lx", "--allow-empty-stock-snapshot"],
+        ["admin", "audit", "futu", "sync", "--account", "lx", "--write", "--json"],
+        ["admin", "audit", "futu", "sync", "--account", "lx", "--allow-empty-stock-snapshot", "--json"],
     ):
-        try:
-            pm.main(argv)
-        except SystemExit as exc:
-            assert "confirm" in str(exc)
-        else:
-            raise AssertionError("expected SystemExit")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            rc = mino.main(argv)
+        assert rc != 0
+        assert "confirm" in json.loads(stdout.getvalue())["error"]["message"].lower()
 
 
-def test_pm_compensation_list_outputs_folded_tasks():
+def test_mino_compensation_list_outputs_folded_tasks():
     import src.app.compensation_service as compensation_module
 
     class FakeCompensationService:
@@ -2032,25 +2054,24 @@ def test_pm_compensation_list_outputs_folded_tasks():
     stdout = io.StringIO()
     try:
         with redirect_stdout(stdout):
-            assert pm.main(["compensation", "list", "--json"]) == 0
+            assert mino.main(["admin", "audit", "compensation", "list", "--json"]) == 0
     finally:
         compensation_module.CompensationService = old
 
-    out = json.loads(stdout.getvalue())
+    _, out = _parse_mino_envelope(stdout.getvalue())
     assert out["count"] == 1
     assert out["tasks"][0]["task_id"] == "repair-1"
 
 
-def test_pm_compensation_retry_requires_confirm():
-    try:
-        pm.main(["compensation", "retry", "--task-id", "repair-1", "--json"])
-    except SystemExit as exc:
-        assert "--confirm" in str(exc)
-    else:
-        raise AssertionError("expected SystemExit")
+def test_mino_compensation_retry_requires_confirm():
+    stdout = io.StringIO()
+    with redirect_stdout(stdout):
+        rc = mino.main(["admin", "audit", "compensation", "retry", "--task-id", "repair-1", "--json"])
+    assert rc != 0
+    assert "--confirm" in json.loads(stdout.getvalue())["error"]["message"]
 
 
-def test_pm_compensation_retry_calls_local_recovery_service():
+def test_mino_compensation_retry_calls_local_recovery_service():
     class FakeCompensation:
         def retry(self, task_id, confirm=False):
             return {"success": True, "task_id": task_id, "status": "RESOLVED", "confirm": confirm}
@@ -2061,23 +2082,23 @@ def test_pm_compensation_retry_calls_local_recovery_service():
 
     stdout = io.StringIO()
     with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        assert pm.main([
-            "compensation", "retry", "--task-id", "repair-1", "--confirm", "--json",
+        assert mino.main([
+            "admin", "audit", "compensation", "retry", "--task-id", "repair-1", "--confirm", "--json",
         ]) == 0
 
-    out = json.loads(stdout.getvalue())
-    assert out == {"success": True, "task_id": "repair-1", "status": "RESOLVED", "confirm": True}
+    env, out = _parse_mino_envelope(stdout.getvalue())
+    assert env["success"] is True
+    assert out == {"task_id": "repair-1", "status": "RESOLVED", "confirm": True}
 
 
+def test_mino_manual_nav_commands_default_to_no_overwrite_and_require_explicit_opt_in():
+    parser, _ = build_parser_and_registry()
 
-def test_pm_manual_nav_commands_default_to_no_overwrite_and_require_explicit_opt_in():
-    parser = pm.build_parser()
-
-    nav_default = parser.parse_args(['nav', 'record'])
-    daily_default = parser.parse_args(['daily'])
-    nav_overwrite = parser.parse_args(['nav', 'record', '--overwrite'])
-    daily_overwrite = parser.parse_args(['daily', '--overwrite'])
-    legacy_no_overwrite = parser.parse_args(['nav', 'record', '--no-overwrite'])
+    nav_default = parser.parse_args(["admin", "job", "nav-record"])
+    daily_default = parser.parse_args(["admin", "job", "daily"])
+    nav_overwrite = parser.parse_args(["admin", "job", "nav-record", "--overwrite"])
+    daily_overwrite = parser.parse_args(["admin", "job", "daily", "--overwrite"])
+    legacy_no_overwrite = parser.parse_args(["admin", "job", "nav-record", "--no-overwrite"])
 
     assert nav_default.overwrite is False
     assert daily_default.overwrite is False
@@ -2086,7 +2107,7 @@ def test_pm_manual_nav_commands_default_to_no_overwrite_and_require_explicit_opt
     assert legacy_no_overwrite.overwrite is False
 
 
-def test_pm_cash_flow_duplicates_is_fresh_read_only_audit():
+def test_mino_cash_flow_duplicates_is_fresh_read_only_audit():
     import src.feishu_storage as storage_module
 
     calls = []
@@ -2107,7 +2128,9 @@ def test_pm_cash_flow_duplicates_is_fresh_read_only_audit():
     try:
         storage_module.FeishuStorage = FakeStorage
         with redirect_stdout(stdout):
-            assert pm.main([
+            assert mino.main([
+                "admin",
+                "audit",
                 "cash-flow",
                 "duplicates",
                 "--account",
@@ -2117,13 +2140,13 @@ def test_pm_cash_flow_duplicates_is_fresh_read_only_audit():
     finally:
         storage_module.FeishuStorage = old_storage
 
-    result = json.loads(stdout.getvalue())
+    _, result = _parse_mino_envelope(stdout.getvalue())
     assert result["read_only"] is True
     assert result["duplicate_groups"][0]["record_ids"] == ["cf_1", "cf_2"]
     assert calls == [("audit", "lx")]
 
 
-def test_pm_manual_fx_date_mismatch_records_zero_confirmation():
+def test_mino_manual_fx_date_mismatch_records_zero_confirmation():
     import src.app.operation_state_store as state_module
     import src.feishu_storage as storage_module
 
@@ -2156,17 +2179,15 @@ def test_pm_manual_fx_date_mismatch_records_zero_confirmation():
         storage_module.FeishuStorage = FakeStorage
         state_module.OperationStateStore = FakeOperationStore
         with redirect_stdout(stdout):
-            assert pm.main([
+            assert mino.main([
+                "admin",
+                "audit",
                 "cash-flow",
                 "reconcile",
-                "--record-id",
-                "cf_usd",
-                "--exchange-rate",
-                "7.2",
-                "--rate-date",
-                "2026-07-25",
-                "--rate-source",
-                "bank:receipt-1",
+                "--record-id", "cf_usd",
+                "--exchange-rate", "7.2",
+                "--rate-date", "2026-07-25",
+                "--rate-source", "bank:receipt-1",
                 "--apply",
                 "--confirm",
                 "--json",
@@ -2177,12 +2198,12 @@ def test_pm_manual_fx_date_mismatch_records_zero_confirmation():
 
     assert reconcile_calls[0]["rate_date"] == date(2026, 7, 25)
     assert confirmation_calls == []
-    result = json.loads(stdout.getvalue())
+    _, result = _parse_mino_envelope(stdout.getvalue())
     assert result["reason_code"] == "cash_flow_readback_not_verified"
     assert result["partial_write_possible"] is False
 
 
-def test_pm_placeholder_fx_source_records_zero_confirmation():
+def test_mino_placeholder_fx_source_records_zero_confirmation():
     import src.app.operation_state_store as state_module
     import src.feishu_storage as storage_module
 
@@ -2199,29 +2220,26 @@ def test_pm_placeholder_fx_source_records_zero_confirmation():
 
     old_storage = storage_module.FeishuStorage
     old_store = state_module.OperationStateStore
+    stdout = io.StringIO()
     try:
         storage_module.FeishuStorage = FakeStorage
         state_module.OperationStateStore = FakeOperationStore
-        try:
-            pm.main([
+        with redirect_stdout(stdout):
+            rc = mino.main([
+                "admin",
+                "audit",
                 "cash-flow",
                 "reconcile",
-                "--record-id",
-                "cf_usd",
-                "--exchange-rate",
-                "7.2",
-                "--rate-date",
-                "2026-07-26",
-                "--rate-source",
-                "unknown",
+                "--record-id", "cf_usd",
+                "--exchange-rate", "7.2",
+                "--rate-date", "2026-07-26",
+                "--rate-source", "unknown",
                 "--apply",
                 "--confirm",
                 "--json",
             ])
-        except SystemExit as exc:
-            assert "traceable text" in str(exc)
-        else:
-            raise AssertionError("expected placeholder source rejection")
+        assert rc != 0
+        assert "traceable text" in json.loads(stdout.getvalue())["error"]["message"]
     finally:
         storage_module.FeishuStorage = old_storage
         state_module.OperationStateStore = old_store
@@ -2229,7 +2247,7 @@ def test_pm_placeholder_fx_source_records_zero_confirmation():
     assert confirmation_calls == []
 
 
-def test_pm_manual_fx_confirmation_binds_observed_generated_fingerprint():
+def test_mino_manual_fx_confirmation_binds_observed_generated_fingerprint():
     import src.app.operation_state_store as state_module
     import src.feishu_storage as storage_module
 
@@ -2267,17 +2285,15 @@ def test_pm_manual_fx_confirmation_binds_observed_generated_fingerprint():
         storage_module.FeishuStorage = FakeStorage
         state_module.OperationStateStore = FakeOperationStore
         with redirect_stdout(stdout):
-            assert pm.main([
+            assert mino.main([
+                "admin",
+                "audit",
                 "cash-flow",
                 "reconcile",
-                "--record-id",
-                "cf_usd",
-                "--exchange-rate",
-                "7.2",
-                "--rate-date",
-                "2026-07-26",
-                "--rate-source",
-                "bank:receipt-1",
+                "--record-id", "cf_usd",
+                "--exchange-rate", "7.2",
+                "--rate-date", "2026-07-26",
+                "--rate-source", "bank:receipt-1",
                 "--apply",
                 "--confirm",
                 "--json",
@@ -2286,22 +2302,26 @@ def test_pm_manual_fx_confirmation_binds_observed_generated_fingerprint():
         storage_module.FeishuStorage = old_storage
         state_module.OperationStateStore = old_store
 
-    result = json.loads(stdout.getvalue())
+    _, result = _parse_mino_envelope(stdout.getvalue())
     assert result["fx_confirmation_id"] == "confirmation-1"
     assert confirmation_calls[0]["record_id"] == "cf_usd"
     assert confirmation_calls[0]["source_hash"] == "generated-fingerprint-1"
+
 
 @pytest.mark.parametrize("invalid_cash", [False, True])
 def test_cash_baseline_init_uses_narrow_read_before_database_creation(tmp_path, monkeypatch, invalid_cash):
     from src import config
     import src.feishu_storage as storage_module
     from src.app.cash_flow_effect_store import CashFlowEffectStore
-    from src.feishu.repositories.holdings_repository import HoldingsIntegrityError
     from tests.test_holdings_preload_minimal import StubHoldingsClient, StubLocalHoldingsIndexCache, _cash_record
 
     monkeypatch.setattr(config, "get_data_dir", lambda: tmp_path)
     original_get = config.get
-    monkeypatch.setattr(config, "get", lambda key, default=None: "2026-10-01" if key == "cash_flow.effects.cutover_date" else original_get(key, default))
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: "2026-10-01" if key == "cash_flow.effects.cutover_date" else original_get(key, default),
+    )
     client = StubHoldingsClient([
         _cash_record(quantity="NaN" if invalid_cash else 100),
         _cash_record("rec_fund", asset_id="011609", asset_type="fund", asset_name=None),
@@ -2310,26 +2330,28 @@ def test_cash_baseline_init_uses_narrow_read_before_database_creation(tmp_path, 
     monkeypatch.setattr(storage, "get_cash_flows", lambda: [])
     monkeypatch.setattr(storage_module, "FeishuStorage", lambda: storage)
     path = CashFlowEffectStore.resolve_db_path()
-    command = ["cash-flow", "effects", "init", "--cutover-date", "2026-10-01", "--confirm", "--json"]
+    command = ["admin", "audit", "cash-flow", "effects", "init", "--cutover-date", "2026-10-01", "--confirm", "--json"]
+    stdout = io.StringIO()
     if invalid_cash:
-        with pytest.raises(HoldingsIntegrityError):
-            pm.main(command)
+        with redirect_stdout(stdout):
+            rc = mino.main(command)
+        assert rc != 0
         assert not path.exists()
     else:
-        with redirect_stdout(io.StringIO()):
-            assert pm.main(command) == 0
+        with redirect_stdout(stdout):
+            assert mino.main(command) == 0
         assert CashFlowEffectStore(path).list_fingerprints()[0]["last_confirmed_amount"] == "100.00"
 
 
-@pytest.mark.parametrize("formatter", [pm._money, pm._pct, pm._qty])
+@pytest.mark.parametrize("formatter", [admin_ops._money, admin_ops._pct, admin_ops._qty])
 @pytest.mark.parametrize("value", [None, "", "invalid", float("nan"), float("inf")])
 def test_human_numbers_do_not_turn_unknown_into_zero(formatter, value):
     assert formatter(value) == "—"
 
 
 def test_human_zero_and_machine_json_remain_real_values(capsys):
-    assert pm._money(0) == "¥0.00"
-    assert pm._pct(0) == "0.00%"
-    assert pm._qty(0) == "0.0000"
-    pm._dump({"amount": None, "zero": 0}, True)
+    assert admin_ops._money(0) == "¥0.00"
+    assert admin_ops._pct(0) == "0.00%"
+    assert admin_ops._qty(0) == "0.0000"
+    admin_ops._dump({"amount": None, "zero": 0}, True)
     assert json.loads(capsys.readouterr().out) == {"amount": None, "zero": 0}

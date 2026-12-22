@@ -487,15 +487,16 @@ def test_finding_12_default_group_valuation_wires_real_price_fetcher_readonly(tm
 
 
 def test_finding_14_cli_daily_job_include_disabled_accounts_service_and_direct_modes(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, nav_scope_config
 ):
     """Finding #14 [Medium]: pm daily-job --include-disabled-accounts works in default service mode AND --no-service."""
+    nav_scope_config(["lx"])
     import io
     import json
     from contextlib import redirect_stdout
     from fastapi.testclient import TestClient
 
-    import scripts.pm as pm
+    from scripts import mino
     from src.service.application import PortfolioService
     from src.service.client import PortfolioServiceClient
     from src.service.http import create_app
@@ -545,13 +546,13 @@ def test_finding_14_cli_daily_job_include_disabled_accounts_service_and_direct_m
     # 1. Default service mode WITH --include-disabled-accounts -> reaches service with True!
     out_inc = io.StringIO()
     with redirect_stdout(out_inc):
-        assert pm.main([
-            "daily-job",
+        assert mino.main([
+            "admin", "job", "daily-job",
             "--accounts", "lx",
             "--include-disabled-accounts",
             "--json",
         ]) == 0
-    res_inc = json.loads(out_inc.getvalue())
+    res_inc = json.loads(out_inc.getvalue())["data"]
     assert res_inc["status"] == "dry_run"
     assert posted_bodies[-1].get("include_disabled_accounts") is True
     assert captured_runs[-1]["include_disabled_accounts"] is True
@@ -559,12 +560,12 @@ def test_finding_14_cli_daily_job_include_disabled_accounts_service_and_direct_m
     # 2. Default service mode WITHOUT --include-disabled-accounts -> omitted from payload, default False
     out_def = io.StringIO()
     with redirect_stdout(out_def):
-        assert pm.main([
-            "daily-job",
+        assert mino.main([
+            "admin", "job", "daily-job",
             "--accounts", "lx",
             "--json",
         ]) == 0
-    res_def = json.loads(out_def.getvalue())
+    res_def = json.loads(out_def.getvalue())["data"]
     assert res_def["status"] == "skipped_account_disabled"
     assert "include_disabled_accounts" not in posted_bodies[-1]
     assert captured_runs[-1]["include_disabled_accounts"] is False
@@ -575,14 +576,14 @@ def test_finding_14_cli_daily_job_include_disabled_accounts_service_and_direct_m
     monkeypatch.setattr(app_mod, "PortfolioService", lambda: svc)
     out_direct = io.StringIO()
     with redirect_stdout(out_direct):
-        assert pm.main([
+        assert mino.main([
+            "admin", "job", "daily-job",
             "--no-service",
-            "daily-job",
             "--accounts", "lx",
             "--include-disabled-accounts",
             "--json",
         ]) == 0
-    res_direct = json.loads(out_direct.getvalue())
+    res_direct = json.loads(out_direct.getvalue())["data"]
     assert res_direct["status"] == "dry_run"
     assert captured_runs[-1]["include_disabled_accounts"] is True
 

@@ -14,7 +14,7 @@ flowchart TB
     end
 
     subgraph Entry["Entrypoints"]
-        CLI["./pm / scripts/pm.py<br/>CLI product surface"]
+        CLI["./mino / scripts/mino.py<br/>CLI product surface"]
         ServiceRunner["scripts/service.py<br/>local service process"]
         Publisher["scripts/publish_daily_report.py<br/>daily report publisher"]
         SkillAPI["skill_api.py<br/>compatibility Python API"]
@@ -65,7 +65,7 @@ flowchart TB
         Repos["feishu/repositories/*"]
         FeishuClient["feishu_client.py"]
         LocalCache["local_cache.py / .data"]
-        CashFlowStore["cash_flow_effects.sqlite3 & pm_operation_state.sqlite3<br/>technical workflow state"]
+        CashFlowStore["cash_flow_effects.sqlite3 & mino_operation_state.sqlite3<br/>technical workflow state"]
         QuiesceLock["locks/host-quiesce.lock<br/>LOCK_SH writers / LOCK_EX consistent-recovery"]
     end
 
@@ -165,7 +165,7 @@ flowchart TB
 10. `PortfolioService` persists one consolidated NAV receipt before immediate
     delivery; the independent dispatcher retries failed delivery.
 
-Production Futu accounts run `pm futu sync` as an independent step before
+Production Futu accounts run `mino admin audit futu sync` as an independent step before
 `daily-job`. The sync reconciles aggregate account cash, the independent MMF
 holding, stocks, ETFs and options even when NAV recording later skips an
 existing date. Formal NAV consumes the verified morning holdings capture.
@@ -193,7 +193,7 @@ existing date. Formal NAV consumes the verified morning holdings capture.
   compensation, and the NAV gate.
 - `FutuSyncReceiptService` owns the best-effort Feishu receipt after a real Futu write; delivery failure is reported separately from sync success.
 - `NavHistoryReceiptService` renders and sends the one-message multi-account NAV receipt; `NavReceiptOutboxService` persists it first and retries delivery independently from NAV success.
-- `scripts/portfolio_scheduled_job.sh` owns production ordering: lx/sy Futu sync first, then the morning multi-account NAV job.
+- `scripts/mino_scheduled_job.sh` owns production ordering: it resolves `nav.accounts` and `futu.profiles` via `mino admin config scheduled-scope`, syncs configured Futu accounts first (skipping sync for manual-only deployments), and then runs the morning multi-account NAV job.
 - `AccountNavRecorderService` owns snapshot build, NAV write, and holdings
   snapshot persistence; its embedded Futu path observes CASH and syncs MMF.
 - `DailyReportPayloadService` consumes the already-built snapshot and NAV fact.
@@ -217,7 +217,7 @@ Storage access goes through `PortfolioStorageProtocol` and `create_storage()`
   `holdings_snapshot` persistence, `effect_apply_receipts` (with unique Futu
   posting guard), `accounts`, `account_groups` / `account_group_members`, and
   `holding_audit_log`. Ordinary startup never silently creates a missing DB;
-  cold start uses `pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`.
+  cold start uses `mino admin storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm`.
 - **`feishu` (`src/feishu_storage.py`, `src/feishu/repositories/*`)**: legacy
   default and migration read source. Core tables remain `holdings`, `cash_flow`,
   `nav_history`, and `holdings_snapshot`; optional tables are `transactions`
@@ -226,10 +226,10 @@ Storage access goes through `PortfolioStorageProtocol` and `create_storage()`
   reject `storage.backend: sqlite` with `FEISHU_BACKEND_REQUIRED`.
 
 All SQLite, workflow-DB, evidence, and direct-CLI writers acquire
-`${PM_DATA_DIR}/locks/host-quiesce.lock` (`LOCK_SH`), while consistent recovery
-backups (`pm storage backup --mode consistent-recovery`) acquire `LOCK_EX`
+`${MINO_DATA_DIR}/locks/host-quiesce.lock` (`LOCK_SH`), while consistent recovery
+backups (`mino admin storage backup --mode consistent-recovery`) acquire `LOCK_EX`
 across the three SQLite databases (`portfolio.sqlite3`,
-`cash_flow_effects.sqlite3`, `pm_operation_state.sqlite3`), local evidence
+`cash_flow_effects.sqlite3`, `mino_operation_state.sqlite3`), local evidence
 directories (`futu_sync_receipts/`, `nav_valuation_evidence/`,
 `compensation_tasks.jsonl`), and external `FUTU_MMF_FUNDING_DIR` digests.
 
@@ -243,16 +243,16 @@ directories (`futu_sync_receipts/`, `nav_valuation_evidence/`,
   `/internal/backup-quiesce/*`.
 - Optional private/Tailscale socket (`service.lynx_api.enabled: true`): serves
   only `/api/lynx/v1/*` with CIDR allowlisting, constant-time Bearer token auth
-  (`pm-lynx-api-token` / optional read & rotation credentials), and route-level
+  (`mino-lynx-api-token` / optional read & rotation credentials), and route-level
   `read`/`write` scopes. Non-loopback requests to any non-Lynx route always
   return `403 LOOPBACK_ONLY_ROUTE`.
 
 ## Current Risks
 
 - Cross-database coordination between `portfolio.sqlite3` and the two workflow
-  SQLite databases (`cash_flow_effects.sqlite3`, `pm_operation_state.sqlite3`)
+  SQLite databases (`cash_flow_effects.sqlite3`, `mino_operation_state.sqlite3`)
   is not a single multi-file transaction; deterministic recovery relies on
-  `effect_apply_receipts`, `host-quiesce.lock`, and `pm cash-flow effects recover`.
+  `effect_apply_receipts`, `host-quiesce.lock`, and `mino admin audit cash-flow effects recover`.
 - Under `storage.backend: feishu`, cross-table writes remain non-transactional
   and schema changes stay doc/check-driven.
 - Some historical Python API tests still instantiate `PortfolioSkill`; keep that

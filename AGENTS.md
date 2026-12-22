@@ -2,18 +2,18 @@
 
 ## 项目与代码入口
 
-基于飞书多维表的投资组合管理工具，以 CLI + 本地 HTTP 服务完成多账户日净值、
+Mino 投资组合管理工具，以唯一 `mino` CLI + 本地 HTTP 服务完成多账户日净值、
 持仓/现金流管理、仓位分析和可审计快照，生成本地日报。产品范围见
 [产品约束](docs/product.md)，完整文档地图见 [文档索引](docs/INDEX.md)。
 
 | 位置 | 职责 |
 |---|---|
-| `pm` → `scripts/pm.py` | CLI；优先调用本地服务，不可用时按选项直连 |
+| `mino` → `scripts/mino.py` → `src/cli/` | 唯一产品 CLI（10 个投资业务资源 + `admin` 运维命令组） |
 | `scripts/service.py`、`scripts/serve.py`、`src/service/` | 服务进程、HTTP/client、`PortfolioService` 应用边界 |
 | `src/app/`、`src/domain/` | 用例编排与纯计算；新业务进入 service/app，纯计算进入 domain |
 | `src/pricing/`、`src/feishu/repositories/` | 行情/FX 与飞书表级存储 |
-| `src/app/operation_state/`、`src/app/quality/` | 本地持久工作流状态与数据质量门禁 |
-| `src/maintenance/`、`scripts/nav_history_repair.py` | 修复、回填等维护路径 |
+| `src/app/operation_state/`、`src/app/quality/` | 本地持久工作流状态（`mino_operation_state.sqlite3`）与数据质量门禁 |
+| `src/maintenance/`、`scripts/nav_history_repair.py` | 旧安装迁入（`legacy_migration.py`）、修复、回填与升级维护路径 |
 | `scripts/publish_daily_report.py`、`tests/` | 日报产物入口与回归测试/fixtures |
 
 `skill_api.py`、`PortfolioManager`、`PriceFetcher` 保留为兼容门面，不承接新业务编排。
@@ -30,10 +30,10 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt pytest ruff
-./pm config init                         # 预览，不覆盖已有配置
-./pm config init --apply --confirm       # 仅在首次创建配置时执行
-./pm ls                                 # 本地配置/环境摘要，不连接外部服务
-./pm config doctor --json
+./mino admin config init                         # 预览，不覆盖已有配置
+./mino admin config init --apply --confirm       # 仅在首次创建配置时执行
+./mino admin ls                                  # 本地配置/环境摘要，不连接外部服务
+./mino admin config doctor --json
 ```
 
 按 [README](README.md#快速开始) 填写自己的账户、飞书表和显式 Futu 映射；示例中的
@@ -113,8 +113,8 @@ python scripts/service.py stop
 
 ```bash
 python3 -m pytest tests -q
-python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
-ruff check src skill_api.py scripts/pm.py scripts/publish_daily_report.py
+python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
+ruff check src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 git diff --check
 ```
 
@@ -123,6 +123,7 @@ git diff --check
 
 ```bash
 python -m scripts.export_om_openapi --check
+python -m scripts.export_lynx_openapi --check
 ```
 
 本地全量测试不能因 CI 只跑子集而省略。HTTP/契约改动同时核对
@@ -145,22 +146,20 @@ git push origin vX.Y.Z
 
 ## 升级远端（upgrade）
 
-生产环境：SSH host `mino-host`（见 `~/.ssh/config`），部署目录
-`/opt/mino/apps/portfolio-management`，配置 `/etc/portfolio-management/config.yaml`，
-两份 Feishu App Secret 走 systemd encrypted credentials（不落明文）。
+Linux 生产部署默认目录 `/opt/mino/current`、配置 `/etc/mino/config.yaml`、数据 `/var/lib/mino/data`、凭据 `mino-*`（systemd encrypted credentials，不落明文）。从旧版 `portfolio-management` 迁入时，必须先停禁全部旧 `portfolio-*.service/.timer`，再通过 `mino admin migrate-legacy --preview` 与 `--apply --confirm` 完成安全迁入。
+
+常规已迁入 Mino 实例升级：
 
 ```bash
-# 1. 切到目标 tag
-ssh mino-host 'cd /opt/mino/apps/portfolio-management && git fetch --tags origin && git checkout vX.Y.Z'
-
+# 1. 准备或切到已发布 tag vX.Y.Z（禁止部署未发布分支）
 # 2. 重新生成 systemd/env/launcher（--apply 只写资产，不自动重启服务）
-ssh mino-host 'cd /opt/mino/apps/portfolio-management && sudo scripts/install.sh --source --apply --dir /opt/mino/apps/portfolio-management --ref vX.Y.Z'
+sudo scripts/install.sh --apply --dir /opt/mino/current --ref vX.Y.Z
 
 # 3. 重启常驻服务（timers 是 oneshot，下次触发自动用新代码，无需重启）
-ssh mino-host 'sudo systemctl restart portfolio-management-api.service portfolio-holdings-event-listener.service'
+sudo systemctl restart mino-api.service
 
-# 4. 验证：preflight 两个 ExecStart 均 status=0/SUCCESS，API health ok
-ssh mino-host 'sudo systemctl start portfolio-feishu-preflight.service && systemctl status portfolio-feishu-preflight.service --no-pager && curl -s http://127.0.0.1:8765/health'
+# 4. 验证：preflight 成功，API health ok
+sudo systemctl start mino-feishu-preflight.service && systemctl status mino-feishu-preflight.service --no-pager && curl -s http://127.0.0.1:8765/health
 ```
 
 详细的安装、定时器、credential 轮换与事件监听激活见 `docs/deploy-linux.md`。
