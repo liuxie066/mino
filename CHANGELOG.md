@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.43 - 2026-12-23
+
+- Use the bundled Mino agent guide to select a portfolio, preview changes and verify results through the existing CLI. Initial configuration now reports concurrent creation without overwriting the existing file.
+- Optionally observe Futu deal events or use them to trigger account-specific holdings and cash refreshes. The listener defaults to off, preserving the existing OM refresh path.
+
 ## 0.2.42 - 2026-12-22
 
 - Use `mino` as the single CLI for accounts, holdings, cash flows, valuation, performance, snapshots, sync and administration. Preview legacy data migration before switching installations.
