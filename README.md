@@ -6,7 +6,7 @@
 
 ## 核心能力与命令树
 
-10 个面向日常投资与 AI/Agent 调用的业务资源（均支持 `--format table|json|csv`、`--json`、`--schema` 自描述、精确十进制字符串、写操作默认预览并强制 `--apply --confirm`）：
+10 个面向日常投资与 AI/Agent 调用的业务资源（支持 `--format table|json|csv`、`--json`、`--schema` 自描述、精确十进制字符串；写操作默认预览，通常使用 `--apply --confirm`，以目标命令帮助为准）：
 
 - `mino account {list,get,create,update,archive}`：账户与能力管理
 - `mino group {list,get,create,update,delete}`：账户组管理
@@ -25,6 +25,7 @@
 
 ## 入口
 
+- Agent 操作指引：[SKILL.md](SKILL.md)
 - 唯一 CLI：`./mino` → `scripts/mino.py`（`src/cli/`）
 - 本地服务：`scripts/service.py` / `src/service/http.py`
 - 服务应用边界：`src/service/application.py`
@@ -58,13 +59,32 @@
 
 ## 快速开始
 
+以下步骤仅适用于全新安装。先核对实际目标路径及 `MINO_CONFIG_FILE`、`MINO_DATA_DIR`
+等环境覆盖，确认没有既有配置、旧账本或待迁移数据。已有实例不要重新初始化或改填模板，
+应按下方迁移说明及对应迁移/恢复手册处理。
+
 ```bash
 python3 -m venv .venv
 ./.venv/bin/pip install -U pip
 ./.venv/bin/pip install -r requirements.txt
-./mino admin config init --apply --confirm
+./mino admin config init --json
+```
+
+核对预演返回的目标路径，只有确认是全新配置时才执行
+`./mino admin config init --apply --confirm --json` 创建模板。
+编辑刚创建的模板：填写实际的
+`account`、`nav.accounts`，纯手工账户将 `futu.profiles` 设为 `{}`；在已有
+`cash_flow.effects.cutover_date` 填写核定起算日（下例仅为示例日期）。随后检查并预览建库：
+
+```bash
+./mino admin config doctor --json
+./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --json
+# 确认配置日期与参数一致、三库目标为空后建库（此命令不用 --apply）
 ./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --confirm --json
 ```
+
+建库后先查 `./mino account list --json`，按实际需要预演创建首个组合，再确认并回读。
+完整步骤见 [Agent 操作指引](SKILL.md)。
 
 默认配置路径为 `~/.mino/config.yaml`（可通过 `MINO_CONFIG_FILE` 覆盖），默认数据目录为 `~/.mino/data`（可通过 `MINO_DATA_DIR` 覆盖）。从旧版 `portfolio-management` 升级时，先停用全部旧 `portfolio-*.service/.timer` 单元，再运行：
 
@@ -276,7 +296,9 @@ NAV/校验读取不触发补全。币种按有来源的离线代码目录校验�
 写入保护：
 
 - 默认 `dry_run=true`
-- 真实写入必须显式 `--write --confirm`
+- 本节 NAV/同步命令真实写入使用 `--write --confirm`；业务资源通常使用
+  `--apply --confirm`；建库使用 `--confirm`，不用 `--apply`。现金影响确认须以
+  `--preview-hash` 绑定本次预览并带 `--confirm`，不用 `--apply`。具体参数以各命令帮助为准
 - 默认不覆盖同日已有 NAV
 - NAV 日期为非交易日时默认跳过，可用 `--force-non-business-day` 明确覆盖
 

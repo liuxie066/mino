@@ -865,6 +865,21 @@ def test_valuation_overview_allocation_detail_and_historical_as_of(tmp_path: Pat
 # ========== 5. Performance (NAV, Return, Drawdown, Evidence-Gated Attribution) ==========
 
 
+def test_performance_return_empty_ledger_is_unavailable(tmp_path: Path):
+    _, _, env = _init_offline_env(tmp_path)
+    result = _run_mino(
+        ["performance", "return", "--account", "acct-a", "--from", "2026-07-01", "--to", "2026-07-31", "--json"],
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["success"] is True
+    assert payload["status"] == "unavailable"
+    assert any(gap["code"] == "NAV_HISTORY_EMPTY" for gap in payload["data"]["gaps"])
+    for metric in ("opening_assets", "closing_assets", "pnl", "return_rate", "max_drawdown"):
+        assert payload["data"][metric] is None
+
+
 def test_performance_nav_return_drawdown_and_honest_attribution(tmp_path: Path):
     _, storage, env = _init_offline_env(tmp_path)
 
