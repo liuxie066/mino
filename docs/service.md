@@ -624,3 +624,9 @@ for the selected account before its single effects scan.
 Web read-only views retain degraded availability when a legacy operation database
 has not been migrated; migrate first with `mino admin migrate-legacy --apply --confirm`.
 CLI/API writes fail closed rather than silently creating a separate operation database.
+
+## 本机富途成交监听
+
+既有独占刷新 worker 可显式启用观察或 active 模式，默认 off 保留旧部署。
+配置、单源交接、持久恢复、静默和通知语义见[成交监听](futu-deal-listener.md)。
+只读状态挂在 Mino Web sync_status，不改变 OM、Lynx 或质量契约。

@@ -920,7 +920,7 @@ class PortfolioService:
             self._operation_state_store = OperationStateStore()
         return self._operation_state_store
 
-    def accept_futu_holdings_refresh(self, *, account: str, request_id: str) -> dict[str, Any]:
+    def accept_futu_holdings_refresh(self, *, account: str, request_id: str, source: str = "om_durable") -> dict[str, Any]:
         from src import config
 
         try:
@@ -928,7 +928,7 @@ class PortfolioService:
         except (ValueError, TypeError) as exc:
             return {"success": False, "error_code": "INPUT_ERROR", "error": str(exc)}
         try:
-            self.operation_state_store.accept_futu_refresh(account=account, request_id=request_id)
+            self.operation_state_store.accept_futu_refresh(account=account, request_id=request_id, source=source)
         except Exception:
             LOGGER.exception("pm_futu_refresh_admission_failed")
             return {"success": False, "error_code": "PM_SERVICE_UNAVAILABLE",

@@ -13,11 +13,12 @@ WORKER_LOCK_KEY = "futu-refresh-worker"
 
 
 class FutuRefreshWorker:
-    def __init__(self, store, refresh, *, is_paused=None):
+    def __init__(self, store, refresh, *, is_paused=None, listener=None):
         self.store = store
         self.refresh = refresh
         self.stop = Event()
         self.is_paused = is_paused
+        self.listener = listener
 
     def run(self) -> None:
         while not self.stop.is_set():
@@ -26,7 +27,11 @@ class FutuRefreshWorker:
                     WORKER_LOCK_KEY, data_dir=self.store.db_path.resolve().parent,
                     blocking=False,
                 ):
-                    self._run_owned()
+                    try:
+                        self._run_owned()
+                    finally:
+                        if self.listener:
+                            self.listener.close()
             except BlockingIOError:
                 self.stop.wait(POLL_SECONDS)
             except OSError:
@@ -36,6 +41,11 @@ class FutuRefreshWorker:
     def _run_owned(self) -> None:
         while not self.stop.is_set():
             try:
+                if self.listener:
+                    try:
+                        self.listener.tick()
+                    except Exception:
+                        LOGGER.exception("pm_futu_listener_iteration_failed")
                 if callable(self.is_paused) and self.is_paused():
                     self.stop.wait(0.1)
                     continue
@@ -44,20 +54,27 @@ class FutuRefreshWorker:
                 if callable(self.is_paused) and self.is_paused():
                     self.stop.wait(0.1)
                     continue
-                item = self.store.claim_futu_refresh()
+                item = self.store.claim_futu_refresh(**(
+                    {'mode': self.listener.mode, 'mappings': self.listener.mappings}
+                    if self.listener else {}))
                 if item is None:
                     self.stop.wait(POLL_SECONDS)
                     continue
                 identity = {key: item[key] for key in ("account", "request_id")}
                 try:
-                    result = self.refresh(**identity)
+                    from .futu_listener_sdk import LISTENER_QUERY
+                    token = LISTENER_QUERY.set(item.get('source') == 'futu_listener')
+                    try:
+                        result = self.refresh(**identity)
+                    finally:
+                        LISTENER_QUERY.reset(token)
                 except Exception as exc:
                     LOGGER.exception("pm_futu_refresh_sync_failed %s", identity)
                     result = {"success": False, "error": str(exc)}
                 # Keep the original diff through a transient settlement outage.
                 while True:
                     try:
-                        receipt_payload = quantity_change_payload(result)
+                        receipt_payload = None if item.get('source') == 'futu_listener' else quantity_change_payload(result)
                         self.store.settle_futu_refresh(
                             **identity, result=result, receipt_payload=receipt_payload,
                         )

@@ -191,7 +191,26 @@ class WebRepository:
     def _sync(self, c, account):
         meta = self._meta(c, account)
         return {key: value for key, value in meta.items() if key.startswith(('online_sync', 'manual_snapshot'))} | {
-            'futu_refresh': self._refresh(account)}
+            'futu_refresh': self._refresh(account), 'futu_listener': self._listener(account)}
+
+    def _listener(self, account):
+        projection = {'mode': self.settings.futu_listener_mode,
+                      'enabled': account in self.settings.futu_listener_enabled,
+                      'available': False, 'change_version': None, 'has_error': False,
+                      'latest_result': None, 'blocked': False}
+        try:
+            with readonly(self.settings.operation_state_db_path) as c:
+                rows = objects(c, 'SELECT state_json FROM futu_deal_listener WHERE account=?', (account,))
+                blocked = objects(c, "SELECT 1 FROM futu_refresh_inbox WHERE source='om_durable' AND state!='completed' LIMIT 1")
+            state = detail_json(rows[0]['state_json']) if rows else {}
+            projection.update(available=True, change_version=state.get('change_version'),
+                              has_error=self.settings.futu_listener_mode == 'active' and (
+                                  bool(state.get('fault_since') and projection['enabled']) or bool(blocked)),
+                              blocked=bool(blocked and self.settings.futu_listener_mode == 'active'),
+                              latest_result=state.get('latest_result'))
+        except (sqlite3.Error, OSError, TypeError, ValueError, AttributeError):
+            pass
+        return projection
 
     def _refresh(self, account):
         fallback = {'available': False, 'status': 'unavailable', 'pending_count': 0,
