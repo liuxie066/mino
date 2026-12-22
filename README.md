@@ -184,9 +184,14 @@ artifact，不会触发 OpenD 刷新、飞书写入或重新计算；它使用�
 ./mino admin job daily-job --accounts acct-a,acct-b --nav-date 2026-05-22 --write --confirm --json
 ```
 
-持久后台富途刷新在成功写入并核验可信的股票/ETF 数量变化后，通过同一 Agent
+由 OM 或手动请求触发的持久后台富途刷新在成功写入并核验可信的股票/ETF 数量变化后，通过同一 Agent
 发送简短回执；无变化、仅成本或 MMF 更新保持静默。回执复用 PM 的标题、类型、
 状态和“持仓变化”字段；去重、重试及恢复边界见 [Runbook](docs/runbook.md)。
+
+[富途独立成交监听](docs/futu-deal-listener.md) 默认关闭（`futu.listener.mode: "off"`），
+现有部署继续由 OM 触发成交刷新。观察模式只记录脱敏统计。完成单一来源交接后，
+监听按账户合并成交信号并全量核对持仓和现金。正常成交静默，持续异常和已告警后的
+恢复才发送提醒。单独关闭某个账户的监听不影响手动或定时同步。
 
 货基互转可用 `mino admin audit futu mmf-record` 录入 App 凭证。选择对应账户最近一次
 已验证的富途同步快照，填写凭证 ID、申请日期、方向、原币金额、来源侧已扣金额和

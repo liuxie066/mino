@@ -15,6 +15,7 @@ SCHEMA_VERSION = "2"
 HOLDINGS_WORKFLOW_SCHEMA_VERSION = "1"
 CASH_FLOW_EVENT_SCHEMA_VERSION = "1"
 HOLDING_MONITOR_SCHEMA_VERSION = "1"
+FUTU_LISTENER_SCHEMA_VERSION = "1"
 
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
@@ -40,6 +41,11 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
                 "holding_change_monitor_schema_version",
                 HOLDING_MONITOR_SCHEMA_VERSION,
                 "holding change monitor",
+            ),
+            (
+                "futu_deal_listener_schema_version",
+                FUTU_LISTENER_SCHEMA_VERSION,
+                "futu deal listener",
             ),
         ):
             feature_row = conn.execute(
@@ -290,6 +296,21 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE futu_mmf_transfer_observations ADD COLUMN request_date TEXT")
     if "cancelled" not in columns:
         conn.execute("ALTER TABLE futu_mmf_transfer_observations ADD COLUMN cancelled INTEGER NOT NULL DEFAULT 0")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(futu_refresh_inbox)")}
+    if "source" not in columns:
+        conn.execute("ALTER TABLE futu_refresh_inbox ADD COLUMN source TEXT NOT NULL DEFAULT 'om_durable'")
+    if "listener_json" not in columns:
+        conn.execute("ALTER TABLE futu_refresh_inbox ADD COLUMN listener_json TEXT")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS futu_deal_listener (
+            account TEXT PRIMARY KEY, mapping TEXT NOT NULL, state_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS futu_deal_seen (
+            account TEXT NOT NULL, mapping TEXT NOT NULL, event_key TEXT NOT NULL,
+            seen_at TEXT NOT NULL, PRIMARY KEY(account, mapping, event_key)
+        );
+    """)
+    conn.execute("INSERT OR REPLACE INTO operation_meta VALUES('futu_deal_listener_schema_version',?)", (FUTU_LISTENER_SCHEMA_VERSION,))
     initialize_holding_monitor_schema(conn)
 
 
@@ -306,10 +327,20 @@ def _expected_operation_schema() -> dict[str, Any]:
 def verify_operation_state_schema_readonly(
     conn: sqlite3.Connection,
     label: str = "mino_operation_state.sqlite3",
+    *, allow_pre_listener: bool = False,
 ) -> dict[str, str]:
     """Verify tables, column affinities/constraints/defaults, indexes, unique constraints, and version metadata read-only."""
     expected = _expected_operation_schema()
     actual = snapshot_sqlite_schema(conn)
+    listener_version = conn.execute("SELECT value FROM operation_meta WHERE key='futu_deal_listener_schema_version'").fetchone()
+    if allow_pre_listener and listener_version is None:
+        # Never interpret an incompletely migrated/new schema as a legacy backup.
+        if ({'futu_deal_listener', 'futu_deal_seen'} & set(actual['tables'])
+                or {'source', 'listener_json'} & set(actual['tables'].get('futu_refresh_inbox', ()))):
+            raise RuntimeError(f'{label} incomplete listener schema metadata')
+        expected = _expected_pre_listener_schema()
+    elif not listener_version or listener_version[0] != FUTU_LISTENER_SCHEMA_VERSION:
+        raise RuntimeError(f'{label} listener schema_version mismatch')
     verify_sqlite_schema_matches(actual, expected, label=label)
 
     meta_rows = {
@@ -325,3 +356,17 @@ def verify_operation_state_schema_readonly(
         raise RuntimeError(f"{label} schema_version metadata mismatch: {meta_rows}")
     return meta_rows
 
+
+
+@lru_cache(maxsize=1)
+def _expected_pre_listener_schema():
+    conn = sqlite3.connect(':memory:')
+    try:
+        initialize_schema(conn)
+        conn.execute('DROP TABLE futu_deal_listener')
+        conn.execute('DROP TABLE futu_deal_seen')
+        conn.execute('ALTER TABLE futu_refresh_inbox DROP COLUMN listener_json')
+        conn.execute('ALTER TABLE futu_refresh_inbox DROP COLUMN source')
+        return snapshot_sqlite_schema(conn)
+    finally:
+        conn.close()

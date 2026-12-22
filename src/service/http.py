@@ -468,11 +468,21 @@ def create_app(
     async def lifespan(app):
         from src.app.futu_refresh_worker import FutuRefreshWorker
 
+        from src.app.futu_deal_listener import FutuDealListener
+        from src.app.futu_listener_config import listener_config
+        from src.app.operation_receipt_outbox_service import OperationReceiptOutboxService
+        from src import config
+        mode, mappings = listener_config()
         service = app.state.portfolio_service
+        listener = FutuDealListener(service.operation_state_store, mode, mappings,
+            is_paused=app.state.backup_quiesce.is_quiescing,
+            notifications=config.feishu_notifications_enabled,
+            dispatch=lambda **kw: OperationReceiptOutboxService(store=service.operation_state_store).dispatch_pending(**kw))
         worker = FutuRefreshWorker(
             service.operation_state_store,
             service.refresh_futu_holdings,
             is_paused=app.state.backup_quiesce.is_quiescing,
+            listener=listener,
         )
         thread = Thread(target=worker.run, name="pm-futu-refresh")
         thread.start()
@@ -824,6 +834,10 @@ def create_app(
         payload: FutuHoldingsRefreshRequest,
         background_tasks: BackgroundTasks,
     ):
+        from src.app.futu_listener_config import listener_config
+        if listener_config()[0] == 'active':
+            return _public_result(request, {'success': False, 'error_code': 'PM_SERVICE_UNAVAILABLE',
+                                            'error': 'OM refresh disabled in active listener mode'})
         background_tasks.add_task(
             _service(request).refresh_futu_holdings,
             account=payload.account,
@@ -847,6 +861,10 @@ def create_app(
         description="Durably admit an account/request identity before 202; duplicates, including completed requests, are absorbed. Acceptance does not prove sync completion.",
     )
     def request_durable_futu_holdings_refresh(request: Request, payload: FutuHoldingsRefreshRequest):
+        from src.app.futu_listener_config import listener_config
+        if listener_config()[0] == 'active':
+            return _public_result(request, {'success': False, 'error_code': 'PM_SERVICE_UNAVAILABLE',
+                                            'error': 'OM refresh disabled in active listener mode'})
         return _public_result(
             request, _service(request).accept_futu_holdings_refresh(**_payload_dict(payload)),
             input_error_status=400,

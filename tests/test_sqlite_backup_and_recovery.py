@@ -1411,6 +1411,8 @@ def test_finding_09_workflow_column_defaults_notnull_and_post_restore_accept_cla
                     {result_col_ddl},
                     last_error TEXT,
                     created_at TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'om_durable',
+                    listener_json TEXT,
                     updated_at TEXT NOT NULL{extra_cols},
                     PRIMARY KEY(account, request_id)
                 );
@@ -1546,6 +1548,8 @@ def test_finding_30_recovery_rejects_column_type_affinity_drift_and_verifies_rou
                     result_json TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'om_durable',
+                    listener_json TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(account, request_id)
                 );
@@ -2070,6 +2074,8 @@ def test_finding_35_recovery_rejects_pk_and_unique_collation_drift_while_allowin
                     result_json TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'om_durable',
+                    listener_json TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY(account, request_id)
                 );
@@ -2456,6 +2462,8 @@ def test_finding_39_column_nocase_with_binary_pk_rejected_across_recovery(tmp_pa
                     result_json TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'om_durable',
+                    listener_json TEXT,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY({pk_decl})
                 );

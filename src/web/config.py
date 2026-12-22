@@ -74,6 +74,8 @@ class WebSettings:
     rate_limit: RateLimitConfig
     api_base_url: str = "http://127.0.0.1:8765"
     operation_state_db_path: Path | None = None
+    futu_listener_mode: str = "off"
+    futu_listener_enabled: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validate_api_base_url(self.api_base_url, self.port)
@@ -343,6 +345,14 @@ def load_web_settings(
         env, "MINO_WEB_API_BASE_URL", "PM_WEB_API_BASE_URL", allow_empty=True
     )
     op_state_env = _env_with_legacy(env, "MINO_OPERATION_STATE_DB_PATH", "PM_OPERATION_STATE_DB_PATH")
+    listener_mode = _nested_get(config_data, 'futu', 'listener', 'mode')
+    listener_mode = 'off' if listener_mode is None else listener_mode
+    if listener_mode not in ('off', 'observe', 'active'):
+        raise ValueError('futu.listener.mode must be off, observe or active')
+    listener_profiles = _nested_get(config_data, 'futu', 'profiles')
+    listener_profiles = {} if listener_profiles is None else listener_profiles
+    if not isinstance(listener_profiles, dict):
+        raise ValueError('futu.profiles must be a mapping')
     return WebSettings(
         api_base_url=api_base_url_env if api_base_url_env is not None else (web_section.get("api_base_url") or "http://127.0.0.1:8765"),
         network=network,
@@ -358,4 +368,7 @@ def load_web_settings(
         visible_accounts=visible_accounts,
         default_account=default_account,
         rate_limit=rate_limit,
+        futu_listener_mode=listener_mode,
+        futu_listener_enabled=tuple(a for a, p in listener_profiles.items()
+                                    if isinstance(p, dict) and p.get('realtime_listener_enabled', True) is True),
     )
