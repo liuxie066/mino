@@ -1029,16 +1029,47 @@ document.addEventListener('DOMContentLoaded', function () {
     $('cash-nav-blocker').hidden = !paused;
   }
 
+  let listenerVersion = null;
+  let listenerVersionAccount = null;
+  let listenerPollBusy = false;
+  let listenerPollingEnabled = false;
+  window.setInterval(async function checkListenerUpdate() {
+    if (!listenerPollingEnabled || !state.account || document.hidden || listenerPollBusy) return;
+    const account = state.account;
+    const generation = state.generation;
+    listenerPollBusy = true;
+    try {
+      const data = await api('/api/accounts', generation);
+      if (!data || account !== state.account || generation !== state.generation) return;
+      const current = (data.accounts || []).find(a => a.account_id === account);
+      if (!current || listenerVersionAccount !== account) return;
+      const listener = (current.sync_status && current.sync_status.futu_listener) || {};
+      listenerPollingEnabled = listener.mode === 'active' && listener.enabled;
+      showRefreshNotice(current.sync_status, true);
+    } catch (_err) { /* Read-only freshness probe must not interrupt editing. */ }
+    finally { listenerPollBusy = false; }
+  }, 15000);
+
   function renderRefresh(sync) {
+    listenerVersion = sync && sync.futu_listener && sync.futu_listener.change_version;
+    listenerVersionAccount = state.account;
+    listenerPollingEnabled = Boolean(sync && sync.futu_listener &&
+      sync.futu_listener.mode === 'active' && sync.futu_listener.enabled);
+    showRefreshNotice(sync, false);
+  }
+
+  function showRefreshNotice(sync, compareVersion) {
+    const listener = (sync && sync.futu_listener) || {};
     const refresh = (sync && sync.futu_refresh) || {};
-    showNotice(
-      'refresh-notice',
-      refresh.status === 'error'
-        ? '富途最近刷新未完成，系统将自动重试。当前展示已保存的数据。'
-        : refresh.status === 'syncing'
-          ? '富途数据正在刷新或排队中，当前展示已保存的数据。'
-          : ''
-    );
+    const active = listener.mode === 'active' && listener.enabled;
+    let message = '';
+    if (active && listener.blocked) message = '富途成交监听尚未接管：仍有旧刷新请求待处理。';
+    else if (active && listener.has_error) message = '富途成交监听暂不可用，系统将自动重试。当前展示已保存的数据。';
+    else if (refresh.status === 'error') message = '富途最近刷新未完成，系统将自动重试。当前展示已保存的数据。';
+    else if (active && compareVersion && listener.change_version && listener.change_version !== listenerVersion) {
+      message = '数据已更新，请手动刷新页面查看。';
+    } else if (refresh.status === 'syncing') message = '富途数据正在刷新或排队中，当前展示已保存的数据。';
+    showNotice('refresh-notice', message);
   }
 
   function renderOverviewUpdate(update) {

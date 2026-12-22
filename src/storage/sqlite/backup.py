@@ -50,6 +50,8 @@ REQUIRED_OPERATION_TABLES = frozenset({
     "futu_mmf_transfer_observations",
     "futu_mmf_settlement_flows",
     "futu_refresh_inbox",
+    "futu_deal_listener",
+    "futu_deal_seen",
     "agent_name_operations",
     "cash_flow_fx_confirmations",
     "nav_receipt_outbox",
@@ -381,7 +383,7 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
     try:
         _verify_sqlite_pragmas(op_conn, operation_label)
         try:
-            verify_operation_state_schema_readonly(op_conn, label=operation_label)
+            verify_operation_state_schema_readonly(op_conn, label=operation_label, allow_pre_listener=True)
         except Exception as exc:
             raise RecoveryVerificationError(
                 str(exc),

@@ -126,7 +126,7 @@ def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
             details={"account_id": account_id, "request_id": request_id},
         )
 
-    res = service.accept_futu_holdings_refresh(account=account_id, request_id=request_id)
+    res = service.accept_futu_holdings_refresh(source="manual_cli", account=account_id, request_id=request_id)
     if res.get("success") is not True:
         code = str(res.get("error_code") or "SYNC_ADMISSION_FAILED")
         raise CliError(

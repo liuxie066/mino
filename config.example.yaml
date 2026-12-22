@@ -67,6 +67,9 @@ report:
   disable_nav_runtime_validation: false
 
 futu:
+  listener:
+    # Restart required: off preserves OM; observe never writes; active owns deal triggers.
+    mode: "off"
   # Cash effects and scheduled stock sync use this explicit mapping separately
   # from nav.accounts. Manual-only deployments may leave profiles empty ({}).
   profiles:
@@ -76,6 +79,7 @@ futu:
       acc_id:
       trd_env: REAL
       trd_market: HK
+      realtime_listener_enabled: true
 
 holdings:
   change_monitor:

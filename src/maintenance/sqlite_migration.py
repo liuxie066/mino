@@ -178,6 +178,8 @@ OPERATION_ROW_DIFF_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 OPERATION_SUMMARY_TABLES: tuple[str, ...] = (
     "futu_mmf_transfer_observations",
+    "futu_deal_listener",
+    "futu_deal_seen",
     "futu_mmf_settlement_flows",
     "holding_reconciliation_cases",
     "holding_reconciliation_events",

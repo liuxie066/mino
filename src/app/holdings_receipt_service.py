@@ -16,6 +16,8 @@ class HoldingsReceiptService:
     SUPPORTED_TYPES = {
         FUTU_QUANTITY_RECEIPT_TYPE,
         HOLDING_CHANGE_RECEIPT_TYPE,
+        "futu_listener_fault",
+        "futu_listener_recovered",
         "holding_case_discovered",
         "holding_case_closed",
         "holding_case_attention_required",
@@ -124,6 +126,10 @@ class HoldingsReceiptService:
 
     @staticmethod
     def build_message(receipt_type: str, payload: Dict[str, Any]) -> str:
+        if receipt_type in ('futu_listener_fault', 'futu_listener_recovered'):
+            return render_receipt(title=payload['account'], receipt_type='富途成交监听',
+                                  status='已恢复' if receipt_type.endswith('recovered') else '持续异常',
+                                  fields=[('状态', '连接及全量核对已恢复' if receipt_type.endswith('recovered') else '同步暂不可用，请检查本机监听状态')])
         if receipt_type == FUTU_QUANTITY_RECEIPT_TYPE:
             return quantity_change_message(payload)
         if receipt_type == HOLDING_CHANGE_RECEIPT_TYPE:
