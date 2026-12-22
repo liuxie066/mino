@@ -1885,13 +1885,19 @@ def cmd_config_init(args):
         temporary = None
         try:
             contents = template.read_bytes()
+            target.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
             with os.fdopen(descriptor, "wb") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 stream.write(contents)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.link(temporary, target)
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                result = {"success": False, "status": "already_exists", "config_file": str(target)}
+                _dump(result, args.json)
+                return result
             config.reload_config()
             result = {
                 "success": target.read_bytes() == contents,
@@ -1899,8 +1905,6 @@ def cmd_config_init(args):
                 "config_file": str(target),
                 "next_step": "mino admin config doctor",
             }
-        except FileExistsError:
-            result = {"success": False, "status": "already_exists", "config_file": str(target)}
         except OSError as exc:
             result = {"success": False, "status": "write_failed", "config_file": str(target), "error": exc.strerror}
         finally:
