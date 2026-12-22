@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,6 +70,7 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
     }
     assert {
         "mino",
+        "SKILL.md",
         "scripts/mino.py",
         "scripts/mino_scheduled_job.sh",
         "src/cli/main.py",
@@ -98,6 +100,10 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "src/maintenance/sqlite_migration.py",
     } <= paths
     runtime = tmp_path / f"mino-{version}"
+    assert (runtime / "SKILL.md").read_bytes() == (ROOT / "SKILL.md").read_bytes()
+    assert "(SKILL.md)" in (runtime / "README.md").read_text()
+    for target in re.findall(r"\]\(([^)]+)\)", (runtime / "SKILL.md").read_text()):
+        assert (runtime / target.split("#", 1)[0]).is_file(), target
     schema = runtime / "contracts/quality-monitoring/quality_status.v1.schema.json"
     jsonschema.Draft202012Validator.check_schema(json.loads(schema.read_text()))
     assert (runtime / "docs/schema.md").is_file()
