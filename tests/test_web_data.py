@@ -223,7 +223,7 @@ def test_concurrent_wal_writer_and_consistent_backup(tmp_path):
     storage=SqliteStorage(db_path=data/'portfolio.sqlite3',data_dir=data)
     storage.accounts.create_account(account_id='acct_primary',display_name='Account A')
     settings=replace(_make_settings(tmp_path),data_dir=data,sqlite_db_path=data/'portfolio.sqlite3',
-                     effects_db_path=data/'cash_flow_effects.sqlite3',operation_state_db_path=data/'pm_operation_state.sqlite3')
+                     effects_db_path=data/'cash_flow_effects.sqlite3',operation_state_db_path=data/'mino_operation_state.sqlite3')
     repo=WebRepository(settings)
     stop=Event()
     def writer():
@@ -361,3 +361,351 @@ def test_summary_flat_contract_invalid_nav_and_pending_quantity(business):
         db.execute("UPDATE nav_history SET nav='invalid' WHERE date='2026-12-18'")
     overview=get(c,'overview').json()
     assert overview['latest_nav']['nav'] is None and overview['latest_nav']['cagr_pct'] is None
+
+
+def test_overview_top_holdings_ranking_unpriced_and_fallback(business):
+    settings, c = business
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary' AND as_of='2026-12-18'")
+        # Seed 12 priced holdings (including a tie at 100.00) plus 1 unpriced holding.
+        db.execute('ALTER TABLE holdings_snapshot RENAME TO hs_orig')
+        db.execute('CREATE TABLE holdings_snapshot AS SELECT * FROM hs_orig')
+        rows = [
+            ('H_B', 'Tie B', 'broker_a', '100.00'),
+            ('H_A', 'Tie A', 'broker_a', '100.00'),
+            ('H_TOP', 'Top One', 'broker_a', '250.00'),
+            ('H_TOP', 'Top One', 'broker_b', '150.00'),  # merged = 400.00 across 2 brokers
+            ('H_04', 'Asset 04', 'broker_a', '90.00'),
+            ('H_05', 'Asset 05', 'broker_a', '80.00'),
+            ('H_06', 'Asset 06', 'broker_a', '70.00'),
+            ('H_07', 'Asset 07', 'broker_a', '60.00'),
+            ('H_08', 'Asset 08', 'broker_a', '50.00'),
+            ('H_09', 'Asset 09', 'broker_a', '40.00'),
+            ('H_10', 'Asset 10', 'broker_a', '30.00'),
+            ('H_11', 'Asset 11', 'broker_a', '20.00'),
+            ('H_12', 'Asset 12', 'broker_a', '10.00'),
+            ('H_UNPRICED', 'Unpriced Asset', 'broker_b', None),
+        ]
+        for idx, (aid, name, broker, mv) in enumerate(rows):
+            db.execute(
+                "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f'top-{idx}', '2026-12-18', 'acct_primary', aid, name, broker, '1', 'CNY', mv, mv, mv, f'top-{idx}', '2026-12-18T00:15:00Z'),
+            )
+    overview = get(c, 'overview').json()
+    alloc = overview['allocation_breakdown']
+    assert alloc['source'] == 'holdings_snapshot'
+    assert isinstance(alloc['by_broker'], list) and len(alloc['by_broker']) == 2
+    top = alloc['top_holdings']
+    assert len(top) == 10
+    assert [r['asset_id'] for r in top] == ['H_TOP', 'H_A', 'H_B', 'H_04', 'H_05', 'H_06', 'H_07', 'H_08', 'H_09', 'H_10']
+    assert top[0]['market_value_cny'] == '400.00'
+    assert top[0]['weight'] == '0.400000'
+    assert all(r['asset_id'] != 'H_UNPRICED' for r in top)
+    # Without same-day holdings_snapshot, source falls back to nav_history and top_holdings is [].
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary' AND as_of='2026-12-18'")
+    fallback = get(c, 'overview').json()['allocation_breakdown']
+    assert fallback['source'] == 'nav_history'
+    assert fallback['top_holdings'] == []
+    assert fallback['by_broker'] == []
+
+
+def test_effect_outcome_matrix_and_redaction():
+    from src.domain.cash_flow_effect_inputs import effect_outcome
+
+    # 1. applied + actual balance change (single & from non-existent before)
+    assert effect_outcome({
+        'state': 'applied',
+        'target_source': 'estimated_current_plus_event',
+        'before': {'exists': False, 'quantity': '0.00'},
+        'targets': [{'quantity': '100.00'}],
+    }) == {'outcome_kind': 'balance_adjusted', 'outcome_detail': 'applied_delta', 'balance_adjusted': True}
+
+    # 2. applied + already_reflected via target_source or confirmation
+    assert effect_outcome({
+        'state': 'applied',
+        'target_source': 'manual_current_includes_event',
+        'before': [{'quantity': '100.00'}],
+        'targets': [{'quantity': '200.00'}],
+    }) == {'outcome_kind': 'record_only', 'outcome_detail': 'already_reflected', 'balance_adjusted': False}
+    assert effect_outcome({
+        'state': 'applied',
+        'confirmation_json': json.dumps({'external_action': 'already_reflected'}),
+        'before_json': json.dumps([{'quantity': '100.00'}]),
+        'targets_json': json.dumps([{'quantity': '100.00'}]),
+    }) == {'outcome_kind': 'record_only', 'outcome_detail': 'already_reflected', 'balance_adjusted': False}
+
+    # 3. applied + zero delta (e.g., remark-only edit)
+    assert effect_outcome({
+        'state': 'applied',
+        'target_source': 'estimated_current_plus_event',
+        'before_json': json.dumps([{'quantity': '100.00'}]),
+        'targets_json': json.dumps([{'quantity': '100.0000'}]),
+    }) == {'outcome_kind': 'record_only', 'outcome_detail': 'no_balance_change', 'balance_adjusted': False}
+
+    # 4. record_only (futu vs historical)
+    assert effect_outcome({
+        'state': 'record_only',
+        'target_source': 'futu_posting_record_only',
+    }) == {'outcome_kind': 'record_only', 'outcome_detail': 'futu_record_only', 'balance_adjusted': False}
+    assert effect_outcome({
+        'state': 'record_only',
+        'target_source': None,
+    }) == {'outcome_kind': 'record_only', 'outcome_detail': 'record_only', 'balance_adjusted': False}
+
+    # 5. applying / pending / previewed / stale / scheduled
+    assert effect_outcome({'state': 'applying'}) == {'outcome_kind': 'applying', 'outcome_detail': 'applying', 'balance_adjusted': False}
+    for st in ('scheduled', 'pending', 'previewed', 'stale'):
+        assert effect_outcome({'state': st}) == {'outcome_kind': 'pending', 'outcome_detail': st, 'balance_adjusted': False}
+
+    # 6. blocked (with & without last_error) and compensation_pending (zero last_error leak)
+    blocked_err = effect_outcome({'state': 'blocked', 'last_error': 'Traceback /private/secret'})
+    assert blocked_err == {'outcome_kind': 'failed', 'outcome_detail': 'preview_blocked', 'balance_adjusted': False}
+    assert 'secret' not in json.dumps(blocked_err)
+    assert effect_outcome({'state': 'blocked', 'last_error': '   '}) == {'outcome_kind': 'pending', 'outcome_detail': 'blocked', 'balance_adjusted': False}
+    comp = effect_outcome({'state': 'compensation_pending', 'last_error': 'token=secret /private'})
+    assert comp == {'outcome_kind': 'failed', 'outcome_detail': 'compensation_pending', 'balance_adjusted': False}
+    assert 'secret' not in json.dumps(comp)
+
+
+def test_cash_flows_projection_outcomes_deleted_fallback_and_unavailable(business):
+    settings, c = business
+    # When effects DB is missing, effects_available is False and latest_effect is None (no fabrication)
+    assert not settings.effects_db_path.exists()
+    no_eff = get(c, 'cash-flows?year=2026').json()
+    assert no_eff['effects_available'] is False
+    assert all(item['latest_effect'] is None for item in no_eff['items'])
+
+    with sqlite3.connect(settings.effects_db_path) as db:
+        db.execute('''CREATE TABLE cash_flow_effects(
+            record_id TEXT, effect_id TEXT, account TEXT, effect_kind TEXT,
+            state TEXT, mode TEXT, version INTEGER, target_source TEXT,
+            source_json TEXT, before_json TEXT, targets_json TEXT,
+            confirmation_json TEXT, last_error TEXT, updated_at TEXT)''')
+        db.executemany('INSERT INTO cash_flow_effects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+            # Applied with real balance adjustment
+            ('acct_primary1', 'eff-applied', 'acct_primary', 'cash_flow', 'applied', 'apply', 1, 'estimated_current_plus_event',
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'CNY', 'flow_date': '2026-12-18', 'signed_amount': '100.00', 'remark': '首笔入金'}),
+             json.dumps([{'quantity': '0.00'}]), json.dumps([{'quantity': '100.00'}]), json.dumps({'external_action': 'apply_delta'}), None, '2026-12-18T09:00:00'),
+            # Deleted item after prior applied -> signed_amount="0.00" falls back to previous +250.00
+            ('del_applied', 'eff-del-v1', 'acct_primary', 'cash_flow', 'applied', 'apply', 1, 'estimated_current_plus_event',
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'CNY', 'flow_date': '2026-12-18', 'signed_amount': '250.00', 'remark': '已生效后删除'}),
+             json.dumps([{'quantity': '0.00'}]), json.dumps([{'quantity': '250.00'}]), json.dumps({'external_action': 'apply_delta'}), None, '2026-12-18T09:10:00'),
+            ('del_applied', 'eff-del-v2', 'acct_primary', 'cash_flow', 'pending', 'apply', 2, None,
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'CNY', 'flow_date': '2026-12-18', 'signed_amount': '0.00', 'deleted': True, 'remark': '已生效后删除'}),
+             None, None, '{}', None, '2026-12-18T09:15:00'),
+            # Deleted item that was never applied -> falls back to last non-deleted historical version (-80.00)
+            ('del_unapplied', 'eff-unapp-v1', 'acct_primary', 'cash_flow', 'superseded', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'USD', 'flow_date': '2026-12-18', 'signed_amount': '-80.00', 'remark': '未生效即删除'}),
+             None, None, '{}', None, '2026-12-18T09:20:00'),
+            ('del_unapplied', 'eff-unapp-v2', 'acct_primary', 'cash_flow', 'pending', 'record_only', 2, None,
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'USD', 'flow_date': '2026-12-18', 'signed_amount': '0.00', 'deleted': True}),
+             None, None, '{}', None, '2026-12-18T09:25:00'),
+            # Blocked with secret last_error -> redacted to failed/preview_blocked
+            ('blocked_rec', 'eff-blocked', 'acct_primary', 'cash_flow', 'blocked', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': 'broker_a', 'currency': 'CNY', 'flow_date': '2026-12-18', 'signed_amount': '50.00'}),
+             None, None, '{}', 'secret /private/key', '2026-12-18T09:30:00'),
+        ])
+    data = get(c, 'cash-flows?year=2026').json()
+    assert data['effects_available'] is True
+    assert 'secret' not in json.dumps(data) and '/private' not in json.dumps(data)
+    applied_item = next(r for r in data['items'] if r['record_id'] == 'acct_primary1')
+    eff = applied_item['latest_effect']
+    assert eff['version'] == 1
+    assert eff['outcome_kind'] == 'balance_adjusted'
+    assert eff['outcome_detail'] == 'applied_delta'
+    assert eff['balance_adjusted'] is True
+    assert eff['updated_at_bj'] == '2026-12-18 09:00 BJ'
+    assert eff['flow_type'] == 'DEPOSIT' and eff['display_amount'] == '100.00' and eff['remark'] == '首笔入金'
+
+    pending_by_id = {e['effect_id']: e for e in data['pending_effects']}
+    del_app = pending_by_id['eff-del-v2']
+    assert del_app['deleted'] is True and del_app['signed_amount'] == '250.00' and del_app['flow_type'] == 'DEPOSIT' and del_app['display_amount'] == '250.00'
+    del_unapp = pending_by_id['eff-unapp-v2']
+    assert del_unapp['deleted'] is True and del_unapp['signed_amount'] == '-80.00' and del_unapp['flow_type'] == 'WITHDRAW' and del_unapp['display_amount'] == '80.00' and del_unapp['remark'] == '未生效即删除'
+    blk = pending_by_id['eff-blocked']
+    assert blk['outcome_kind'] == 'failed' and blk['outcome_detail'] == 'preview_blocked' and 'last_error' not in blk
+
+
+def test_v8_daily_nav_change_top10_pending_asset_and_nav_blockers(business):
+    settings, c = business
+    # 1. daily_nav_change across first day, consecutive, weekend bridge, verified holiday bridge, and unverified weekday gap
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM nav_history WHERE account='acct_primary'")
+        nav_rows = [
+            ('n1', 'acct_primary', '2026-12-10', '1000', '1000', '1.000000', '100', '900', '0', '{}'),  # Thu: first
+            ('n2', 'acct_primary', '2026-12-11', '1050', '1000', '1.050000', '100', '950', '0', '{}'),  # Fri: +5%
+            ('n3', 'acct_primary', '2026-12-14', '1102.5', '1000', '1.102500', '100', '1002.5', '0', '{}'),  # Mon (weekend): +5%
+            ('n4', 'acct_primary', '2026-12-16', '1157.625', '1000', '1.157625', '100', '1057.625', '0', json.dumps({'calendar_verified': True})),  # Wed (verified holiday Tue): +5%
+            ('n5', 'acct_primary', '2026-12-18', '1200', '1000', '1.200000', '100', '1100', '0', '{}'),  # Fri (unverified gap Thu): None
+        ]
+        for rid, acct, day, tv, sh, nv, cv, sv, fv, dj in nav_rows:
+            db.execute(
+                "INSERT INTO nav_history(record_id,account,date,total_value,shares,nav,cash_value,stock_value,fund_value,details_json,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, acct, day, tv, sh, nv, cv, sv, fv, dj, day + 'T00:15:00Z', day + 'T00:15:00Z'),
+            )
+    hist = get(c, 'nav-history?range=all').json()
+    by_date = {r['date']: r for r in hist['series']}
+    assert by_date['2026-12-10']['daily_nav_change'] is None
+    assert by_date['2026-12-11']['daily_nav_change'] == '0.050000'
+    assert by_date['2026-12-14']['daily_nav_change'] == '0.050000'
+    assert by_date['2026-12-16']['gap_type'] == 'holiday_bridge'
+    assert by_date['2026-12-16']['daily_nav_change'] == '0.050000'
+    assert by_date['2026-12-18']['gap_type'] == 'weekday_gap'
+    assert by_date['2026-12-18']['daily_nav_change'] is None
+
+    # 2. Top 10 excludes cash, MMF, and pending_asset; asset distribution keeps pending_asset separate and aligns cash_weight
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+        db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+        snaps = [
+            ('AAPL', '苹果', 'us_stock', '富途', '300.00'),
+            ('AAPL', '苹果', 'us_stock', '中金财富', '300.00'),  # merged 600 / 1200 = 0.50
+            ('CNY-CASH', '人民币现金', 'cash', '富途', '200.00'),
+            ('USD-MMF', '美元货币基金', 'mmf', '富途', '100.00'),
+            ('CNY-FUTU-PENDING', '富途在途资产', 'other', '富途', '300.00'),
+        ]
+        for idx, (aid, name, kind, broker, mv) in enumerate(snaps):
+            db.execute(
+                "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f'v8-h-{idx}', 'acct_primary', broker, aid, name, kind, '10', 'CNY', 'manual', 1, '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+            )
+            db.execute(
+                "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f'v8-s-{idx}', '2026-12-18', 'acct_primary', aid, name, broker, '10', 'CNY', mv, mv, mv, f'v8-s-{idx}', '2026-12-18T00:15:00Z'),
+            )
+    ov = get(c, 'overview').json()
+    top = ov['allocation_breakdown']['top_holdings']
+    assert [r['asset_id'] for r in top] == ['AAPL']
+    assert top[0]['market_value_cny'] == '600.00'
+    assert top[0]['weight'] == '0.500000'
+    assert len(top[0]['brokers']) == 2
+    cats = {r['category']: r for r in ov['allocation_breakdown']['by_category']}
+    assert cats['cash_and_mmf']['market_value_cny'] == '300.00'
+    assert cats['pending_asset']['market_value_cny'] == '300.00'
+    assert ov['latest_nav']['cash_value'] == '300.00'
+    assert ov['latest_nav']['cash_weight'] == cats['cash_and_mmf']['weight']
+    assert ov['latest_nav']['pending_asset_weight'] == cats['pending_asset']['weight']
+
+    # 3. nav_blockers: per-account isolation (pending FX + pending effects in acct_primary does NOT pause acct_secondary)
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("UPDATE cash_flow SET exchange_rate=NULL, cny_amount=NULL WHERE record_id='acct_primary1'")
+    ov_p = get(c, 'overview', 'acct_primary').json()
+    cf_p = get(c, 'cash-flows?year=2026', 'acct_primary').json()
+    ov_s = get(c, 'overview', 'acct_secondary').json()
+    assert ov_p['nav_blockers']['nav_paused'] is True and ov_p['nav_blockers']['pending_fx_count'] >= 1
+    assert cf_p['nav_blockers']['nav_paused'] is True and cf_p['nav_blockers']['pending_fx_count'] >= 1
+    assert ov_s['nav_blockers']['nav_paused'] is False and ov_s['nav_blockers']['total_blocker_count'] == 0
+
+
+def test_r1_repository_fixes_futu_dup_dedup_blockers_fx_isolation_and_malformed_json(business):
+    from datetime import date, timedelta
+    settings, c = business
+    today_iso = date.today().isoformat()
+    yesterday_iso = (date.today() - timedelta(days=1)).isoformat()
+    future_iso = (date.today() + timedelta(days=5)).isoformat()
+
+    # 1. DR-22: malformed finality / gap_calendar in details_json must NOT 500
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute(
+            "UPDATE nav_history SET details_json=? WHERE account='acct_primary' AND date='2026-12-18'",
+            (json.dumps({'finality': True, 'gap_calendar': ['bad'], 'options': 'bad'}),),
+        )
+    assert get(c, 'overview').status_code == 200
+    assert get(c, 'nav-history?range=all').status_code == 200
+
+    # 2. DR-16: zero-cash snapshot aligns latest_nav.cash_weight='0.000000' & deleted non-'-MMF' MMF excluded from Top 10
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+        db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+        db.execute(
+            "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ('s-stk', '2026-12-18', 'acct_primary', 'AAPL', '苹果', '富途', '10', 'CNY', '700', '700', '700', 's-stk', '2026-12-18T00:15:00Z'),
+        )
+        db.execute(
+            "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ('s-mmf-del', '2026-12-18', 'acct_primary', '511990', '华宝添益货币基金', '中金财富', '1', 'CNY', '300', '300', '300', 's-mmf-del', '2026-12-18T00:15:00Z'),
+        )
+    ov_mmf = get(c, 'overview').json()
+    assert [r['asset_id'] for r in ov_mmf['allocation_breakdown']['top_holdings']] == ['AAPL']
+    cats_mmf = {r['category']: r for r in ov_mmf['allocation_breakdown']['by_category']}
+    assert cats_mmf['cash_and_mmf']['market_value_cny'] == '300'
+    assert ov_mmf['latest_nav']['cash_value'] == '300'
+    assert ov_mmf['latest_nav']['cash_weight'] == cats_mmf['cash_and_mmf']['weight']
+
+    # Remove the MMF so snapshot has ZERO cash -> cash_value='0.00', cash_weight='0.000000'
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM holdings_snapshot WHERE record_id='s-mmf-del'")
+    ov_nocash = get(c, 'overview').json()
+    assert ov_nocash['latest_nav']['cash_value'] == '0.00'
+    assert ov_nocash['latest_nav']['cash_weight'] == '0.000000'
+
+    # 3. DR-01, DR-03, DR-04, DR-13: effects & FX confirmations projection
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM cash_flow WHERE account='acct_primary'")
+        # Pending FX USD row
+        db.execute(
+            "INSERT INTO cash_flow(record_id,account,flow_date,broker,amount,currency,flow_type,exchange_rate,cny_amount,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ('cf_pend_fx', 'acct_primary', today_iso, '中金财富', '100', 'USD', None, None, None, today_iso + 'T00:00:00Z', today_iso + 'T00:00:00Z'),
+        )
+        # CNY row that previously had a foreign FX confirmation (DR-13: must NOT leak old USD metadata!)
+        db.execute(
+            "INSERT INTO cash_flow(record_id,account,flow_date,broker,amount,currency,flow_type,exchange_rate,cny_amount,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ('cf_cny_edit', 'acct_primary', today_iso, '中金财富', '200', 'CNY', 'DEPOSIT', '1', '200', today_iso + 'T00:00:00Z', today_iso + 'T00:00:00Z'),
+        )
+        # Two recent same-amount Futu inflows (DR-03: suspected_duplicate!)
+        for rid, day in [('cf_ft_1', yesterday_iso), ('cf_ft_2', today_iso)]:
+            db.execute(
+                "INSERT INTO cash_flow(record_id,account,flow_date,broker,amount,currency,flow_type,exchange_rate,cny_amount,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, 'acct_primary', day, '富途', '555', 'CNY', 'DEPOSIT', '1', '555', day + 'T00:00:00Z', day + 'T00:00:00Z'),
+            )
+    with sqlite3.connect(settings.operation_state_db_path) as odb:
+        odb.execute(
+            'CREATE TABLE IF NOT EXISTS cash_flow_fx_confirmations(confirmation_id TEXT, record_id TEXT, source_hash TEXT, '
+            'exchange_rate TEXT, exchange_rate_date TEXT, exchange_rate_source TEXT, exchange_rate_evidence_type TEXT, '
+            'cny_amount TEXT, confirmation_json TEXT, confirmed_at TEXT)'
+        )
+        odb.execute(
+            "INSERT INTO cash_flow_fx_confirmations VALUES ('c-old','cf_cny_edit','h','7.2','2026-07-24','ecb_frankfurter_app','provider','1440',?, '2026-07-26T00:00:00Z')",
+            (json.dumps({'flow_date': '2026-07-26', 'quote_date': '2026-07-24', 'used_prior_quote_date': True}),),
+        )
+    with sqlite3.connect(settings.effects_db_path) as edb:
+        edb.execute('''CREATE TABLE cash_flow_effects(
+            record_id TEXT, effect_id TEXT, account TEXT, effect_kind TEXT,
+            state TEXT, mode TEXT, version INTEGER, target_source TEXT,
+            source_json TEXT, before_json TEXT, targets_json TEXT,
+            confirmation_json TEXT, last_error TEXT, updated_at TEXT)''')
+        edb.executemany('INSERT INTO cash_flow_effects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+            # Pending FX row also got a blocked effect from scan() -> DR-04 must NOT double count & can_confirm_effect=False!
+            ('cf_pend_fx', 'e-pend-fx', 'acct_primary', 'cash_flow', 'blocked', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': '中金财富', 'currency': 'USD', 'flow_date': today_iso, 'signed_amount': '100'}),
+             None, None, '{}', 'missing fx', today_iso + 'T09:00:00'),
+            # already_reflected applied row -> DR-01 delete_requires_reversal_choice MUST be False!
+            ('cf_cny_edit', 'e-ref', 'acct_primary', 'cash_flow', 'applied', 'apply', 1, 'manual_current_includes_event',
+             json.dumps({'account': 'acct_primary', 'broker': '中金财富', 'currency': 'CNY', 'flow_date': today_iso, 'signed_amount': '200'}),
+             json.dumps([{'quantity': '1000'}]), json.dumps([{'quantity': '1000'}]), json.dumps({'external_action': 'already_reflected'}), None, today_iso + 'T09:00:00'),
+            # Two recent Futu pending effects -> DR-03 suspected_duplicate!
+            ('cf_ft_1', 'e-ft-1', 'acct_primary', 'cash_flow', 'pending', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': '富途', 'currency': 'CNY', 'flow_date': yesterday_iso, 'signed_amount': '555'}),
+             None, None, '{}', None, yesterday_iso + 'T09:00:00'),
+            ('cf_ft_2', 'e-ft-2', 'acct_primary', 'cash_flow', 'pending', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': '富途', 'currency': 'CNY', 'flow_date': today_iso, 'signed_amount': '555'}),
+             None, None, '{}', None, today_iso + 'T09:00:00'),
+            # Future scheduled effect -> DR-04 must NOT count as current NAV blocker!
+            ('cf_future', 'e-fut', 'acct_primary', 'cash_flow', 'scheduled', 'apply', 1, None,
+             json.dumps({'account': 'acct_primary', 'broker': '中金财富', 'currency': 'CNY', 'flow_date': future_iso, 'signed_amount': '99'}),
+             None, None, '{}', None, today_iso + 'T09:00:00'),
+        ])
+    cf_res = get(c, 'cash-flows').json()
+    by_id = {r['record_id']: r for r in cf_res['items']}
+    assert by_id['cf_pend_fx']['can_confirm_effect'] is False
+    assert by_id['cf_cny_edit']['delete_requires_reversal_choice'] is False
+    assert by_id['cf_cny_edit']['fx_source'] == 'cny_fixed'
+    assert by_id['cf_cny_edit']['fx_quote_date'] is None
+    assert by_id['cf_cny_edit']['fx_used_prior_quote_date'] is False
+    assert 'suspected_duplicate' in by_id['cf_ft_1']['latest_effect']['futu_anomaly_reasons']
+    assert by_id['cf_ft_1']['latest_effect']['requires_futu_voucher'] is True
+    # Total blockers: 1 pending_fx + 2 pending Futu effects = 3 (NOT 4 from double-count, NOT +1 from future scheduled!)
+    assert cf_res['nav_blockers']['pending_fx_count'] == 1
+    assert cf_res['nav_blockers']['pending_effect_count'] == 2
+    assert cf_res['nav_blockers']['total_blocker_count'] == 3

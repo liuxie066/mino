@@ -859,7 +859,7 @@ def test_phase1_shadow_workflow_parity_and_fx_confirmation_layering(tmp_path: Pa
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
 
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
     op_store = OperationStateStore(db_path=op_path, data_dir=data_dir)
@@ -939,7 +939,7 @@ def test_phase3_lag_check_catches_post_scan_deletion_passes_after_catchup_and_re
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     live_eff_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=live_eff_path, data_dir=data_dir)
     OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -1108,7 +1108,7 @@ def _setup_real_wal_live_cutover_env(tmp_path: Path, monkeypatch: pytest.MonkeyP
     data_dir = tmp_path / "live_data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     portfolio_path = data_dir / "portfolio.sqlite3"
     monkeypatch.setenv("PM_CASH_FLOW_EFFECTS_CUTOVER_DATE", "2026-01-01")
     monkeypatch.setenv("PM_STORAGE_BACKEND", "sqlite")
@@ -1402,7 +1402,7 @@ def test_phase4_diff_baseline_covers_all_three_dbs_and_rejects_tampered_recovery
     assert clean_diff["has_any_diff"] is False
     assert "account_group_members" in clean_diff["coverage"]["portfolio.sqlite3"]["row_level_diff_tables"]
     assert "cash_flow_effects" in clean_diff["coverage"]["cash_flow_effects.sqlite3"]["row_level_diff_tables"]
-    assert "cash_flow_fx_confirmations" in clean_diff["coverage"]["pm_operation_state.sqlite3"]["row_level_diff_tables"]
+    assert "cash_flow_fx_confirmations" in clean_diff["coverage"]["mino_operation_state.sqlite3"]["row_level_diff_tables"]
 
     # 2. Perform T1 mutations across ALL THREE DBs:
     #    - portfolio.sqlite3: create account_group + member, delete a holdings_snapshot row,
@@ -1453,7 +1453,7 @@ def test_phase4_diff_baseline_covers_all_three_dbs_and_rejects_tampered_recovery
         payload={"effect_id": created_ro["effect_id"]},
     )
 
-    #    - pm_operation_state.sqlite3: FX-only confirmation, futu_refresh_inbox, nav_receipt_outbox, operation_receipt_outbox
+    #    - mino_operation_state.sqlite3: FX-only confirmation, futu_refresh_inbox, nav_receipt_outbox, operation_receipt_outbox
     op_store = OperationStateStore(op_path, data_dir=data_dir)
     op_store.record_fx_confirmation(
         confirmation_id="fx-t1-added",
@@ -1494,7 +1494,7 @@ def test_phase4_diff_baseline_covers_all_three_dbs_and_rejects_tampered_recovery
     assert eff_tables["cash_flow_effect_receipts"]["added_count"] == 1
     assert eff_tables["cash_flow_effect_events"]["added_count"] >= 1
 
-    op_tables = t1_diff["databases"]["pm_operation_state.sqlite3"]["row_level_tables"]
+    op_tables = t1_diff["databases"]["mino_operation_state.sqlite3"]["row_level_tables"]
     assert op_tables["cash_flow_fx_confirmations"]["added_count"] == 1
     assert op_tables["cash_flow_fx_confirmations"]["added"][0]["pk"] == "fx-t1-added"
     assert op_tables["futu_refresh_inbox"]["added_count"] == 1
@@ -1524,7 +1524,7 @@ def test_cli_storage_subcommands_and_standalone_script_offline(
     capsys: pytest.CaptureFixture[str],
 ):
     from scripts import migrate_feishu_to_sqlite as standalone_cli
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     # Create a static export first via Python API (offline)
     tables = _build_clean_feishu_tables(include_pending_withdrawal=True)
@@ -1535,8 +1535,9 @@ def test_cli_storage_subcommands_and_standalone_script_offline(
         check_local_workflow=False,
     )
 
-    # 1. pm storage audit-feishu --from-export-dir --skip-workflow-audit --json
-    rc = pm_cli.main([
+    # 1. mino admin storage audit-feishu --from-export-dir --skip-workflow-audit --json
+    rc = mino_cli.main([
+        "admin",
         "storage",
         "audit-feishu",
         "--from-export-dir",
@@ -1545,7 +1546,7 @@ def test_cli_storage_subcommands_and_standalone_script_offline(
         "--json",
     ])
     assert rc == 0
-    out = json.loads(capsys.readouterr().out)
+    out = json.loads(capsys.readouterr().out)["data"]
     assert out["ok"] is True
 
     # 2. standalone script import-feishu --apply --confirm (with clean data_dir, no workflow bypass)
@@ -1569,8 +1570,9 @@ def test_cli_storage_subcommands_and_standalone_script_offline(
     assert out_imp["applied"] is True
     assert staged_db.is_file()
 
-    # 3. pm storage parity-check --sqlite ... --from-export-dir ... (L1 static parity diagnostic)
-    rc_par = pm_cli.main([
+    # 3. mino admin storage parity-check --sqlite ... --from-export-dir ... (L1 static parity diagnostic)
+    rc_par = mino_cli.main([
+        "admin",
         "storage",
         "parity-check",
         "--sqlite",
@@ -1580,7 +1582,7 @@ def test_cli_storage_subcommands_and_standalone_script_offline(
         "--json",
     ])
     assert rc_par == 0
-    out_par = json.loads(capsys.readouterr().out)
+    out_par = json.loads(capsys.readouterr().out)["data"]
     assert out_par["ok"] is True
     assert out_par["l1"]["row_diff_count"] == 0
     assert out_par["mode"] == "l1_static_export_only"
@@ -1599,7 +1601,7 @@ def test_finding01_shadow_output_forbids_live_aliases_symlinks_and_existing_file
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     effects_path = data_dir / "cash_flow_effects.sqlite3"
-    op_path = data_dir / "pm_operation_state.sqlite3"
+    op_path = data_dir / "mino_operation_state.sqlite3"
     CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
     OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -1944,7 +1946,7 @@ def test_finding04_import_apply_cannot_skip_workflow_audit_including_both_clis(
 ):
     """Finding 04: --apply must never bypass unresolved workflow/compensation blockers on Python API or either CLI."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     data_dir = tmp_path / "dirty_data"
     data_dir.mkdir()
@@ -2013,7 +2015,8 @@ def test_finding04_import_apply_cannot_skip_workflow_audit_including_both_clis(
 
     # 3. Both CLIs reject --apply --confirm --skip-workflow-audit
     target_pm = tmp_path / "pm_bypass.sqlite3"
-    rc_pm = pm_cli.main([
+    rc_pm = mino_cli.main([
+        "admin",
         "storage",
         "import-feishu",
         "--target",
@@ -2030,7 +2033,7 @@ def test_finding04_import_apply_cannot_skip_workflow_audit_including_both_clis(
     assert rc_pm == 1
     out_pm = json.loads(capsys.readouterr().out)
     assert out_pm["success"] is False
-    assert out_pm["code"] == "WORKFLOW_AUDIT_REQUIRED"
+    assert out_pm["error"]["code"] == "WORKFLOW_AUDIT_REQUIRED"
     assert not target_pm.exists()
 
     target_standalone = tmp_path / "standalone_bypass.sqlite3"
@@ -2117,7 +2120,7 @@ def test_finding05_pending_withdrawal_shadow_hash_parity_first_scan_and_inherite
         data_dir = case_dir / "data"
         data_dir.mkdir(parents=True)
         effects_path = data_dir / "cash_flow_effects.sqlite3"
-        op_path = data_dir / "pm_operation_state.sqlite3"
+        op_path = data_dir / "mino_operation_state.sqlite3"
         CashFlowEffectStore.initialize(cutover_date="2026-01-01", db_path=effects_path, data_dir=data_dir)
         OperationStateStore(db_path=op_path, data_dir=data_dir)
 
@@ -2661,7 +2664,7 @@ def test_r02_missing_explicit_or_configured_effects_db_blocks_apply_on_api_and_b
 ):
     """R02: explicit nonexistent --effects-db or configured workflow DB must block apply (no bypass)."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     data_dir = tmp_path / "applying_only_data"
     data_dir.mkdir()
@@ -2727,7 +2730,8 @@ def test_r02_missing_explicit_or_configured_effects_db_blocks_apply_on_api_and_b
 
     # 3. Both CLIs reject --apply --confirm --effects-db <missing> with applying-only data_dir
     target_pm = tmp_path / "r02_pm.sqlite3"
-    rc_pm = pm_cli.main([
+    rc_pm = mino_cli.main([
+        "admin",
         "storage",
         "import-feishu",
         "--target",
@@ -2745,8 +2749,8 @@ def test_r02_missing_explicit_or_configured_effects_db_blocks_apply_on_api_and_b
     assert rc_pm == 1
     out_pm = json.loads(capsys.readouterr().out)
     assert out_pm["success"] is False
-    assert out_pm["code"] == "AUDIT_BLOCKED"
-    assert any(b["code"] == "MISSING_EFFECTS_DB" for b in out_pm["details"]["blockers"])
+    assert out_pm["error"]["code"] == "AUDIT_BLOCKED"
+    assert any(b["code"] == "MISSING_EFFECTS_DB" for b in out_pm["error"]["details"]["details"]["blockers"])
     assert not target_pm.exists()
 
     target_st = tmp_path / "r02_standalone.sqlite3"
@@ -2830,7 +2834,7 @@ def test_r02_explicit_stale_effects_copy_cannot_bypass_active_db_or_comp_log(
 ):
     """R02 remaining finding: explicit readable old --effects-db copy must never bypass active effects DB."""
     from scripts import migrate_feishu_to_sqlite as standalone_cli
-    from scripts import pm as pm_cli
+    from scripts import mino as mino_cli
 
     data_dir = tmp_path / "active_data"
     data_dir.mkdir()
@@ -2910,7 +2914,8 @@ def test_r02_explicit_stale_effects_copy_cannot_bypass_active_db_or_comp_log(
 
     # 3. Both CLIs block --apply --confirm with --effects-db previous.sqlite3 and create no staging file
     target_pm = tmp_path / "r02_stale_pm.sqlite3"
-    rc_pm = pm_cli.main([
+    rc_pm = mino_cli.main([
+        "admin",
         "storage",
         "import-feishu",
         "--target",
@@ -2928,8 +2933,8 @@ def test_r02_explicit_stale_effects_copy_cannot_bypass_active_db_or_comp_log(
     assert rc_pm == 1
     out_pm = json.loads(capsys.readouterr().out)
     assert out_pm["success"] is False
-    assert out_pm["code"] == "AUDIT_BLOCKED"
-    pm_codes = {b["code"] for b in out_pm["details"]["blockers"]}
+    assert out_pm["error"]["code"] == "AUDIT_BLOCKED"
+    pm_codes = {b["code"] for b in out_pm["error"]["details"]["details"]["blockers"]}
     assert "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" in pm_codes
     assert "EFFECTS_DB_CONFIG_CONFLICT" in pm_codes
     assert not target_pm.exists()
@@ -3053,8 +3058,11 @@ def test_r02_explicit_stale_effects_copy_cannot_bypass_active_db_or_comp_log(
     assert diag_rep["ok"] is True
     assert len(diag_rep["workflow_audit"]["audited_effects_db_paths"]) == 2
 
+    from scripts import mino as mino_cli
+
     target_dry = tmp_path / "r02_clean_dry.sqlite3"
-    rc_dry = pm_cli.main([
+    rc_dry = mino_cli.main([
+        "admin",
         "storage",
         "import-feishu",
         "--target",
@@ -3070,7 +3078,7 @@ def test_r02_explicit_stale_effects_copy_cannot_bypass_active_db_or_comp_log(
         "--json",
     ])
     assert rc_dry == 0
-    out_dry = json.loads(capsys.readouterr().out)
+    out_dry = json.loads(capsys.readouterr().out)["data"]
     assert out_dry["dry_run"] is True
     assert not target_dry.exists()
 
@@ -3095,9 +3103,9 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
         env = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("PM_", "PORTFOLIO_", "FEISHU_", "FUTU_"))
+            if not k.startswith(("MINO_", "PM_", "PORTFOLIO_", "FEISHU_", "FUTU_"))
         }
-        env["PORTFOLIO_CONFIG_FILE"] = str(empty_cfg)
+        env["MINO_CONFIG_FILE"] = str(empty_cfg)
         env["PYTHONPATH"] = str(repo_root)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.update(env_overrides)
@@ -3160,16 +3168,16 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
             (
                 "configured",
                 {
-                    "PM_DATA_DIR": str(data_dir),
-                    "PM_CASH_FLOW_EFFECTS_DB_PATH": str(active_db),
-                    "PM_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
+                    "MINO_DATA_DIR": str(data_dir),
+                    "MINO_CASH_FLOW_EFFECTS_DB_PATH": str(active_db),
+                    "MINO_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
                 },
             ),
             (
                 "default_layout",
                 {
-                    "PM_DATA_DIR": str(data_dir),
-                    "PM_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
+                    "MINO_DATA_DIR": str(data_dir),
+                    "MINO_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
                 },
             ),
         ]
@@ -3178,7 +3186,8 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
             # 1. audit-feishu must audit the active canonical DB first and detect WAL applying
             audit_proc = _run_cli(
                 [
-                    "scripts/pm.py",
+                    "scripts/mino.py",
+                    "admin",
                     "storage",
                     "audit-feishu",
                     "--from-export-dir",
@@ -3192,7 +3201,7 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
                 env_overrides=env_overrides,
             )
             assert audit_proc.returncode == 1, f"{label} audit stderr={audit_proc.stderr}"
-            audit_out = json.loads(audit_proc.stdout)
+            audit_out = json.loads(audit_proc.stdout)["error"]["details"]
             assert audit_out["ok"] is False
             audited_paths = audit_out["workflow_audit"]["audited_effects_db_paths"]
             assert len(audited_paths) >= 2
@@ -3201,11 +3210,12 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
             audit_codes = {b["code"] for b in audit_out["blockers"]}
             assert "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" in audit_codes
 
-            # 2. pm storage import-feishu --apply --confirm --effects-db <hardlink> -> blocked, no target
+            # 2. mino admin storage import-feishu --apply --confirm --effects-db <hardlink> -> blocked, no target
             target_pm = tmp_path / f"r02_hardlink_pm_{label}.sqlite3"
             pm_proc = _run_cli(
                 [
-                    "scripts/pm.py",
+                    "scripts/mino.py",
+                    "admin",
                     "storage",
                     "import-feishu",
                     "--target",
@@ -3223,9 +3233,10 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
                 env_overrides=env_overrides,
             )
             assert pm_proc.returncode == 1, f"{label} pm stderr={pm_proc.stderr}"
-            pm_out = json.loads(pm_proc.stdout)
-            assert pm_out["success"] is False
-            assert pm_out["code"] == "AUDIT_BLOCKED"
+            pm_env = json.loads(pm_proc.stdout)
+            assert pm_env["success"] is False
+            assert pm_env["error"]["code"] == "AUDIT_BLOCKED"
+            pm_out = pm_env["error"]["details"]
             pm_codes = {b["code"] for b in pm_out["details"]["blockers"]}
             assert "EFFECTS_DB_CONFIG_CONFLICT" in pm_codes
             assert "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" in pm_codes
@@ -3278,14 +3289,15 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
     os.link(clean_active, clean_hardlink)
 
     clean_env = {
-        "PM_DATA_DIR": str(clean_dir),
-        "PM_CASH_FLOW_EFFECTS_DB_PATH": str(clean_active),
-        "PM_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
+        "MINO_DATA_DIR": str(clean_dir),
+        "MINO_CASH_FLOW_EFFECTS_DB_PATH": str(clean_active),
+        "MINO_CASH_FLOW_EFFECTS_CUTOVER_DATE": "2026-01-01",
     }
 
     sym_audit = _run_cli(
         [
-            "scripts/pm.py",
+            "scripts/mino.py",
+            "admin",
             "storage",
             "audit-feishu",
             "--from-export-dir",
@@ -3299,7 +3311,7 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
         env_overrides=clean_env,
     )
     assert sym_audit.returncode == 0, f"symlink audit stderr={sym_audit.stderr}"
-    sym_audit_out = json.loads(sym_audit.stdout)
+    sym_audit_out = json.loads(sym_audit.stdout)["data"]
     assert sym_audit_out["ok"] is True
     assert [Path(p).resolve() for p in sym_audit_out["workflow_audit"]["audited_effects_db_paths"]] == [
         clean_active.resolve()
@@ -3308,7 +3320,8 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
     target_sym_pm = tmp_path / "r02_clean_symlink_pm.sqlite3"
     sym_pm = _run_cli(
         [
-            "scripts/pm.py",
+            "scripts/mino.py",
+            "admin",
             "storage",
             "import-feishu",
             "--target",
@@ -3326,7 +3339,7 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
         env_overrides=clean_env,
     )
     assert sym_pm.returncode == 0, f"symlink pm stderr={sym_pm.stderr}"
-    assert json.loads(sym_pm.stdout)["applied"] is True
+    assert json.loads(sym_pm.stdout)["data"]["applied"] is True
     assert target_sym_pm.is_file()
 
     target_sym_st = tmp_path / "r02_clean_symlink_standalone.sqlite3"
@@ -3355,7 +3368,8 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
     target_clean_hard = tmp_path / "r02_clean_hardlink_pm.sqlite3"
     hard_pm = _run_cli(
         [
-            "scripts/pm.py",
+            "scripts/mino.py",
+            "admin",
             "storage",
             "import-feishu",
             "--target",
@@ -3373,9 +3387,10 @@ def test_r02_hardlink_with_stale_wal_shm_cannot_bypass_active_db_in_subprocesses
         env_overrides=clean_env,
     )
     assert hard_pm.returncode == 1, f"clean hardlink pm stderr={hard_pm.stderr}"
-    hard_pm_out = json.loads(hard_pm.stdout)
-    assert hard_pm_out["success"] is False
-    assert hard_pm_out["code"] == "AUDIT_BLOCKED"
+    hard_pm_env = json.loads(hard_pm.stdout)
+    assert hard_pm_env["success"] is False
+    assert hard_pm_env["error"]["code"] == "AUDIT_BLOCKED"
+    hard_pm_out = hard_pm_env["error"]["details"]
     assert any(b["code"] == "EFFECTS_DB_CONFIG_CONFLICT" for b in hard_pm_out["details"]["blockers"])
     assert not target_clean_hard.exists()
 
@@ -3731,7 +3746,7 @@ def test_migration_preserves_timestamp_type_and_shadow_source_hash(tmp_path, tim
     data_dir = tmp_path / 'data'
     data_dir.mkdir()
     effects = data_dir / 'cash_flow_effects.sqlite3'
-    operation = data_dir / 'pm_operation_state.sqlite3'
+    operation = data_dir / 'mino_operation_state.sqlite3'
     CashFlowEffectStore.initialize(cutover_date='2026-01-01', db_path=effects, data_dir=data_dir)
     OperationStateStore(db_path=operation, data_dir=data_dir)
     target = tmp_path / 'staging.sqlite3'

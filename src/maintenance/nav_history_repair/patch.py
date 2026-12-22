@@ -11,14 +11,14 @@ Design goals
 
 Typical usage
   ./.venv/bin/python scripts/nav_history_repair.py patch \
-    --account lx \
-    --patch-file audit/rebuild_strong_consistency_lx.json \
+    --account demo \
+    --patch-file audit/rebuild_strong_consistency_demo.json \
     --mode strong-consistency-gap \
     --dry-run
 
   ./.venv/bin/python scripts/nav_history_repair.py patch \
-    --account lx \
-    --patch-file audit/rebuild_strong_consistency_lx.json \
+    --account demo \
+    --patch-file audit/rebuild_strong_consistency_demo.json \
     --mode strong-consistency-gap \
     --apply
 

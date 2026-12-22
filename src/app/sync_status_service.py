@@ -118,7 +118,7 @@ class SyncStatusService:
         self.backup_root = (
             Path(backup_root).expanduser()
             if backup_root is not None
-            else (config.get_data_dir() / "backups")
+            else (config.peek_data_dir() / "backups")
         )
         self.now_utc_factory = now_utc_factory or (lambda: datetime.now(UTC))
         self._explicit_futu_profiles = (
@@ -265,8 +265,30 @@ class SyncStatusService:
         gaps: list[dict[str, Any]] = []
         raw_flows = self.storage.get_raw_cash_flows(account=account_id)
         for raw in raw_flows:
+            raw_ccy = str(raw.raw_fields.get("currency") or "").strip().upper()
             completed, _ = CompletedCashFlowFacts.validate(raw)
             if completed is None:
+                if raw_ccy and raw_ccy != "CNY" and (
+                    raw.raw_fields.get("exchange_rate") in (None, "")
+                    or raw.raw_fields.get("cny_amount") in (None, "")
+                ):
+                    raw_flow_date = raw.raw_fields.get("flow_date")
+                    flow_date_text = (
+                        raw_flow_date.isoformat()
+                        if hasattr(raw_flow_date, "isoformat")
+                        else str(raw_flow_date or "")
+                    )
+                    gaps.append({
+                        "code": "FX_RATE_PENDING",
+                        "severity": "blocker",
+                        "message": f"foreign cash_flow {raw.record_id} ({raw_ccy}) historical FX rate is pending backfill",
+                        "details": {
+                            "record_id": raw.record_id,
+                            "flow_date": flow_date_text,
+                            "currency": raw_ccy,
+                            "reason_code": "fx_rate_pending",
+                        },
+                    })
                 continue
             if completed.currency == "CNY":
                 continue

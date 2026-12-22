@@ -33,10 +33,12 @@ from .storage import SqliteStorage
 
 
 MANIFEST_VERSION = "pm.consistent_recovery.v1"
+OPERATION_STATE_DB_NAME = "mino_operation_state.sqlite3"
+LEGACY_OPERATION_STATE_DB_NAME = "pm_operation_state.sqlite3"
 REQUIRED_RECOVERY_DBS = (
     "portfolio.sqlite3",
     "cash_flow_effects.sqlite3",
-    "pm_operation_state.sqlite3",
+    OPERATION_STATE_DB_NAME,
 )
 KNOWN_EFFECT_KINDS = frozenset({
     "cash_flow",
@@ -331,6 +333,17 @@ def _scan_external_mmf_dir() -> dict[str, Any]:
     return {"configured": True, "dir": str(mmf_dir), "files": files}
 
 
+def _resolve_bundle_operation_db(bundle_dir: Path) -> Path:
+    """Resolve operation-state DB inside a recovery bundle (canonical Mino or legacy PM name)."""
+    canonical = bundle_dir / OPERATION_STATE_DB_NAME
+    if canonical.is_file():
+        return canonical
+    legacy = bundle_dir / LEGACY_OPERATION_STATE_DB_NAME
+    if legacy.is_file():
+        return legacy
+    return canonical
+
+
 def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
     """Independently verify all 3 SQLite DBs, effect chains, and evidence files read-only."""
     from src.app.cash_flow_effect_store import (
@@ -341,7 +354,8 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
 
     portfolio_path = bundle_dir / "portfolio.sqlite3"
     effects_path = bundle_dir / "cash_flow_effects.sqlite3"
-    operation_path = bundle_dir / "pm_operation_state.sqlite3"
+    operation_path = _resolve_bundle_operation_db(bundle_dir)
+    operation_label = operation_path.name
 
     for required_path in (portfolio_path, effects_path, operation_path):
         if not required_path.is_file():
@@ -362,12 +376,12 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
         )
         raise RecoveryVerificationError(msg, code=code) from exc
 
-    # 2. Verify pm_operation_state.sqlite3 via its schema owner and extract receipt valuation_refs
+    # 2. Verify operation state DB via its schema owner and extract receipt valuation_refs
     op_conn = _open_readonly(operation_path)
     try:
-        _verify_sqlite_pragmas(op_conn, "pm_operation_state.sqlite3")
+        _verify_sqlite_pragmas(op_conn, operation_label)
         try:
-            verify_operation_state_schema_readonly(op_conn, label="pm_operation_state.sqlite3")
+            verify_operation_state_schema_readonly(op_conn, label=operation_label)
         except Exception as exc:
             raise RecoveryVerificationError(
                 str(exc),
@@ -378,7 +392,7 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
         raise
     except sqlite3.DatabaseError as exc:
         raise RecoveryVerificationError(
-            f"pm_operation_state.sqlite3 verification failed: {exc}",
+            f"{operation_label} verification failed: {exc}",
             code="INTEGRITY_CHECK_FAILED",
         ) from exc
     finally:
@@ -1234,11 +1248,21 @@ def backup_consistent_recovery(
         Path(operation_db_path).expanduser().resolve()
         if operation_db_path is not None
         else (
-            resolved_data_dir / "pm_operation_state.sqlite3"
+            resolved_data_dir / OPERATION_STATE_DB_NAME
             if data_dir is not None
             else OperationStateStore.resolve_db_path().resolve()
         )
     )
+    if (
+        operation_db_path is None
+        and not operation_src.exists()
+        and (resolved_data_dir / LEGACY_OPERATION_STATE_DB_NAME).exists()
+    ):
+        raise RecoveryVerificationError(
+            f"found legacy {LEGACY_OPERATION_STATE_DB_NAME} without {OPERATION_STATE_DB_NAME} in "
+            f"{resolved_data_dir}; run `mino admin migrate-legacy --preview` before backing up",
+            code="LEGACY_MIGRATION_REQUIRED",
+        )
 
     api_quiesce_ctx = (
         _online_api_quiesce_barrier(
@@ -1270,7 +1294,7 @@ def backup_consistent_recovery(
                 for src_db, dst_name in (
                     (portfolio_src, "portfolio.sqlite3"),
                     (effects_src, "cash_flow_effects.sqlite3"),
-                    (operation_src, "pm_operation_state.sqlite3"),
+                    (operation_src, OPERATION_STATE_DB_NAME),
                 ):
                     _assert_online_lease()
                     _sqlite_backup_file(src_db, stage_dir / dst_name)
@@ -1425,12 +1449,24 @@ def _validate_manifest_and_files(
             "manifest.json files section is invalid",
             code="MANIFEST_TAMPERED",
         )
-    for req_db in REQUIRED_RECOVERY_DBS:
+    for req_db in ("portfolio.sqlite3", "cash_flow_effects.sqlite3"):
         if req_db not in files_spec:
             raise RecoveryVerificationError(
                 f"manifest.json omits required database: {req_db}",
                 code="MISSING_RECOVERY_ARTIFACT",
             )
+    has_mino_op = OPERATION_STATE_DB_NAME in files_spec
+    has_legacy_op = LEGACY_OPERATION_STATE_DB_NAME in files_spec
+    if not has_mino_op and not has_legacy_op:
+        raise RecoveryVerificationError(
+            f"manifest.json omits required database: {OPERATION_STATE_DB_NAME}",
+            code="MISSING_RECOVERY_ARTIFACT",
+        )
+    if has_mino_op and has_legacy_op:
+        raise RecoveryVerificationError(
+            f"manifest.json contains both {OPERATION_STATE_DB_NAME} and legacy {LEGACY_OPERATION_STATE_DB_NAME}",
+            code="MANIFEST_TAMPERED",
+        )
 
     # Strictly validate external_mmf_funding section (cannot be deleted to bypass check).
     if "external_mmf_funding" not in manifest or not isinstance(
@@ -1665,7 +1701,12 @@ def restore_consistent_recovery(
     copied: list[str] = []
     for rel_path, entry in sorted(files_spec.items()):
         src_file = source_dir / rel_path
-        dst_file = target_dir / rel_path
+        target_rel = (
+            OPERATION_STATE_DB_NAME
+            if rel_path == LEGACY_OPERATION_STATE_DB_NAME
+            else rel_path
+        )
+        dst_file = target_dir / target_rel
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, dst_file)
         if dst_file.suffix == ".sqlite3":
@@ -1678,9 +1719,9 @@ def restore_consistent_recovery(
                 f"post-copy verification failed for {rel_path}",
                 code="MANIFEST_TAMPERED",
             )
-        copied.append(rel_path)
+        copied.append(target_rel)
 
-    # Clear stale quality status artifact so operator runs `pm quality refresh`.
+    # Clear stale quality status artifact so operator runs `mino admin job quality-refresh`.
     stale_quality = target_dir / "quality" / "status.v1.json"
     stale_quality.unlink(missing_ok=True)
 
@@ -1695,7 +1736,7 @@ def restore_consistent_recovery(
         "verification": verification,
         "applied": True,
         "quality_status_cleared": True,
-        "next_step": "pm quality refresh",
+        "next_step": "mino admin job quality-refresh",
     }
 
 
@@ -1800,24 +1841,25 @@ def _verify_empty_cold_start_retry(
         )
 
     # Verify operation state DB schema and emptiness.
+    op_label = operation_path.name
     op_conn = _open_readonly(operation_path)
     try:
-        _verify_sqlite_pragmas(op_conn, "pm_operation_state.sqlite3")
+        _verify_sqlite_pragmas(op_conn, op_label)
         try:
             verify_operation_state_schema_readonly(
                 op_conn,
-                label="pm_operation_state.sqlite3",
+                label=op_label,
             )
         except Exception as exc:
             raise RecoveryVerificationError(
-                f"existing pm_operation_state.sqlite3 schema invalid: {exc}",
+                f"existing {op_label} schema invalid: {exc}",
                 code="STORAGE_ALREADY_INITIALIZED",
             ) from exc
     except RecoveryVerificationError:
         raise
     except sqlite3.DatabaseError as exc:
         raise RecoveryVerificationError(
-            f"existing pm_operation_state.sqlite3 is invalid: {exc}",
+            f"existing {op_label} is invalid: {exc}",
             code="STORAGE_ALREADY_INITIALIZED",
         ) from exc
     finally:
@@ -1827,13 +1869,13 @@ def _verify_empty_cold_start_retry(
         op_counts = _count_rows_in_tables(operation_path, OPERATION_DATA_TABLES)
     except sqlite3.DatabaseError as exc:
         raise RecoveryVerificationError(
-            f"existing pm_operation_state.sqlite3 row-count check failed during init retry: {exc}",
+            f"existing {op_label} row-count check failed during init retry: {exc}",
             code="STORAGE_ALREADY_INITIALIZED",
         ) from exc
     non_empty_op = {k: v for k, v in op_counts.items() if v > 0}
     if non_empty_op:
         raise RecoveryVerificationError(
-            f"cannot run cold-start init on non-empty pm_operation_state.sqlite3: {non_empty_op}",
+            f"cannot run cold-start init on non-empty {op_label}: {non_empty_op}",
             code="STORAGE_ALREADY_INITIALIZED",
         )
 
@@ -1902,11 +1944,21 @@ def init_sqlite_storage(
         Path(operation_db_path).expanduser().resolve()
         if operation_db_path is not None
         else (
-            resolved_data_dir / "pm_operation_state.sqlite3"
+            resolved_data_dir / OPERATION_STATE_DB_NAME
             if data_dir is not None
             else OperationStateStore.resolve_db_path().resolve()
         )
     )
+    if (
+        operation_db_path is None
+        and not operation_path.exists()
+        and (resolved_data_dir / LEGACY_OPERATION_STATE_DB_NAME).exists()
+    ):
+        raise RecoveryVerificationError(
+            f"found legacy {LEGACY_OPERATION_STATE_DB_NAME} without {OPERATION_STATE_DB_NAME} in "
+            f"{resolved_data_dir}; run `mino admin migrate-legacy --preview` instead of cold-start init",
+            code="LEGACY_MIGRATION_REQUIRED",
+        )
 
     plan = {
         "backend": "sqlite",

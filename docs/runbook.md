@@ -1,7 +1,7 @@
 # Runbook
 
 This runbook is for local or Linux-instance operations. Production writes should
-go through `./pm` or the local service, not ad hoc Python calls.
+go through `./mino` or the local service, not ad hoc Python calls.
 
 ## NAV receipt layout
 
@@ -18,20 +18,20 @@ holdings audit digests are retained.
 ## Preflight
 
 ```bash
-./pm config inspect --json
-./pm config doctor --json
-./pm nav duplicates --json
+./mino admin config inspect --json
+./mino admin config doctor --json
+./mino admin job nav-duplicates --json
 python scripts/migrate_schema.py check-live
 ```
 
 If full Futu holdings sync is enabled:
 
 ```bash
-./pm config doctor --require-futu --json
-./pm futu sync --account lx --json
+./mino admin config doctor --require-futu --json
+./mino admin audit futu sync --account demo --json
 ```
 
-`pm futu sync` is dry-run by default. It projects Futu `cn_cash/us_cash/hk_cash`
+`mino admin audit futu sync` is dry-run by default. It projects Futu `cn_cash/us_cash/hk_cash`
 into the account's `CNY-CASH` holding with evidenced FX and synchronizes the
 separate MMF holding, stock/ETF and long/short option positions. Run it
 independently before `daily-job` so the account is reconciled even when NAV
@@ -41,13 +41,13 @@ A real write sends a success/failure receipt from the configured Feishu
 “刘看山” app. Dry-runs do not send. Check `receipt.status` in JSON output;
 notification failure does not replace the holdings sync result. Required
 configuration: `feishu.agent.app_id`, `feishu.agent.open_id`, and the
-`pm-feishu-agent-app-secret` systemd credential. This same Agent identity owns
+`mino-feishu-agent-app-secret` systemd credential. This same Agent identity owns
 all Base reads/writes. The Listener identity is limited to holdings/cash-flow
 event ingress and is never used for receipts. Legacy `feishu.bitable.*`,
 `feishu.conversation.*`, `feishu.receipt.*`, and `OM_FEISHU_BOT_*` names are
 migration evidence only; production secure mode rejects plaintext Secret
 fallback.
-Run `systemctl start portfolio-feishu-preflight.service` before enabling jobs.
+Run `systemctl start mino-feishu-preflight.service` before enabling jobs.
 
 Failed Futu sync receipts preserve completed cash writeback and mark subsequent
 stages that never started as `not_run` (未执行). An unknown cash mode or missing
@@ -115,8 +115,8 @@ For a failed scheduled sync, inspect a bounded time window across the daily
 job, API and listener, e.g. (replace times with the incident's local times):
 
 ```bash
-journalctl -u portfolio-nav-daily.service -u portfolio-management-api.service \
-  -u portfolio-holdings-event-listener.service \
+journalctl -u mino-nav-daily.service -u mino-api.service \
+  -u mino-holdings-event-listener.service \
   --since '2026-11-25 08:09:30' --until '2026-11-25 08:11:00' --no-pager
 ```
 
@@ -158,26 +158,26 @@ delivery is not guaranteed.
 ## Read-Only Checks
 
 ```bash
-./pm accounts --json
-./pm holdings --account lx --json
-./pm cash --account lx --json
-./pm nav --account lx --json
-./pm positions distribution --account lx --json
-./pm report daily --preview --account lx --json
+./mino account list --json
+./mino holding list --account demo --json
+./mino cash balance --account demo --json
+./mino performance nav --account demo --json
+./mino valuation allocation --account demo --group-by asset_type --json
+./mino admin job report daily --preview --account demo --json
 ```
 
-`pm report` is preview-only. Formal daily report generation uses
+`mino admin job report` is preview-only. Formal daily report generation uses
 `scripts/publish_daily_report.py`.
 
 ## Manual NAV Writes
 
-Manual `pm nav record` and `pm daily` writes refuse same-day replacement by
+Manual `mino admin job nav-record` and `mino admin job daily` writes refuse same-day replacement by
 default. Use `--overwrite` only for a deliberate operator correction:
 
 ```bash
-./pm nav record --account lx --write --confirm --json
-./pm daily --account lx --write --confirm --json
-./pm nav record --account lx --write --confirm --overwrite --json
+./mino admin job nav-record --account demo --write --confirm --json
+./mino admin job daily --account demo --write --confirm --json
+./mino admin job nav-record --account demo --write --confirm --overwrite --json
 ```
 
 ## Daily NAV Job
@@ -185,22 +185,22 @@ default. Use `--overwrite` only for a deliberate operator correction:
 Dry-run:
 
 ```bash
-./pm daily-job --json
-./pm daily-job --accounts lx,alice --json
+./mino admin job daily-job --json
+./mino admin job daily-job --accounts acct-a,acct-b --json
 ```
 
 Write:
 
 ```bash
-./pm daily-job --accounts lx,alice --write --confirm --json
-./pm futu sync --account lx --write --confirm --json
-./pm daily-job --account lx --write --confirm --json
+./mino admin job daily-job --accounts acct-a,acct-b --write --confirm --json
+./mino admin audit futu sync --account acct-a --write --confirm --json
+./mino admin job daily-job --account acct-a --write --confirm --json
 ```
 
 Manual date:
 
 ```bash
-./pm daily-job --accounts lx,alice --nav-date 2026-05-22 --write --confirm --json
+./mino admin job daily-job --accounts acct-a,acct-b --nav-date 2026-05-22 --write --confirm --json
 ```
 
 Rules:
@@ -218,11 +218,11 @@ Rules:
 
 ```bash
 # Default: NAV dry-run, but HTML artifacts are still written.
-python scripts/publish_daily_report.py --account lx
-python scripts/publish_daily_report.py --account lx --run-id manual-YYYYMMDD
+python scripts/publish_daily_report.py --account demo
+python scripts/publish_daily_report.py --account demo --run-id manual-YYYYMMDD
 
 # Explicit NAV persistence; same-day overwrite remains disabled.
-python scripts/publish_daily_report.py --account lx --write-nav --confirm
+python scripts/publish_daily_report.py --account demo --write-nav --confirm
 ```
 
 Service controls:
@@ -254,7 +254,7 @@ Use `--require-service` on CLI commands when you want service outage to fail
 instead of falling back:
 
 ```bash
-./pm daily-job --require-service --json
+./mino admin job daily-job --require-service --json
 ```
 
 ## Compensation Recovery
@@ -262,8 +262,8 @@ instead of falling back:
 List unresolved partial writes before retrying anything:
 
 ```bash
-./pm compensation list --json
-./pm compensation list --include-resolved --json
+./mino admin audit compensation list --json
+./mino admin audit compensation list --include-resolved --json
 ```
 
 Inspect `task_id`, `status`, `supported`, `target_count`, `error_type`, and `target_outcomes`. A `state_conflict` means the current holding or NAV details match neither the recorded before state nor the intended target; investigate the live state instead of forcing an overwrite.
@@ -271,7 +271,7 @@ Inspect `task_id`, `status`, `supported`, `target_count`, `error_type`, and `tar
 Retry one supported task explicitly:
 
 ```bash
-./pm compensation retry --task-id repair_... --confirm --json
+./mino admin audit compensation retry --task-id repair_... --confirm --json
 ```
 
 Retries use target-level compare-and-set semantics and can resume `PENDING`, `FAILED`, or orphaned `RUNNING` tasks. Do not manually replay legacy delta payloads (`supported=false`); repair those from the authoritative ledger and current holdings with a separately reviewed procedure.
@@ -282,7 +282,7 @@ Always preview a patch before applying it:
 
 ```bash
 python scripts/nav_history_repair.py patch \
-  --account lx \
+  --account demo \
   --patch-file audit/nav_patch.json \
   --dry-run
 ```
@@ -291,12 +291,12 @@ python scripts/nav_history_repair.py patch \
 
 ```bash
 python scripts/nav_history_repair.py patch \
-  --account lx \
+  --account demo \
   --patch-file audit/nav_patch.json \
   --apply
 ```
 
-Apply writes an append-only journal under `${PM_DATA_DIR}/nav_repair/`. Inspect the returned `status`, `applied`, `failed`, `pending`, and `journal_path`; do not treat a non-zero exit as a full rollback. For `partial`, run the exact returned `resume_command` after fixing the underlying error, or use `rollback_command` to restore recorded original target fields in reverse order. Resume rejects a changed patch plan digest, and both resume and rollback fail closed when the current live row matches neither the recorded original nor target state.
+Apply writes an append-only journal under `${MINO_DATA_DIR}/nav_repair/`. Inspect the returned `status`, `applied`, `failed`, `pending`, and `journal_path`; do not treat a non-zero exit as a full rollback. For `partial`, run the exact returned `resume_command` after fixing the underlying error, or use `rollback_command` to restore recorded original target fields in reverse order. Resume rejects a changed patch plan digest, and both resume and rollback fail closed when the current live row matches neither the recorded original nor target state.
 
 ## Cash Flow Reconcile & `applying` Recovery
 
@@ -304,8 +304,8 @@ Manual `cash_flow` rows may omit generated fields, but daily NAV writes will
 block until generated fields are reconciled.
 
 ```bash
-./pm cash-flow reconcile --account lx --json
-./pm cash-flow reconcile --account lx --apply --confirm --json
+./mino admin audit cash-flow reconcile --account demo --json
+./mino admin audit cash-flow reconcile --account demo --apply --confirm --json
 ```
 
 ### SQLite Backend: Deterministic Receipt Recovery (`applying`)
@@ -316,10 +316,10 @@ updates. If a confirm crashes mid-flight and leaves `state=applying`:
 
 ```bash
 # Dry-run default: strictly read-only across all three resolution branches
-./pm cash-flow effects recover --effect-id <EFFECT_ID> --json
+./mino admin audit cash-flow effects recover --effect-id <EFFECT_ID> --json
 
 # Apply deterministic transition (finalize_applied / reset_stale_repreview / compensation_required)
-./pm cash-flow effects recover --effect-id <EFFECT_ID> --apply --confirm --json
+./mino admin audit cash-flow effects recover --effect-id <EFFECT_ID> --apply --confirm --json
 ```
 
 Non-`cash_flow` effects and legacy Feishu `applying` records without SQLite
@@ -331,13 +331,13 @@ Before migrating from Feishu to SQLite, resolve any legacy Feishu `applying`
 effect on the Feishu backend using per-target live readback + digest binding:
 
 ```bash
-./pm cash-flow effects resolve-legacy-applying \
+./mino admin audit cash-flow effects resolve-legacy-applying \
   --effect-id <EFFECT_ID> \
   --decision <mark_applied|mark_stale|mark_compensation_pending> \
   --reason "<audit reason>" \
   --dry-run --json
 
-./pm cash-flow effects resolve-legacy-applying \
+./mino admin audit cash-flow effects resolve-legacy-applying \
   --effect-id <EFFECT_ID> \
   --decision <mark_applied|mark_stale|mark_compensation_pending> \
   --observed-snapshot-digest <SHA256> \
@@ -347,15 +347,15 @@ effect on the Feishu backend using per-target live readback + digest binding:
 
 ## SQLite Storage Backup, Export & Empty-Directory Restore
 
-Interactive `./pm` invocations do **not** inherit systemd `EnvironmentFile=` or
+Interactive `./mino` invocations do **not** inherit systemd `EnvironmentFile=` or
 macOS LaunchAgent variables. Before running any storage command below in a fresh
 shell, explicitly export the target deployment's non-secret config, data, and
 reports paths:
 
 ```bash
-export PORTFOLIO_CONFIG_FILE="/etc/portfolio-management/config.yaml"   # or "$HOME/.portfolio-management/config.yaml" on macOS
-export PM_DATA_DIR="/var/lib/portfolio-management/.data"               # or "$HOME/.portfolio-management/.data" on macOS
-export PM_REPORTS_DIR="/var/lib/portfolio-management/reports"          # or "$HOME/.portfolio-management/reports" on macOS
+export MINO_CONFIG_FILE="/etc/mino/config.yaml"   # or "$HOME/.mino/config.yaml" on macOS
+export MINO_DATA_DIR="/var/lib/mino/data"               # or "$HOME/.mino/data" on macOS
+export MINO_REPORTS_DIR="/var/lib/mino/reports"          # or "$HOME/.mino/reports" on macOS
 ```
 
 Keep the three storage operations strictly separate:
@@ -363,15 +363,15 @@ Keep the three storage operations strictly separate:
 1. **Cold-start empty initialization**:
 
 ```bash
-./pm storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm --json
-./pm config doctor --json
+./mino admin storage init --backend sqlite --cutover-date YYYY-MM-DD --confirm --json
+./mino admin config doctor --json
 ```
 
 2. **Read-only business DB export** (read-only analysis or new-host cold import
    only; **never** overwrite a live runtime directory with it):
 
 ```bash
-./pm storage export-readonly --out /tmp/portfolio-readonly.sqlite3 --json
+./mino admin storage export-readonly --out /tmp/portfolio-readonly.sqlite3 --json
 ```
 
 3. **Consistent recovery set backup** (the **only** supported artifact for
@@ -379,13 +379,13 @@ Keep the three storage operations strictly separate:
 
 ```bash
 # Maintenance window (services & timers stopped):
-./pm storage backup --mode consistent-recovery \
-  --out "${PM_DATA_DIR}/backups/consistent-recovery-<ts>" \
+./mino admin storage backup --mode consistent-recovery \
+  --out "${MINO_DATA_DIR}/backups/consistent-recovery-<ts>" \
   --quiesce-mode maintenance --timeout 30 --json
 
 # Online mode (requires service.backup_quiesce.enabled=true & running local API):
-./pm storage backup --mode consistent-recovery \
-  --out "${PM_DATA_DIR}/backups/consistent-recovery-<ts>" \
+./mino admin storage backup --mode consistent-recovery \
+  --out "${MINO_DATA_DIR}/backups/consistent-recovery-<ts>" \
   --quiesce-mode online --timeout 30 --json
 ```
 
@@ -394,22 +394,22 @@ Keep the three storage operations strictly separate:
    `applying` rows, or external `FUTU_MMF_FUNDING_DIR` mismatch):
 
 ```bash
-./pm storage restore \
+./mino admin storage restore \
   --from <recovery_dir> \
-  --target-data-dir "${PM_DATA_DIR}" \
+  --target-data-dir "${MINO_DATA_DIR}" \
   --expected-manifest-sha256 <MANIFEST_SHA256> \
   --verify-only --json
 
-./pm storage restore \
+./mino admin storage restore \
   --from <recovery_dir> \
-  --target-data-dir "${PM_DATA_DIR}" \
+  --target-data-dir "${MINO_DATA_DIR}" \
   --expected-manifest-sha256 <MANIFEST_SHA256> \
   --apply --confirm --json
 
-# Confirm PORTFOLIO_CONFIG_FILE and PM_DATA_DIR point at the restored directory,
+# Confirm MINO_CONFIG_FILE and MINO_DATA_DIR point at the restored directory,
 # then regenerate quality/status.v1.json before enabling consumers:
-./pm config doctor --json
-./pm quality refresh --json
+./mino admin config doctor --json
+./mino admin job quality-refresh --json
 ```
 
 5. **T1 incident recovery policy**: once cutover enters T1 (writes opened on
@@ -418,7 +418,7 @@ Keep the three storage operations strictly separate:
    schema-compatible Release tag (or apply a forward hotfix). For storage
    corruption, restore the latest verified `consistent-recovery` set into an
    empty directory and explicitly reconcile subsequent deltas. Use
-   `./pm storage diff-baseline --baseline <cutover_baseline.json> --json` for
+   `./mino admin storage diff-baseline --baseline <cutover_baseline.json> --json` for
    three-DB row-level audit troubleshooting only. See `docs/migrations.md`.
 
 ## Close Account NAV Point
@@ -441,11 +441,11 @@ Rules:
 
 ### Config Doctor Fails
 
-Check `PORTFOLIO_CONFIG_FILE`, then inspect the resolved values:
+Check `MINO_CONFIG_FILE`, then inspect the resolved values:
 
 ```bash
-echo "$PORTFOLIO_CONFIG_FILE"
-./pm config inspect --json
+echo "$MINO_CONFIG_FILE"
+./mino admin config inspect --json
 ```
 
 Required scheduled-job tables are holdings, nav_history, cash_flow, and
@@ -456,12 +456,12 @@ holdings_snapshot.
 Business dates use Beijing date semantics. `daily-job` auto-date means previous
 business day before the run date, not calendar yesterday.
 
-The installer creates a Monday-Saturday 08:10 Beijing morning timer that synchronizes lx/sy before one multi-account NAV job, plus a Monday-Friday 17:10 Futu-only timer. Saturday morning records Friday NAV; the evening timer never calls `daily-job`.
+The installer creates a Monday-Saturday 08:10 Beijing morning timer that synchronizes all accounts configured in `futu.profiles` (if any) before running one multi-account NAV job on `nav.accounts`, plus a Monday-Friday 17:10 Futu-only timer. Saturday morning records Friday NAV; the evening timer never calls `daily-job`.
 
 ### Prices Missing
 
 ```bash
-python scripts/diagnose_pricing.py --account lx --json
+python scripts/diagnose_pricing.py --account demo --json
 ```
 
 Check realtime/cache/stale/missing counts and provider errors. US quotes use
@@ -479,7 +479,7 @@ documentation and checks.
 ### Duplicate NAV Rows
 
 ```bash
-./pm nav duplicates --json
+./mino admin job nav-duplicates --json
 ```
 
 Repair duplicates before running the daily job.
@@ -491,7 +491,7 @@ python3 -m pytest tests -q
 python3 -m scripts.export_om_openapi --check
 python3 -m scripts.export_lynx_openapi --check
 git diff --check
-python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
+python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 ```
 
 ## Futu native-float adjacent cost exception

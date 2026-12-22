@@ -29,10 +29,35 @@ from src.configuration.feishu_credentials import (
 )
 from src.feishu.contracts import parse_table_ref
 
-# 项目根目录（config.yaml 所在目录）
+# 项目根目录与默认用户配置路径
 _PROJECT_ROOT = Path(__file__).parent.parent
-_CONFIG_FILE = _PROJECT_ROOT / "config.yaml"
-CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
+_DEFAULT_CONFIG_FILE_AT_IMPORT = Path.home() / ".mino" / "config.yaml"
+_CONFIG_FILE = _DEFAULT_CONFIG_FILE_AT_IMPORT
+CONFIG_FILE_ENV = "MINO_CONFIG_FILE"
+LEGACY_CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
+
+
+class ConfigEnvConflictError(ValueError):
+    """Raised when both canonical MINO_* and legacy PM_*/PORTFOLIO_* env vars conflict."""
+
+    code = "CONFLICTING_ENV_CONFIGURATION"
+
+    def __init__(self, *, key: str, canonical_env: str, legacy_env: str) -> None:
+        self.key = key
+        self.canonical_env = canonical_env
+        self.legacy_env = legacy_env
+        super().__init__(
+            f"{self.code}: {canonical_env} conflicts with legacy {legacy_env} for {key}"
+        )
+
+    def as_issue(self) -> dict[str, str]:
+        return {
+            "key": self.key,
+            "error": self.code,
+            "canonical_env": self.canonical_env,
+            "legacy_env": self.legacy_env,
+        }
+
 
 # 模块级缓存，避免重复读文件
 _cached_config: Optional[dict] = None
@@ -41,36 +66,37 @@ _TRUE_VALUES = {"1", "true", "yes", "y", "on"}
 _FALSE_VALUES = {"0", "false", "no", "n", "off"}
 
 ENV_MAP = {
-    "account": "PORTFOLIO_ACCOUNT",
-    "data.dir": "PM_DATA_DIR",
-    "storage.backend": "PM_STORAGE_BACKEND",
-    "storage.sqlite.path": "PM_SQLITE_DB_PATH",
-    "notifications.feishu.enabled": "PM_FEISHU_NOTIFICATIONS_ENABLED",
-    "cash_flow.effects.cutover_date": "PM_CASH_FLOW_EFFECTS_CUTOVER_DATE",
-    "cash_flow.effects.db_path": "PM_CASH_FLOW_EFFECTS_DB_PATH",
-    "service.host": "PORTFOLIO_SERVICE_HOST",
-    "service.port": "PORTFOLIO_SERVICE_PORT",
-    "service.url": "PORTFOLIO_SERVICE_URL",
-    "service.lynx_api.enabled": "PM_LYNX_API_ENABLED",
-    "service.lynx_api.bind_host": "PM_LYNX_API_BIND_HOST",
-    "service.lynx_api.bind_port": "PM_LYNX_API_BIND_PORT",
-    "service.lynx_api.allowed_cidrs": "PM_LYNX_API_ALLOWED_CIDRS",
-    "service.lynx_api.token": "PM_LYNX_API_TOKEN",
-    "service.lynx_api.secondary_token": "PM_LYNX_API_SECONDARY_TOKEN",
-    "service.lynx_api.read_token": "PM_LYNX_API_READ_TOKEN",
-    "service.lynx_api.read_secondary_token": "PM_LYNX_API_READ_SECONDARY_TOKEN",
-    "service.backup_quiesce.enabled": "PM_BACKUP_ONLINE_QUIESCE_ENABLED",
-    "quality.read_token": "PM_QUALITY_READ_TOKEN",
-    "quality.instance_id": "PM_QUALITY_INSTANCE_ID",
-    "quality.accounts": "PM_QUALITY_ACCOUNTS",
-    "quality.onboarded": "PM_QUALITY_ONBOARDED",
-    "nav.disable_runtime_validation": "PORTFOLIO_NAV_DISABLE_RUNTIME_VALIDATION",
-    "report.account_label": "PM_REPORT_ACCOUNT_LABEL",
-    "report.reports_dir": "PM_REPORTS_DIR",
-    "report.publish_root": "PM_PUBLISH_ROOT",
-    "report.sync_futu_cash_mmf": "PM_SYNC_FUTU_CASH_MMF",
-    "report.sync_futu_dry_run": "PM_SYNC_FUTU_DRY_RUN",
-    "report.disable_nav_runtime_validation": "PM_DISABLE_NAV_RUNTIME_VALIDATION",
+    "operation_state.db_path": "MINO_OPERATION_STATE_DB_PATH",
+    "account": "MINO_ACCOUNT",
+    "data.dir": "MINO_DATA_DIR",
+    "storage.backend": "MINO_STORAGE_BACKEND",
+    "storage.sqlite.path": "MINO_SQLITE_DB_PATH",
+    "notifications.feishu.enabled": "MINO_FEISHU_NOTIFICATIONS_ENABLED",
+    "cash_flow.effects.cutover_date": "MINO_CASH_FLOW_EFFECTS_CUTOVER_DATE",
+    "cash_flow.effects.db_path": "MINO_CASH_FLOW_EFFECTS_DB_PATH",
+    "service.host": "MINO_SERVICE_HOST",
+    "service.port": "MINO_SERVICE_PORT",
+    "service.url": "MINO_SERVICE_URL",
+    "service.lynx_api.enabled": "MINO_LYNX_API_ENABLED",
+    "service.lynx_api.bind_host": "MINO_LYNX_API_BIND_HOST",
+    "service.lynx_api.bind_port": "MINO_LYNX_API_BIND_PORT",
+    "service.lynx_api.allowed_cidrs": "MINO_LYNX_API_ALLOWED_CIDRS",
+    "service.lynx_api.token": "MINO_LYNX_API_TOKEN",
+    "service.lynx_api.secondary_token": "MINO_LYNX_API_SECONDARY_TOKEN",
+    "service.lynx_api.read_token": "MINO_LYNX_API_READ_TOKEN",
+    "service.lynx_api.read_secondary_token": "MINO_LYNX_API_READ_SECONDARY_TOKEN",
+    "service.backup_quiesce.enabled": "MINO_BACKUP_ONLINE_QUIESCE_ENABLED",
+    "quality.read_token": "MINO_QUALITY_READ_TOKEN",
+    "quality.instance_id": "MINO_QUALITY_INSTANCE_ID",
+    "quality.accounts": "MINO_QUALITY_ACCOUNTS",
+    "quality.onboarded": "MINO_QUALITY_ONBOARDED",
+    "nav.disable_runtime_validation": "MINO_NAV_DISABLE_RUNTIME_VALIDATION",
+    "report.account_label": "MINO_REPORT_ACCOUNT_LABEL",
+    "report.reports_dir": "MINO_REPORTS_DIR",
+    "report.publish_root": "MINO_PUBLISH_ROOT",
+    "report.sync_futu_cash_mmf": "MINO_SYNC_FUTU_CASH_MMF",
+    "report.sync_futu_dry_run": "MINO_SYNC_FUTU_DRY_RUN",
+    "report.disable_nav_runtime_validation": "MINO_DISABLE_NAV_RUNTIME_VALIDATION",
     "futu.opend.host": "FUTU_OPEND_HOST",
     "futu.opend.port": "FUTU_OPEND_PORT",
     "futu.trd_env": "FUTU_TRD_ENV",
@@ -104,6 +130,53 @@ ENV_MAP = {
     "feishu.tables.compensation_tasks": "FEISHU_TABLE_COMPENSATION_TASKS",
     "feishu.tables.schema_version": "FEISHU_TABLE_SCHEMA_VERSION",
     "finnhub_api_key": "FINNHUB_API_KEY",
+}
+
+LEGACY_ENV_ALIASES: Dict[str, tuple[str, ...]] = {
+    "operation_state.db_path": ("PM_OPERATION_STATE_DB_PATH",),
+    "account": ("PORTFOLIO_ACCOUNT",),
+    "data.dir": ("PM_DATA_DIR",),
+    "storage.backend": ("PM_STORAGE_BACKEND",),
+    "storage.sqlite.path": ("PM_SQLITE_DB_PATH",),
+    "notifications.feishu.enabled": ("PM_FEISHU_NOTIFICATIONS_ENABLED",),
+    "cash_flow.effects.cutover_date": ("PM_CASH_FLOW_EFFECTS_CUTOVER_DATE",),
+    "cash_flow.effects.db_path": ("PM_CASH_FLOW_EFFECTS_DB_PATH",),
+    "service.host": ("PORTFOLIO_SERVICE_HOST",),
+    "service.port": ("PORTFOLIO_SERVICE_PORT",),
+    "service.url": ("PORTFOLIO_SERVICE_URL",),
+    "service.lynx_api.enabled": ("PM_LYNX_API_ENABLED",),
+    "service.lynx_api.bind_host": ("PM_LYNX_API_BIND_HOST",),
+    "service.lynx_api.bind_port": ("PM_LYNX_API_BIND_PORT",),
+    "service.lynx_api.allowed_cidrs": ("PM_LYNX_API_ALLOWED_CIDRS",),
+    "service.lynx_api.token": ("PM_LYNX_API_TOKEN",),
+    "service.lynx_api.secondary_token": ("PM_LYNX_API_SECONDARY_TOKEN",),
+    "service.lynx_api.read_token": ("PM_LYNX_API_READ_TOKEN",),
+    "service.lynx_api.read_secondary_token": ("PM_LYNX_API_READ_SECONDARY_TOKEN",),
+    "service.backup_quiesce.enabled": ("PM_BACKUP_ONLINE_QUIESCE_ENABLED",),
+    "quality.read_token": ("PM_QUALITY_READ_TOKEN",),
+    "quality.instance_id": ("PM_QUALITY_INSTANCE_ID",),
+    "quality.accounts": ("PM_QUALITY_ACCOUNTS",),
+    "quality.onboarded": ("PM_QUALITY_ONBOARDED",),
+    "nav.disable_runtime_validation": ("PORTFOLIO_NAV_DISABLE_RUNTIME_VALIDATION",),
+    "report.account_label": ("PM_REPORT_ACCOUNT_LABEL",),
+    "report.reports_dir": ("PM_REPORTS_DIR",),
+    "report.publish_root": ("PM_PUBLISH_ROOT",),
+    "report.sync_futu_cash_mmf": ("PM_SYNC_FUTU_CASH_MMF",),
+    "report.sync_futu_dry_run": ("PM_SYNC_FUTU_DRY_RUN",),
+    "report.disable_nav_runtime_validation": ("PM_DISABLE_NAV_RUNTIME_VALIDATION",),
+}
+
+_EXTRA_LEGACY_ENV_MAP: Dict[str, tuple[str, str]] = {
+    "PORTFOLIO_CONFIG_FILE": ("config.file", "MINO_CONFIG_FILE"),
+    "PM_REQUIRE_SECURE_FEISHU_CREDENTIALS": ("feishu.credentials.secure_mode", "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"),
+    "PM_CREDENTIAL_BACKEND": ("feishu.credentials.backend", "MINO_CREDENTIAL_BACKEND"),
+    "PM_KEYCHAIN_FILE": ("feishu.credentials.keychain_file", "MINO_KEYCHAIN_FILE"),
+    "PM_WEB_LISTEN_HOST": ("web.listen_host", "MINO_WEB_LISTEN_HOST"),
+    "PM_WEB_PORT": ("web.port", "MINO_WEB_PORT"),
+    "PM_WEB_ALLOWED_CIDRS": ("web.allowed_cidrs", "MINO_WEB_ALLOWED_CIDRS"),
+    "PM_WEB_STATE_DIR": ("web.state_dir", "MINO_WEB_STATE_DIR"),
+    "PM_WEB_API_BASE_URL": ("web.api_base_url", "MINO_WEB_API_BASE_URL"),
+    "PM_OPERATION_STATE_DB_PATH": ("operation_state.db_path", "MINO_OPERATION_STATE_DB_PATH"),
 }
 
 ENV_FALLBACKS = {
@@ -287,7 +360,7 @@ NON_DISCLOSABLE_KEYS = {
 
 OPERATOR_DEFAULTS: Dict[str, Any] = {
     "account": "default",
-    "data.dir": str(_PROJECT_ROOT / ".data"),
+    "data.dir": str(Path.home() / ".mino" / "data"),
     "storage.backend": "feishu",
     "storage.sqlite.path": "",
     "notifications.feishu.enabled": True,
@@ -295,7 +368,7 @@ OPERATOR_DEFAULTS: Dict[str, Any] = {
     "service.port": 8765,
     "service.url": "",
     "service.lynx_api.enabled": False,
-    "quality.instance_id": "portfolio-management-local",
+    "quality.instance_id": "mino-local",
     "quality.accounts": [],
     "quality.onboarded": False,
     "report.reports_dir": "reports",
@@ -309,16 +382,114 @@ OPERATOR_DEFAULTS: Dict[str, Any] = {
 }
 
 
+def default_config_file() -> Path:
+    """Return the dynamic canonical Mino config file path (~/.mino/config.yaml)."""
+    return Path.home() / ".mino" / "config.yaml"
+
+
+def default_data_dir() -> Path:
+    """Return the dynamic canonical Mino data directory (~/.mino/data)."""
+    return Path.home() / ".mino" / "data"
+
+
 def get_config_file() -> Path:
     """Return the active config file path.
 
-    Linux deployments should set ``PORTFOLIO_CONFIG_FILE`` to keep secrets out
-    of the checkout. Tests may still monkeypatch ``_CONFIG_FILE`` directly.
+    Deployments should set ``MINO_CONFIG_FILE`` to keep secrets out of the
+    checkout. Legacy ``PORTFOLIO_CONFIG_FILE`` is recognized only when
+    ``MINO_CONFIG_FILE`` is unset; conflicting values fail closed.
+    Tests may still monkeypatch ``_CONFIG_FILE`` directly.
     """
-    configured = os.environ.get(CONFIG_FILE_ENV)
-    if configured:
-        return Path(configured).expanduser()
-    return _CONFIG_FILE
+    canonical = os.environ.get(CONFIG_FILE_ENV)
+    legacy = os.environ.get(LEGACY_CONFIG_FILE_ENV)
+    if canonical and legacy and canonical != legacy:
+        raise ConfigEnvConflictError(
+            key="config.file",
+            canonical_env=CONFIG_FILE_ENV,
+            legacy_env=LEGACY_CONFIG_FILE_ENV,
+        )
+    if canonical:
+        return Path(canonical).expanduser()
+    if legacy:
+        return Path(legacy).expanduser()
+    if _CONFIG_FILE != _DEFAULT_CONFIG_FILE_AT_IMPORT:
+        return _CONFIG_FILE
+    return default_config_file()
+
+
+def detect_legacy_env_vars() -> list[Dict[str, str]]:
+    """Return warnings for any active legacy PM_*/PORTFOLIO_* environment variables."""
+    detected: list[Dict[str, str]] = []
+    seen: set[str] = set()
+    for key, legacy_envs in LEGACY_ENV_ALIASES.items():
+        canonical_env = ENV_MAP.get(key, "")
+        for legacy_env in legacy_envs:
+            if legacy_env in seen:
+                continue
+            val = os.environ.get(legacy_env)
+            if val not in (None, ""):
+                seen.add(legacy_env)
+                detected.append({
+                    "key": key,
+                    "warning": "legacy_env_var_detected",
+                    "legacy_env": legacy_env,
+                    "canonical_env": canonical_env,
+                })
+    for legacy_env, (key, canonical_env) in _EXTRA_LEGACY_ENV_MAP.items():
+        if legacy_env in seen:
+            continue
+        val = os.environ.get(legacy_env)
+        if val not in (None, ""):
+            seen.add(legacy_env)
+            detected.append({
+                "key": key,
+                "warning": "legacy_env_var_detected",
+                "legacy_env": legacy_env,
+                "canonical_env": canonical_env,
+            })
+    return detected
+
+
+def _read_key_env(key: str) -> tuple[Optional[str], Optional[str]]:
+    """Read canonical env var for key with conflict-checked fallback to legacy alias.
+
+    Returns ``(value, source_label)`` or ``(None, None)``.
+    Raises ``ConfigEnvConflictError`` when both canonical and legacy env vars are
+    non-empty and disagree.
+    """
+    canonical_env = ENV_MAP.get(key)
+    canonical_val = os.environ.get(canonical_env) if canonical_env else None
+    canonical_non_empty = canonical_val if canonical_val not in (None, "") else None
+
+    legacy_hits: list[tuple[str, str]] = []
+    for legacy_env in LEGACY_ENV_ALIASES.get(key, ()):
+        val = os.environ.get(legacy_env)
+        if val not in (None, ""):
+            legacy_hits.append((legacy_env, val))
+
+    if canonical_non_empty is not None:
+        for legacy_env, legacy_val in legacy_hits:
+            if legacy_val != canonical_non_empty:
+                raise ConfigEnvConflictError(
+                    key=key,
+                    canonical_env=canonical_env or "",
+                    legacy_env=legacy_env,
+                )
+        return canonical_non_empty, f"env:{canonical_env}"
+
+    if len(legacy_hits) > 1:
+        first_env, first_val = legacy_hits[0]
+        for other_env, other_val in legacy_hits[1:]:
+            if other_val != first_val:
+                raise ConfigEnvConflictError(
+                    key=key,
+                    canonical_env=canonical_env or first_env,
+                    legacy_env=other_env,
+                )
+    if legacy_hits:
+        legacy_env, legacy_val = legacy_hits[0]
+        return legacy_val, f"legacy-env:{legacy_env}"
+    return None, None
 
 
 def _load_structured_config(config_file: Path) -> dict:
@@ -389,12 +560,11 @@ def _direct_candidates(
     legacy: bool = False,
 ) -> list[tuple[Any, str]]:
     candidates: list[tuple[Any, str]] = []
-    env_key = ENV_MAP.get(key)
-    if env_key:
-        value = os.environ.get(env_key)
-        if value not in (None, ""):
-            prefix = "legacy-env" if legacy else "env"
-            candidates.append((value, f"{prefix}:{env_key}"))
+    env_val, env_source = _read_key_env(key)
+    if env_val is not None and env_source is not None:
+        if legacy and env_source.startswith("env:"):
+            env_source = f"legacy-{env_source}"
+        candidates.append((env_val, env_source))
     for fallback_env_key in ENV_FALLBACKS.get(key, ()):
         value = os.environ.get(fallback_env_key)
         if value not in (None, ""):
@@ -415,7 +585,11 @@ def _plaintext_shadow_sources(canonical_key: str) -> list[str]:
         *AMBIGUOUS_LEGACY_ROLE_KEYS.get(canonical_key, ()),
     )
     for key in keys:
-        for env_key in (ENV_MAP.get(key), *ENV_FALLBACKS.get(key, ())):
+        for env_key in (
+            ENV_MAP.get(key),
+            *LEGACY_ENV_ALIASES.get(key, ()),
+            *ENV_FALLBACKS.get(key, ()),
+        ):
             if env_key and env_key in os.environ:
                 sources.append(f"environment:{env_key}")
         if _has_file_key(key):
@@ -445,7 +619,11 @@ def _legacy_role_candidates(canonical_key: str) -> list[tuple[Any, str]]:
 
 def _configured_sources(key: str) -> list[str]:
     sources: list[str] = []
-    for env_key in (ENV_MAP.get(key), *ENV_FALLBACKS.get(key, ())):
+    for env_key in (
+        ENV_MAP.get(key),
+        *LEGACY_ENV_ALIASES.get(key, ()),
+        *ENV_FALLBACKS.get(key, ()),
+    ):
         if env_key and env_key in os.environ:
             sources.append(f"environment:{env_key}")
     if _has_file_key(key):
@@ -607,6 +785,49 @@ def get(key: str, default=None):
     return value
 
 
+def _parse_strict_positive_int(raw: Any) -> Optional[int]:
+    """Parse a strictly positive integer (rejecting bool, float, non-positive, and non-digit strings)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isascii() or not text.isdigit():
+            return None
+        parsed = int(text)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def parse_explicit_nav_accounts(raw: Any) -> tuple[list[str], Optional[str]]:
+    """Validate and normalize an explicit ``nav.accounts`` value.
+
+    Returns ``(accounts, error_kind)`` where ``error_kind`` is:
+    - ``None`` when ``raw`` is a valid non-empty string or list/tuple of non-blank strings;
+    - ``"missing"`` when ``raw is None``;
+    - ``"empty"`` when ``raw`` is an empty list/tuple or whitespace/comma-only string;
+    - ``"invalid"`` when ``raw`` has an unsupported type or contains any non-string / blank element.
+    """
+    if raw is None:
+        return [], "missing"
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        if not items:
+            return [], "empty"
+        return list(dict.fromkeys(items)), None
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return [], "empty"
+        items: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str) or not entry.strip():
+                return [], "invalid"
+            items.append(entry.strip())
+        return list(dict.fromkeys(items)), None
+    return [], "invalid"
+
+
 def get_futu_profile(account: str) -> Dict[str, Any]:
     """Return one explicit PM-account -> OpenD profile mapping.
 
@@ -625,19 +846,21 @@ def get_futu_profile(account: str) -> Dict[str, Any]:
         raise ValueError(
             f"incomplete futu.profiles.{account}: missing {', '.join(missing)}"
         )
+    port = _parse_strict_positive_int(raw["port"])
+    if port is None:
+        raise ValueError(f"futu.profiles.{account}.port must be a positive integer")
+    acc_id = _parse_strict_positive_int(raw["acc_id"])
+    if acc_id is None:
+        raise ValueError(f"futu.profiles.{account}.acc_id must be a positive integer")
     profile = {
         "host": str(raw["host"]).strip(),
-        "port": int(raw["port"]),
-        "acc_id": int(raw["acc_id"]),
+        "port": port,
+        "acc_id": acc_id,
         "trd_env": str(raw["trd_env"]).upper(),
         "trd_market": str(raw["trd_market"]).upper(),
     }
     if not profile["host"]:
         raise ValueError(f"futu.profiles.{account}.host must be explicit")
-    if profile["port"] <= 0:
-        raise ValueError(f"futu.profiles.{account}.port must be positive")
-    if profile["acc_id"] <= 0:
-        raise ValueError(f"futu.profiles.{account}.acc_id must be positive")
     return profile
 
 
@@ -784,11 +1007,15 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
         effective_default = (
             effective_backend == "feishu"
             if key == "notifications.feishu.enabled"
-            else OPERATOR_DEFAULTS.get(key)
+            else (
+                str(default_data_dir())
+                if key == "data.dir"
+                else OPERATOR_DEFAULTS.get(key)
+            )
         )
         try:
             value, source = get_with_source(key, effective_default)
-        except FeishuCredentialConfigError as exc:
+        except (FeishuCredentialConfigError, ConfigEnvConflictError) as exc:
             issues.append(exc.as_issue())
             values[key] = {
                 "value": None,
@@ -835,6 +1062,7 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
             "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
             "set": source != "default" and value not in (None, ""),
         }
+    warnings.extend(detect_legacy_env_vars())
     return {
         "success": not issues,
         "config_file": str(get_config_file()),
@@ -963,7 +1191,7 @@ def validate_deploy_config(
                 default,
                 secure_override=effective_secure_mode,
             )
-        except FeishuCredentialConfigError as exc:
+        except (FeishuCredentialConfigError, ConfigEnvConflictError) as exc:
             if not any(item.get("key") == exc.key for item in issues):
                 issues.append(exc.as_issue())
             return default
@@ -1229,6 +1457,27 @@ def validate_deploy_config(
                 "env": ENV_MAP.get("quality.accounts"),
             })
 
+    _nav_accounts_list, nav_accounts_err = parse_explicit_nav_accounts(get("nav.accounts"))
+    if nav_accounts_err == "invalid":
+        issues.append({
+            "key": "nav.accounts",
+            "error": (
+                "nav.accounts must be a non-empty list of non-blank account name strings"
+            ),
+            "env": None,
+        })
+    elif nav_accounts_err in ("missing", "empty"):
+        warnings.append({
+            "key": "nav.accounts",
+            "warning": "nav_accounts_not_configured",
+            "message": (
+                "nav.accounts is not explicitly configured; scheduled NAV jobs and "
+                "daily-job require an explicit non-empty nav.accounts list "
+                "(legacy implicit defaults are no longer assumed)"
+            ),
+        })
+
+    warnings.extend(detect_legacy_env_vars())
     return {
         "success": not issues,
         "config_file": str(get_config_file()),
@@ -1384,12 +1633,18 @@ def get_start_year() -> int:
     return get_int("start_year", 2024) or 2024
 
 
-def get_data_dir() -> Path:
-    """获取数据目录（.data/）"""
+def peek_data_dir() -> Path:
+    """Resolve the active data directory (~/.mino/data by default) without creating it."""
     configured = get("data.dir")
-    data_dir = Path(configured).expanduser() if configured else (_PROJECT_ROOT / ".data")
+    data_dir = Path(configured).expanduser() if configured else default_data_dir()
     if not data_dir.is_absolute():
         data_dir = _PROJECT_ROOT / data_dir
+    return data_dir
+
+
+def get_data_dir() -> Path:
+    """获取数据目录（默认 ~/.mino/data）"""
+    data_dir = peek_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
@@ -1514,7 +1769,7 @@ def get_storage_backend() -> str:
     default to ``'feishu'``. Whitespace-only overrides are rejected fail-closed
     so they can never silently downgrade ``storage.backend: sqlite`` to Feishu.
     """
-    env_raw = os.environ.get(ENV_MAP["storage.backend"])
+    env_raw, _ = _read_key_env("storage.backend")
     if env_raw is not None and env_raw != "":
         return normalize_storage_backend(env_raw)
     file_raw, found = _raw_file_value("storage.backend")
@@ -1532,14 +1787,14 @@ def get_sqlite_db_path() -> Path:
             path = _PROJECT_ROOT / path
         return path
     configured_dir, _ = _resolve_with_source("data.dir", None)
-    data_dir = Path(str(configured_dir)).expanduser() if configured_dir else (_PROJECT_ROOT / ".data")
+    data_dir = Path(str(configured_dir)).expanduser() if configured_dir else default_data_dir()
     if not data_dir.is_absolute():
         data_dir = _PROJECT_ROOT / data_dir
     return data_dir / "portfolio.sqlite3"
 
 
 def _notifications_explicitly_configured() -> tuple[Any, bool]:
-    env_raw = os.environ.get(ENV_MAP["notifications.feishu.enabled"])
+    env_raw, _ = _read_key_env("notifications.feishu.enabled")
     if env_raw is not None and env_raw != "":
         return env_raw, True
     file_raw, found = _raw_file_value("notifications.feishu.enabled")

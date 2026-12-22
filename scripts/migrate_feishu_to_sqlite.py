@@ -201,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_parity.add_argument("--from-export-dir", default=None, help="static export directory (L1-only comparison)")
     p_parity.add_argument("--data-dir", default=None, help="local PM data directory")
     p_parity.add_argument("--effects-db", default=None, help="explicit path to cash_flow_effects.sqlite3")
-    p_parity.add_argument("--operation-db", default=None, help="explicit path to pm_operation_state.sqlite3")
+    p_parity.add_argument("--operation-db", default=None, help="explicit path to mino_operation_state.sqlite3")
     p_parity.add_argument("--existing-nav-date", default=None, help="existing final NAV date (YYYY-MM-DD) for Scenario A")
     p_parity.add_argument("--nav-date", default=None, help="calculable trading date (YYYY-MM-DD) for Scenario B")
     p_parity.add_argument("--shadow-effects-out", default=None, help="new isolated output path to publish verified shadow cash_flow_effects.sqlite3")

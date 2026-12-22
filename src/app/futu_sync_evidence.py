@@ -106,7 +106,7 @@ def futu_holdings_digest_matches(receipt: Mapping[str, Any], holdings, *, requir
 
 class FutuSyncEvidenceStore:
     def __init__(self, root: Path | None = None) -> None:
-        self.root = root or (config.get_data_dir() / "futu_sync_receipts")
+        self.root = root or (config.peek_data_dir() / "futu_sync_receipts")
 
     def save(self, account: str, sync_run_id: str, receipt: dict[str, Any]) -> dict[str, str]:
         account_dir = self.root / account

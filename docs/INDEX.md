@@ -1,7 +1,7 @@
 # Documentation Index
 
-`portfolio-management` is operated as a local CLI/service product. The
-historical Skill/Python API remains available only as a compatibility adapter.
+Mino (`liuxie066/mino`, CLI `mino`) is operated as a local CLI/service product.
+The historical Skill/Python API remains available only as a compatibility adapter.
 
 ## Start Here
 
@@ -27,9 +27,10 @@ historical Skill/Python API remains available only as a compatibility adapter.
 
 ## Product Entrypoints
 
-- CLI: `./pm`
-- Installed CLI launcher: `pm`
-- CLI implementation: `scripts/pm.py`
+- CLI: `./mino`
+- Installed CLI launcher: `mino`
+- CLI implementation: `scripts/mino.py` (`src/cli/`)
+- Legacy migration tool: `./mino admin migrate-legacy --preview` (`src/maintenance/legacy_migration.py`)
 - Linux bootstrap installer: `scripts/install.sh`
 - Local service manager: `scripts/service.py`
 - HTTP routes: `src/service/http.py`
@@ -42,7 +43,7 @@ historical Skill/Python API remains available only as a compatibility adapter.
 
 ### Daily NAV Job
 
-Use `./pm daily-job`.
+Use `./mino admin job daily-job`.
 
 It resolves the NAV date, audits duplicate `nav_history` rows, checks pending
 manual `cash_flow` generated fields and confirmed holding effects, optionally
@@ -59,14 +60,14 @@ valid; only local static artifacts are produced.
 
 ### Configuration
 
-Use `config.yaml`; production deployments should point
-`PORTFOLIO_CONFIG_FILE` at `/etc/portfolio-management/config.yaml`.
+Use `~/.mino/config.yaml`; production deployments should point
+`MINO_CONFIG_FILE` at `/etc/mino/config.yaml`.
 
 Check readiness with:
 
 ```bash
-./pm config inspect --json
-./pm config doctor --json
+./mino admin config inspect --json
+./mino admin config doctor --json
 ```
 
 ## Core Boundaries
@@ -103,12 +104,12 @@ adapter that delegates inward.
 ## Diagnostics
 
 ```bash
-./pm config doctor --json
-./pm nav duplicates --json
+./mino admin config doctor --json
+./mino admin job nav-duplicates --json
 python scripts/migrate_schema.py check-live
-python scripts/diagnose_pricing.py --account lx --json
-python scripts/nav_history_repair.py backfill --account lx --from 2025-01-01 --to 2025-01-31 --dry-run
-python scripts/nav_history_repair.py patch --account lx --patch-file audit/nav_patch.json --dry-run
+python scripts/diagnose_pricing.py --account demo --json
+python scripts/nav_history_repair.py backfill --account demo --from 2025-01-01 --to 2025-01-31 --dry-run
+python scripts/nav_history_repair.py patch --account demo --patch-file audit/nav_patch.json --dry-run
 ```
 
 ## Validation
@@ -116,5 +117,5 @@ python scripts/nav_history_repair.py patch --account lx --patch-file audit/nav_p
 ```bash
 python3 -m pytest tests -q
 git diff --check
-python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/pm.py scripts/publish_daily_report.py
+python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 ```

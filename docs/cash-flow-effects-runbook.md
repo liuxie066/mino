@@ -13,11 +13,11 @@ delivery. The existing durable compensation log owns compensation task state.
    `cash_flow.effects.cutover_date`, `futu.profiles`, and the existing
    canonical `feishu.agent.app_id` / `feishu.agent.open_id` receipt values.
    On upgrade, confirmations in the default `cash_flow_effects.sqlite3` are
-   imported idempotently into `pm_operation_state.sqlite3` by NAV preflight.
+   imported idempotently into `mino_operation_state.sqlite3` by NAV preflight.
    For a non-default legacy DB path, import it before enabling timers:
 
    ```bash
-   pm cash-flow fx-evidence import-legacy \
+   mino admin audit cash-flow fx-evidence import-legacy \
      --legacy-db /persistent/path/cash_flow_effects.sqlite3 --confirm --json
    ```
 3. Preview and apply the Feishu schema migration:
@@ -33,16 +33,16 @@ delivery. The existing durable compensation log owns compensation task state.
 5. Initialize exactly once:
 
    ```bash
-   pm cash-flow effects init --cutover-date YYYY-MM-DD --confirm
+   mino admin audit cash-flow effects init --cutover-date YYYY-MM-DD --confirm
    ```
 
 6. Reconcile generated CNY/FX fields separately. Historical manual FX evidence
    must be one exact record, one exact `flow_date`, and a traceable source:
 
    ```bash
-   pm cash-flow reconcile --account ACCOUNT
-   pm cash-flow reconcile --apply --confirm
-   pm cash-flow reconcile --record-id RECORD_ID \
+   mino admin audit cash-flow reconcile --account ACCOUNT
+   mino admin audit cash-flow reconcile --apply --confirm
+   mino admin audit cash-flow reconcile --record-id RECORD_ID \
      --exchange-rate RATE --rate-date YYYY-MM-DD --rate-source SOURCE \
      --apply --confirm
    ```
@@ -52,8 +52,8 @@ delivery. The existing durable compensation log owns compensation task state.
    read-only target preflight, then separately confirm the Base subscription:
 
    ```bash
-   pm events status --json
-   pm events subscribe --confirm --json
+   mino admin audit events status --json
+   mino admin audit events subscribe --confirm --json
    ```
 
    Subscription is Base-file-level; the listener still routes and validates the
@@ -64,14 +64,14 @@ delivery. The existing durable compensation log owns compensation task state.
 7. Scan and process every current effect one by one:
 
    ```bash
-   pm cash-flow review --json
-   pm cash-flow effects preview --effect-id ID \
+   mino admin audit cash-flow review --json
+   mino admin audit cash-flow effects preview --effect-id ID \
      --external-action apply_delta --json
-   pm cash-flow effects confirm \
+   mino admin audit cash-flow effects confirm \
      --effect-id ID --preview-hash HASH \
      --external-action apply_delta --confirm
-   pm cash-flow effects record-only --effect-id ID --confirm
-   pm cash-flow effects audit --account ACCOUNT --json
+   mino admin audit cash-flow effects record-only --effect-id ID --confirm
+   mino admin audit cash-flow effects audit --account ACCOUNT --json
    ```
 
 8. Only after strict schema check and all account audits pass, enable the NAV,
@@ -83,7 +83,7 @@ The operator manually enters only external deposits and withdrawals in Feishu.
 `broker` is mandatory. Internal transfers and FX conversions are not events in
 this workflow.
 
-When `portfolio-holdings-event-listener.service` is explicitly enabled, its
+When `mino-holdings-event-listener.service` is explicitly enabled, its
 single long connection covers both configured tables. A `cash_flow` add/edit
 event is only a durable trigger: the worker fresh-reads that exact record. It
 silently completes valid CNY system fields, and may complete a foreign row only
@@ -98,7 +98,7 @@ remains the recovery path named in attention receipts.
 
 The 15-minute timer, manual review, and NAV preflight all perform complete
 Feishu scans. The scan command attempts discovery/runtime receipt delivery on
-both success and failure; `portfolio-receipt-dispatch.timer` independently retries
+both success and failure; `mino-receipt-dispatch.timer` independently retries
 pending or failed cash-effect receipts every five minutes. Review displays
 results locally, and NAV uses its existing summary receipt.
 
@@ -130,9 +130,9 @@ confirmation. The proof requires a verified sync whose balance read started
 after the posting. Confirmation records the flow for share accounting.
 
 ```bash
-pm cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --effect-id ID \
   --futu-entry-ref REFERENCE --futu-posted-at '2026-11-17T13:00:00+08:00' --json
-pm cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
   --futu-entry-ref REFERENCE --futu-posted-at '2026-11-17T13:00:00+08:00' --confirm
 ```
 
@@ -140,14 +140,14 @@ For a non-Futu cash-flow effect, declare whether the current manual CASH
 holding already includes the event:
 
 ```bash
-pm cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --effect-id ID \
   --external-action apply_delta --json
-pm cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
   --external-action apply_delta --confirm
 
-pm cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --effect-id ID \
   --external-action already_reflected --json
-pm cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
   --external-action already_reflected --confirm
 ```
 
@@ -161,14 +161,14 @@ scanner records it as a terminal audit baseline and does not block NAV. The
 legacy actions below remain only for old unresolved external-change effects:
 
 ```bash
-pm cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --effect-id ID \
   --external-action accept_current --json
-pm cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
   --external-action accept_current --confirm
 
-pm cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --effect-id ID \
   --external-action restore --json
-pm cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
   --external-action restore --confirm
 ```
 
@@ -182,7 +182,7 @@ An incomplete write remains `compensation_pending` and blocks NAV. Every retry
 requires a new explicit confirmation:
 
 ```bash
-pm cash-flow effects retry --effect-id ID --confirm
+mino admin audit cash-flow effects retry --effect-id ID --confirm
 ```
 
 The generic compensation command can also repair an eligible manual cash
@@ -200,7 +200,7 @@ Never copy an active `.sqlite3` file directly because WAL state may be omitted.
 Use the SQLite online backup command:
 
 ```bash
-pm cash-flow effects backup \
+mino admin audit cash-flow effects backup \
   --output /var/backups/portfolio-management/cash-flow-effects-YYYYMMDD.sqlite3 \
   --confirm
 ```
@@ -243,7 +243,7 @@ explicit account using fresh, complete source reads and a read-only SQLite
 connection. It does not scan or append workflow events during planning.
 
 ```bash
-./pm --no-service cash-flow effects audit-timestamp \
+./mino admin audit cash-flow effects audit-timestamp \
   --account ACCOUNT --plan-file /private/path/audit-plan.json --json
 ```
 
@@ -258,7 +258,7 @@ same financial anchor without replaying it. Do not bulk-confirm rejected rows.
 Only after separate authorization to change that account's workflow state:
 
 ```bash
-./pm --no-service cash-flow effects audit-timestamp \
+./mino admin audit cash-flow effects audit-timestamp \
   --account ACCOUNT --plan-file /private/path/audit-plan.json \
   --apply --confirm --backup /private/path/before-audit.sqlite3 --json
 ```
@@ -287,3 +287,10 @@ retained in the inheritance event. Any rollback requires a separate review of
 subsequent activity; do not restore a whole old database over later business
 writes. This software change and its synthetic tests are **not authorization or
 proof of recovery for the 46 previously observed production records**.
+
+### Mino SQLite 待补汇率与旧状态库
+
+`mino admin audit cash-flow effects scan` 在 SQLite 后端先对指定账户补齐待补历史汇率，
+再执行一次效果扫描；不指定账户时仅处理活跃账户。暂时缺价保留待补，未迁移旧库或
+路径配置错误则在扫描和业务写入前中断。Web 只读页面保持降级可读；写入前须先用
+`mino admin migrate-legacy --apply --confirm` 迁入旧状态库。

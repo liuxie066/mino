@@ -123,6 +123,10 @@ LYNX_CREDENTIAL_NAMES = (
 )
 PLAINTEXT_LYNX_SECRET_ENV_KEYS = frozenset(
     {
+        "MINO_LYNX_API_TOKEN",
+        "MINO_LYNX_API_SECONDARY_TOKEN",
+        "MINO_LYNX_API_READ_TOKEN",
+        "MINO_LYNX_API_READ_SECONDARY_TOKEN",
         "PM_LYNX_API_TOKEN",
         "PM_LYNX_API_SECONDARY_TOKEN",
         "PM_LYNX_API_READ_TOKEN",
@@ -141,12 +145,19 @@ LYNX_YAML_SECRET_KEYS = frozenset(
 )
 TARGET_ENV_DEPLOYMENT_OVERRIDE_KEYS = frozenset(
     {
+        "MINO_CONFIG_FILE",
         "PORTFOLIO_CONFIG_FILE",
+        "MINO_STORAGE_BACKEND",
         "PM_STORAGE_BACKEND",
+        "MINO_FEISHU_NOTIFICATIONS_ENABLED",
         "PM_FEISHU_NOTIFICATIONS_ENABLED",
+        "MINO_LYNX_API_ENABLED",
         "PM_LYNX_API_ENABLED",
+        "MINO_BACKUP_ONLINE_QUIESCE_ENABLED",
         "PM_BACKUP_ONLINE_QUIESCE_ENABLED",
+        "MINO_BACKUP_QUIESCE_MODE",
         "PM_BACKUP_QUIESCE_MODE",
+        "MINO_BACKUP_TIMEOUT",
         "PM_BACKUP_TIMEOUT",
     }
 )
@@ -219,7 +230,7 @@ def build_paths(args) -> InstallPaths:
     reports_dir = _as_path(args.reports_dir)
     systemd_dir = _as_path(args.systemd_dir)
     config_file = _as_path(args.config_file) if args.config_file else config_dir / "config.yaml"
-    env_file = _as_path(args.env_file) if args.env_file else config_dir / "portfolio-management.env"
+    env_file = _as_path(args.env_file) if args.env_file else config_dir / "mino.env"
     python_bin = _as_path(args.python) if args.python else app_dir / ".venv" / "bin" / "python"
     launcher_path = _as_path(args.launcher)
     return InstallPaths(
@@ -236,9 +247,9 @@ def build_paths(args) -> InstallPaths:
 
 
 def render_config_yaml(paths: InstallPaths) -> str:
-    """Render a deploy-ready config skeleton without real secrets."""
+    """Render a deploy-ready config skeleton without real secrets or private account defaults."""
     payload = {
-        "account": "lx",
+        "account": "",
         "initial_value": 0,
         "start_year": 2024,
         "data": {"dir": str(paths.data_dir)},
@@ -249,7 +260,10 @@ def render_config_yaml(paths: InstallPaths) -> str:
         "notifications": {
             "feishu": {"enabled": True},
         },
-        "nav": {"disable_runtime_validation": False},
+        "nav": {
+            "accounts": [],
+            "disable_runtime_validation": False,
+        },
         "service": {
             "host": "127.0.0.1",
             "port": 8765,
@@ -268,12 +282,12 @@ def render_config_yaml(paths: InstallPaths) -> str:
         },
         "quality": {
             "read_token": "",
-            "instance_id": "portfolio-management-prod",
-            "accounts": ["lx", "sy"],
+            "instance_id": "mino-prod",
+            "accounts": [],
             "onboarded": False,
         },
         "report": {
-            "account_label": "lx",
+            "account_label": "",
             "reports_dir": str(paths.reports_dir),
             "publish_root": str(paths.reports_dir / "public"),
             "sync_futu_cash_mmf": False,
@@ -281,22 +295,7 @@ def render_config_yaml(paths: InstallPaths) -> str:
             "disable_nav_runtime_validation": False,
         },
         "futu": {
-            "profiles": {
-                "lx": {
-                    "host": "127.0.0.1",
-                    "port": 11111,
-                    "acc_id": None,
-                    "trd_env": "REAL",
-                    "trd_market": "HK",
-                },
-                "sy": {
-                    "host": "127.0.0.1",
-                    "port": 11112,
-                    "acc_id": None,
-                    "trd_env": "REAL",
-                    "trd_market": "HK",
-                },
-            },
+            "profiles": {},
         },
         "cash_flow": {
             "effects": {
@@ -321,7 +320,7 @@ def render_config_yaml(paths: InstallPaths) -> str:
         },
     }
     header = (
-        "# portfolio-management production config.\n"
+        "# Mino production config.\n"
         "# Feishu App Secrets are delivered only through systemd credentials.\n"
         "# Fill non-secret Feishu routing plus Futu/API settings before enablement.\n\n"
     )
@@ -617,21 +616,44 @@ def _detect_ambiguous_dotted_deployment_keys(
     return sorted(found)
 
 
+def _pick_target_env_override(
+    env_overrides: dict[str, str],
+    canonical_key: str,
+    legacy_key: str,
+) -> tuple[bool, str | None, str]:
+    """Read canonical MINO_* override with fail-closed conflict detection against legacy key."""
+    has_c = canonical_key in env_overrides
+    has_l = legacy_key in env_overrides
+    if has_c and has_l and env_overrides[canonical_key] != env_overrides[legacy_key]:
+        raise RuntimeError(
+            f"target_env:{canonical_key} conflicts with legacy target_env:{legacy_key}"
+        )
+    if has_c:
+        return True, env_overrides[canonical_key], canonical_key
+    if has_l:
+        return True, env_overrides[legacy_key], legacy_key
+    return False, None, canonical_key
+
+
 def _validate_target_env_config_path(
     config_file: Path,
     env_overrides: dict[str, str],
     *,
     app_dir: Path | None = None,
 ) -> None:
-    """Fail closed if target EnvironmentFile redirects PORTFOLIO_CONFIG_FILE to a different YAML."""
-    if "PORTFOLIO_CONFIG_FILE" not in env_overrides:
+    """Fail closed if target EnvironmentFile redirects MINO_CONFIG_FILE/PORTFOLIO_CONFIG_FILE to a different YAML."""
+    present, raw_env_config, key_used = _pick_target_env_override(
+        env_overrides,
+        "MINO_CONFIG_FILE",
+        "PORTFOLIO_CONFIG_FILE",
+    )
+    if not present:
         return
-    raw_env_config = env_overrides["PORTFOLIO_CONFIG_FILE"]
-    if not raw_env_config.strip():
+    if not (raw_env_config or "").strip():
         raise RuntimeError(
-            "target_env:PORTFOLIO_CONFIG_FILE conflicts with configured --config-file"
+            f"target_env:{key_used} conflicts with configured --config-file"
         )
-    env_config_path = Path(raw_env_config).expanduser()
+    env_config_path = Path(raw_env_config or "").expanduser()
     if not env_config_path.is_absolute():
         base_dir = app_dir if app_dir is not None else Path.cwd()
         resolved_env_config = (base_dir / env_config_path).resolve()
@@ -640,7 +662,7 @@ def _validate_target_env_config_path(
     resolved_config = config_file.resolve()
     if resolved_env_config != resolved_config:
         raise RuntimeError(
-            "target_env:PORTFOLIO_CONFIG_FILE conflicts with configured --config-file; "
+            f"target_env:{key_used} conflicts with configured --config-file; "
             "align target EnvironmentFile or pass matching --config-file"
         )
 
@@ -674,7 +696,9 @@ def _read_config_deployment_profile(
             + "; rewrite using nested YAML mappings"
         )
 
-    env_backend = env_overrides.get("PM_STORAGE_BACKEND")
+    _, env_backend, _ = _pick_target_env_override(
+        env_overrides, "MINO_STORAGE_BACKEND", "PM_STORAGE_BACKEND"
+    )
     raw_backend = (
         env_backend
         if env_backend is not None and env_backend != ""
@@ -688,7 +712,11 @@ def _read_config_deployment_profile(
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
 
-    env_notif = env_overrides.get("PM_FEISHU_NOTIFICATIONS_ENABLED")
+    _, env_notif, _ = _pick_target_env_override(
+        env_overrides,
+        "MINO_FEISHU_NOTIFICATIONS_ENABLED",
+        "PM_FEISHU_NOTIFICATIONS_ENABLED",
+    )
     raw_notif = (
         env_notif
         if env_notif is not None and env_notif != ""
@@ -705,7 +733,9 @@ def _read_config_deployment_profile(
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
 
-    env_lynx = env_overrides.get("PM_LYNX_API_ENABLED")
+    _, env_lynx, _ = _pick_target_env_override(
+        env_overrides, "MINO_LYNX_API_ENABLED", "PM_LYNX_API_ENABLED"
+    )
     raw_lynx = (
         env_lynx
         if env_lynx is not None and env_lynx != ""
@@ -722,7 +752,11 @@ def _read_config_deployment_profile(
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
 
-    env_quiesce = env_overrides.get("PM_BACKUP_ONLINE_QUIESCE_ENABLED")
+    _, env_quiesce, _ = _pick_target_env_override(
+        env_overrides,
+        "MINO_BACKUP_ONLINE_QUIESCE_ENABLED",
+        "PM_BACKUP_ONLINE_QUIESCE_ENABLED",
+    )
     raw_quiesce = (
         env_quiesce
         if env_quiesce is not None and env_quiesce != ""
@@ -740,31 +774,35 @@ def _read_config_deployment_profile(
             raise RuntimeError(str(exc)) from None
 
     backup_quiesce_mode_override: str | None = None
-    if "PM_BACKUP_QUIESCE_MODE" in env_overrides:
-        raw_mode = env_overrides["PM_BACKUP_QUIESCE_MODE"]
+    mode_present, raw_mode, mode_key = _pick_target_env_override(
+        env_overrides, "MINO_BACKUP_QUIESCE_MODE", "PM_BACKUP_QUIESCE_MODE"
+    )
+    if mode_present:
         if raw_mode not in {"online", "maintenance"}:
             raise RuntimeError(
-                "unsupported target_env:PM_BACKUP_QUIESCE_MODE; "
+                f"unsupported target_env:{mode_key}; "
                 "expected exact 'online' or 'maintenance'"
             )
         backup_quiesce_mode_override = raw_mode
 
     backup_timeout_override: float | None = None
-    if "PM_BACKUP_TIMEOUT" in env_overrides:
-        raw_env_timeout = env_overrides["PM_BACKUP_TIMEOUT"]
+    timeout_present, raw_env_timeout, timeout_key = _pick_target_env_override(
+        env_overrides, "MINO_BACKUP_TIMEOUT", "PM_BACKUP_TIMEOUT"
+    )
+    if timeout_present:
         if not raw_env_timeout or raw_env_timeout != raw_env_timeout.strip():
             raise RuntimeError(
-                "invalid target_env:PM_BACKUP_TIMEOUT; must be a finite non-negative number"
+                f"invalid target_env:{timeout_key}; must be a finite non-negative number"
             )
         try:
             parsed_env_timeout = float(raw_env_timeout)
         except ValueError:
             raise RuntimeError(
-                "invalid target_env:PM_BACKUP_TIMEOUT; must be a finite non-negative number"
+                f"invalid target_env:{timeout_key}; must be a finite non-negative number"
             ) from None
         if not math.isfinite(parsed_env_timeout) or parsed_env_timeout < 0:
             raise RuntimeError(
-                "invalid target_env:PM_BACKUP_TIMEOUT; must be a finite non-negative number"
+                f"invalid target_env:{timeout_key}; must be a finite non-negative number"
             )
         backup_timeout_override = parsed_env_timeout
 
@@ -922,11 +960,11 @@ def render_env_file(
     if existing_content is None:
         config_file_abs = _absolute_config_file(paths.config_file)
         existing_content = "\n".join([
-            f"PORTFOLIO_CONFIG_FILE={config_file_abs}",
-            f"PM_DATA_DIR={paths.data_dir}",
-            f"PM_REPORTS_DIR={paths.reports_dir}",
-            f"PORTFOLIO_PM_BIN={paths.launcher_path}",
-            "PM_QUALITY_READ_TOKEN=",
+            f"MINO_CONFIG_FILE={config_file_abs}",
+            f"MINO_DATA_DIR={paths.data_dir}",
+            f"MINO_REPORTS_DIR={paths.reports_dir}",
+            f"MINO_BIN={paths.launcher_path}",
+            "MINO_QUALITY_READ_TOKEN=",
             "PYTHONUNBUFFERED=1",
             "",
         ])
@@ -942,8 +980,8 @@ set -euo pipefail
 
 unset PYTHONHOME
 export PYTHONPATH="{paths.app_dir}"
-export PORTFOLIO_CONFIG_FILE="${{PORTFOLIO_CONFIG_FILE:-{config_file_abs}}}"
-exec "{paths.python_bin}" "{paths.app_dir / "scripts" / "pm.py"}" "$@"
+export MINO_CONFIG_FILE="${{MINO_CONFIG_FILE:-{config_file_abs}}}"
+exec "{paths.python_bin}" "{paths.app_dir / "scripts" / "mino.py"}" "$@"
 """
 
 
@@ -955,7 +993,7 @@ def _render_feishu_credential_directives(*roles: str) -> str:
     invalid = [role for role in roles if role not in credential_by_role]
     if invalid:
         raise ValueError(f"unsupported Feishu credential role: {invalid[0]}")
-    lines = ["Environment=PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1"]
+    lines = ["Environment=MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1"]
     lines.extend(
         f"LoadCredentialEncrypted={credential_by_role[role]}"
         for role in roles
@@ -970,7 +1008,7 @@ def _render_credential_directives(
 ) -> str:
     lines: list[str] = []
     if require_secure_feishu:
-        lines.append("Environment=PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1")
+        lines.append("Environment=MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1")
     for name in credential_names:
         lines.append(f"LoadCredentialEncrypted={name}")
     return "\n".join(lines)
@@ -982,7 +1020,7 @@ def _secure_feishu_exec(command: str, *, unit_name: str) -> str:
     if not unit_name.endswith(".service") or "/" in unit_name:
         raise ValueError("invalid systemd service name for secure Feishu exec")
     return (
-        "/usr/bin/env PM_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
+        "/usr/bin/env MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1 "
         f"CREDENTIALS_DIRECTORY=/run/credentials/{unit_name} {command}"
     )
 
@@ -1032,12 +1070,12 @@ def render_service_unit(
     if mode not in {"morning", "evening"}:
         raise ValueError(f"unsupported scheduled job mode: {mode}")
     description = (
-        "portfolio-management morning Futu sync and NAV job"
+        "Mino morning Futu sync and NAV job"
         if mode == "morning"
-        else "portfolio-management evening Futu holdings sync"
+        else "Mino evening Futu holdings sync"
     )
     unit_name = SERVICE_NAME if mode == "morning" else EVENING_SERVICE_NAME
-    schedule_script = paths.app_dir / "scripts" / "portfolio_scheduled_job.sh"
+    schedule_script = paths.app_dir / "scripts" / "mino_scheduled_job.sh"
     cred_block = (
         f"\n{_render_feishu_credential_directives('agent')}"
         if require_feishu_agent
@@ -1050,7 +1088,7 @@ def render_service_unit(
         has_credentials=require_feishu_agent,
     )
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
@@ -1066,7 +1104,7 @@ Environment=TZ=Asia/Shanghai
 {config_env_line}
 Environment=APP_DIR={paths.app_dir}
 Environment=PYTHON_BIN={paths.python_bin}
-Environment=PORTFOLIO_PM_BIN={paths.launcher_path}
+Environment=MINO_BIN={paths.launcher_path}
 EnvironmentFile={paths.env_file}{cred_block}
 ExecStart={exec_cmd}
 """
@@ -1084,17 +1122,17 @@ def render_cash_flow_service_unit(
         else ""
     )
     exec_cmd = _credential_exec(
-        f"{paths.launcher_path} cash-flow effects scan --json",
+        f"{paths.launcher_path} admin audit cash-flow effects scan --json",
         unit_name=CASH_FLOW_SERVICE_NAME,
         require_secure_feishu=require_feishu_agent,
         has_credentials=require_feishu_agent,
     )
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management Cash Flow effect discovery
+Description=Mino Cash Flow effect discovery
 Wants=network-online.target
 After=network-online.target
 
@@ -1143,11 +1181,11 @@ def render_api_service_unit(
         has_credentials=bool(creds),
     )
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management loopback HTTP API
+Description=Mino loopback HTTP API
 Wants=network-online.target
 After=network-online.target
 
@@ -1171,13 +1209,17 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
     from src.web.config import load_web_settings
 
     payload = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) if paths.config_file.exists() else {}
-    env = {} if paths.env_file.exists() else {"PM_DATA_DIR": str(paths.data_dir)}
-    keys = {"PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
-            "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR", "PM_WEB_API_BASE_URL"}
+    env = {} if paths.env_file.exists() else {"MINO_DATA_DIR": str(paths.data_dir)}
+    keys = {
+        "MINO_DATA_DIR", "MINO_SQLITE_DB_PATH", "MINO_CASH_FLOW_EFFECTS_DB_PATH", "MINO_OPERATION_STATE_DB_PATH",
+        "MINO_WEB_LISTEN_HOST", "MINO_WEB_PORT", "MINO_WEB_ALLOWED_CIDRS", "MINO_WEB_STATE_DIR", "MINO_WEB_API_BASE_URL",
+        "PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
+        "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR", "PM_WEB_API_BASE_URL",
+    }
     overrides = _read_target_env_deployment_overrides(paths.env_file, keys=keys)
     env.update(overrides)
     configured = enable or (isinstance(payload, dict) and "web" in payload) or any(
-        key.startswith("PM_WEB_") for key in overrides
+        key.startswith(("MINO_WEB_", "PM_WEB_")) for key in overrides
     )
     settings = load_web_settings(
         paths.config_file if paths.config_file.exists() else Path(os.devnull),
@@ -1189,7 +1231,7 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
 def _verify_web_auth(settings, *, run_user: str) -> None:
     from src.web.auth import _resolve_safe_auth_paths
 
-    hint = f'sudo -u "{run_user}" pm web auth init'
+    hint = f'sudo -u "{run_user}" mino admin auth init'
     try:
         uid = pwd.getpwnam(run_user).pw_uid
         _, auth, db = _resolve_safe_auth_paths(settings.auth_db_path, check_file=True)
@@ -1253,9 +1295,9 @@ def render_web_service_unit(paths: InstallPaths, *, run_user: str, settings=None
         return any(candidate.is_relative_to(root) for candidate in candidates for root in roots)
 
     protect_home = "no" if any(map(in_home, writes)) else "read-only" if any(map(in_home, reads)) else "yes"
-    config_line = _format_systemd_env_line("PORTFOLIO_CONFIG_FILE", str(_absolute_config_file(paths.config_file)))
+    config_line = _format_systemd_env_line("MINO_CONFIG_FILE", str(_absolute_config_file(paths.config_file)))
     return f"""[Unit]
-Description=portfolio-management read-only Web dashboard
+Description=Mino read-only Web dashboard
 Wants=network-online.target
 After=network-online.target
 
@@ -1299,17 +1341,17 @@ def render_quality_service_unit(
         else ""
     )
     exec_cmd = _credential_exec(
-        f"/usr/bin/flock -n {QUALITY_LOCK_FILE} {paths.launcher_path} quality refresh --json",
+        f"/usr/bin/flock -n {QUALITY_LOCK_FILE} {paths.launcher_path} admin job quality-refresh --json",
         unit_name=QUALITY_SERVICE_NAME,
         require_secure_feishu=require_feishu_agent,
         has_credentials=require_feishu_agent,
     )
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management quality artifact refresh
+Description=Mino quality artifact refresh
 Wants=network-online.target
 After=network-online.target
 
@@ -1337,17 +1379,17 @@ def render_receipt_service_unit(
         else ""
     )
     exec_cmd = _credential_exec(
-        f"/usr/bin/flock -n {RECEIPT_LOCK_FILE} {paths.launcher_path} receipts dispatch --limit 100 --confirm --json",
+        f"/usr/bin/flock -n {RECEIPT_LOCK_FILE} {paths.launcher_path} admin audit receipts dispatch --limit 100 --confirm --json",
         unit_name=RECEIPT_SERVICE_NAME,
         require_secure_feishu=require_feishu_agent,
         has_credentials=require_feishu_agent,
     )
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management durable receipt dispatcher
+Description=Mino durable receipt dispatcher
 Wants=network-online.target
 After=network-online.target
 
@@ -1374,13 +1416,13 @@ def render_sqlite_backup_service_unit(
         raise ValueError(f"unsupported SQLite backup quiesce mode: {quiesce_mode}")
     if timeout < 0:
         raise ValueError(f"SQLite backup timeout must be non-negative: {timeout}")
-    schedule_script = paths.app_dir / "scripts" / "portfolio_scheduled_job.sh"
+    schedule_script = paths.app_dir / "scripts" / "mino_scheduled_job.sh"
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management SQLite consistent recovery backup
+Description=Mino SQLite consistent recovery backup
 Wants=network-online.target
 After=network-online.target
 
@@ -1392,9 +1434,9 @@ Environment=TZ=Asia/Shanghai
 {config_env_line}
 Environment=APP_DIR={paths.app_dir}
 Environment=PYTHON_BIN={paths.python_bin}
-Environment=PORTFOLIO_PM_BIN={paths.launcher_path}
-Environment=PM_BACKUP_QUIESCE_MODE={quiesce_mode}
-Environment=PM_BACKUP_TIMEOUT={timeout}
+Environment=MINO_BIN={paths.launcher_path}
+Environment=MINO_BACKUP_QUIESCE_MODE={quiesce_mode}
+Environment=MINO_BACKUP_TIMEOUT={timeout}
 EnvironmentFile={paths.env_file}
 ExecStart=/usr/bin/flock -n {SQLITE_BACKUP_LOCK_FILE} {schedule_script} sqlite-backup
 RuntimeMaxSec=300
@@ -1403,11 +1445,11 @@ RuntimeMaxSec=300
 
 def render_holdings_event_service_unit(paths: InstallPaths, *, run_user: str) -> str:
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     return f"""[Unit]
-Description=portfolio-management Feishu holdings and cash-flow event listener
+Description=Mino Feishu holdings and cash-flow event listener
 Wants=network-online.target
 After=network-online.target
 
@@ -1419,7 +1461,7 @@ Environment=TZ=Asia/Shanghai
 {config_env_line}
 EnvironmentFile={paths.env_file}
 {_render_feishu_credential_directives("agent", "listener")}
-ExecStart={_secure_feishu_exec(f"{paths.launcher_path} events listen --confirm --json", unit_name=HOLDINGS_EVENT_SERVICE_NAME)}
+ExecStart={_secure_feishu_exec(f"{paths.launcher_path} admin audit events listen --confirm --json", unit_name=HOLDINGS_EVENT_SERVICE_NAME)}
 Restart=always
 RestartSec=5
 
@@ -1438,12 +1480,12 @@ def render_feishu_preflight_service_unit(
     lynx_credentials: Iterable[str] | None = None,
 ) -> str:
     config_env_line = _format_systemd_env_line(
-        "PORTFOLIO_CONFIG_FILE",
+        "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
     if storage_backend == "feishu" and not enable_lynx_api:
         return f"""[Unit]
-Description=portfolio-management local Feishu credential preflight
+Description=Mino local Feishu credential preflight
 
 [Service]
 Type=oneshot
@@ -1453,8 +1495,8 @@ Environment=TZ=Asia/Shanghai
 {config_env_line}
 EnvironmentFile={paths.env_file}
 {_render_feishu_credential_directives("agent", "listener")}
-ExecStart={_secure_feishu_exec(f"{paths.launcher_path} config doctor --require-secure-feishu --json", unit_name=FEISHU_PREFLIGHT_SERVICE_NAME)}
-ExecStart={_secure_feishu_exec(f"{paths.launcher_path} events status --json", unit_name=FEISHU_PREFLIGHT_SERVICE_NAME)}
+ExecStart={_secure_feishu_exec(f"{paths.launcher_path} admin config doctor --require-secure-feishu --json", unit_name=FEISHU_PREFLIGHT_SERVICE_NAME)}
+ExecStart={_secure_feishu_exec(f"{paths.launcher_path} admin audit events status --json", unit_name=FEISHU_PREFLIGHT_SERVICE_NAME)}
 """
 
     creds: list[str] = []
@@ -1482,15 +1524,15 @@ ExecStart={_secure_feishu_exec(f"{paths.launcher_path} events status --json", un
     cred_block = f"\n{cred_lines}" if cred_lines else ""
     doctor_flags = "--require-secure-feishu --json" if require_secure_feishu else "--json"
     exec_lines = [
-        f"ExecStart={_credential_exec(f'{paths.launcher_path} config doctor {doctor_flags}', unit_name=FEISHU_PREFLIGHT_SERVICE_NAME, require_secure_feishu=require_secure_feishu, has_credentials=bool(creds))}",
+        f"ExecStart={_credential_exec(f'{paths.launcher_path} admin config doctor {doctor_flags}', unit_name=FEISHU_PREFLIGHT_SERVICE_NAME, require_secure_feishu=require_secure_feishu, has_credentials=bool(creds))}",
     ]
     if storage_backend == "feishu":
         exec_lines.append(
-            f"ExecStart={_credential_exec(f'{paths.launcher_path} events status --json', unit_name=FEISHU_PREFLIGHT_SERVICE_NAME, require_secure_feishu=require_secure_feishu, has_credentials=bool(creds))}"
+            f"ExecStart={_credential_exec(f'{paths.launcher_path} admin audit events status --json', unit_name=FEISHU_PREFLIGHT_SERVICE_NAME, require_secure_feishu=require_secure_feishu, has_credentials=bool(creds))}"
         )
     exec_block = "\n".join(exec_lines)
     return f"""[Unit]
-Description=portfolio-management local Feishu credential preflight
+Description=Mino local Feishu credential preflight
 
 [Service]
 Type=oneshot
@@ -1958,7 +2000,7 @@ def _read_existing_sqlite_backup_unit_settings(units: dict[str, Path]) -> dict[s
                 ) from exc
             if had_continuation:
                 if any(
-                    key in {"PM_BACKUP_QUIESCE_MODE", "PM_BACKUP_TIMEOUT"}
+                    key in {"MINO_BACKUP_QUIESCE_MODE", "MINO_BACKUP_TIMEOUT", "PM_BACKUP_QUIESCE_MODE", "PM_BACKUP_TIMEOUT"}
                     for key, _ in assignments
                 ):
                     raise RuntimeError(
@@ -1967,34 +2009,34 @@ def _read_existing_sqlite_backup_unit_settings(units: dict[str, Path]) -> dict[s
                     )
                 continue
             for key, value in assignments:
-                if key == "PM_BACKUP_QUIESCE_MODE":
+                if key in {"MINO_BACKUP_QUIESCE_MODE", "PM_BACKUP_QUIESCE_MODE"}:
                     if preserved["quiesce_mode"] is not None:
                         raise RuntimeError(
-                            f"multiple PM_BACKUP_QUIESCE_MODE entries in existing SQLite backup service unit "
+                            f"multiple {key} entries in existing SQLite backup service unit "
                             f"{service_path}: cannot losslessly preserve multiple settings"
                         )
                     if value not in {"online", "maintenance"}:
                         raise RuntimeError(
-                            f"invalid PM_BACKUP_QUIESCE_MODE in existing SQLite backup service unit "
+                            f"invalid {key} in existing SQLite backup service unit "
                             f"{service_path}: {value!r}"
                         )
                     preserved["quiesce_mode"] = value
-                elif key == "PM_BACKUP_TIMEOUT":
+                elif key in {"MINO_BACKUP_TIMEOUT", "PM_BACKUP_TIMEOUT"}:
                     if preserved["timeout"] is not None:
                         raise RuntimeError(
-                            f"multiple PM_BACKUP_TIMEOUT entries in existing SQLite backup service unit "
+                            f"multiple {key} entries in existing SQLite backup service unit "
                             f"{service_path}: cannot losslessly preserve multiple settings"
                         )
                     if not _ASCII_NONNEGATIVE_INT_RE.fullmatch(value):
                         raise RuntimeError(
-                            f"invalid PM_BACKUP_TIMEOUT in existing SQLite backup service unit "
+                            f"invalid {key} in existing SQLite backup service unit "
                             f"{service_path}: {value!r}"
                         )
                     try:
                         preserved["timeout"] = int(value)
                     except ValueError as exc:
                         raise RuntimeError(
-                            f"invalid PM_BACKUP_TIMEOUT in existing SQLite backup service unit "
+                            f"invalid {key} in existing SQLite backup service unit "
                             f"{service_path}: {value!r}"
                         ) from exc
         if (
@@ -2004,7 +2046,7 @@ def _read_existing_sqlite_backup_unit_settings(units: dict[str, Path]) -> dict[s
         ):
             raise RuntimeError(
                 f"failed to parse existing SQLite backup service unit {service_path}: "
-                "missing required [Service] PM_BACKUP_QUIESCE_MODE or PM_BACKUP_TIMEOUT"
+                "missing required [Service] MINO_BACKUP_QUIESCE_MODE or MINO_BACKUP_TIMEOUT"
             )
 
     timer_path = units["sqlite_backup_timer"]
@@ -2475,7 +2517,7 @@ def _prepare_runtime_ownership(paths: InstallPaths, *, run_user: str) -> list[st
         return []
     targets = [paths.data_dir, paths.reports_dir]
     for db_name in (
-        "pm_operation_state.sqlite3",
+        "mino_operation_state.sqlite3",
         "portfolio.sqlite3",
         "cash_flow_effects.sqlite3",
     ):
@@ -2551,7 +2593,7 @@ def _render_systemd_credential_capability_probe(
             ),
         )
     return f"""[Unit]
-Description=portfolio-management systemd credential capability probe
+Description=Mino systemd credential capability probe
 
 [Service]
 Type=oneshot
@@ -2580,8 +2622,8 @@ def verify_systemd_credential_capability(
             "systemd credential capability unavailable: systemd-analyze"
         )
     try:
-        with tempfile.TemporaryDirectory(prefix="pm-systemd-credential-probe-") as tmp:
-            unit_path = Path(tmp) / "portfolio-credential-probe.service"
+        with tempfile.TemporaryDirectory(prefix="mino-systemd-credential-probe-") as tmp:
+            unit_path = Path(tmp) / "mino-credential-probe.service"
             unit_path.write_text(
                 _render_systemd_credential_capability_probe(credential_names),
                 encoding="utf-8",
@@ -2611,6 +2653,39 @@ def verify_systemd_credential_capability(
     }
 
 
+def detect_legacy_systemd_units(systemd_dir: Path) -> list[str]:
+    """Detect installed or active legacy portfolio-*.service/.timer units (fail-closed dual-service gate)."""
+    from src.maintenance.service_units import LEGACY_ALL_UNITS
+
+    found: list[str] = []
+    seen: set[str] = set()
+    if systemd_dir.is_dir():
+        for entry in sorted(systemd_dir.iterdir()):
+            name = entry.name
+            if name.startswith("portfolio-") and (name.endswith(".service") or name.endswith(".timer")):
+                if name not in seen:
+                    seen.add(name)
+                    found.append(name)
+    if systemd_dir.resolve(strict=False) == Path("/etc/systemd/system") and shutil.which("systemctl"):
+        for unit in LEGACY_ALL_UNITS:
+            if unit in seen:
+                continue
+            try:
+                res = subprocess.run(
+                    ["systemctl", "is-active", unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if res.stdout.strip() in {"active", "activating", "reloading"}:
+                    seen.add(unit)
+                    found.append(unit)
+            except OSError:
+                pass
+    return found
+
+
 def apply_install(args) -> dict:
     paths = build_paths(args)
     units = _unit_paths(paths)
@@ -2620,6 +2695,14 @@ def apply_install(args) -> dict:
             "Agent/Listener mapping before --apply"
         )
     _validate_install_args(args)
+    legacy_units = detect_legacy_systemd_units(paths.systemd_dir)
+    if legacy_units:
+        raise RuntimeError(
+            "LEGACY_SERVICE_ACTIVE: detected legacy portfolio-* systemd unit(s): "
+            + ", ".join(legacy_units)
+            + "; stop and disable legacy units and run `mino admin migrate-legacy --preview` "
+            "before installing or enabling Mino services"
+        )
     rendered_env = render_env_file(paths)
     legacy_role_sources = [
         *detect_legacy_feishu_role_env_keys(
@@ -2665,7 +2748,7 @@ def apply_install(args) -> dict:
         raise RuntimeError(
             "SQLite online backup timer cannot be enabled when service.backup_quiesce.enabled "
             "is false; enable service.backup_quiesce.enabled: true "
-            "(or PM_BACKUP_ONLINE_QUIESCE_ENABLED=true) before enabling, or use "
+            "(or MINO_BACKUP_ONLINE_QUIESCE_ENABLED=true) before enabling, or use "
             "--sqlite-backup-quiesce-mode maintenance"
         )
     role_mapping = verify_feishu_role_mapping(
@@ -2732,7 +2815,7 @@ def apply_install(args) -> dict:
             render_timer_unit(
                 on_calendar=args.morning_on_calendar,
                 service_name=SERVICE_NAME,
-                description="Run portfolio-management morning sync and NAV job",
+                description="Run Mino morning sync and NAV job",
             ),
             0o644,
             True,
@@ -2753,7 +2836,7 @@ def apply_install(args) -> dict:
             render_timer_unit(
                 on_calendar=args.evening_on_calendar,
                 service_name=EVENING_SERVICE_NAME,
-                description="Run portfolio-management evening Futu holdings sync",
+                description="Run Mino evening Futu holdings sync",
             ),
             0o644,
             True,
@@ -2773,7 +2856,7 @@ def apply_install(args) -> dict:
             render_timer_unit(
                 on_calendar=args.cash_flow_on_calendar,
                 service_name=CASH_FLOW_SERVICE_NAME,
-                description="Run portfolio-management Cash Flow scan every 15 minutes",
+                description="Run Mino Cash Flow scan every 15 minutes",
             ),
             0o644,
             True,
@@ -2805,7 +2888,7 @@ def apply_install(args) -> dict:
             render_interval_timer_unit(
                 interval=args.quality_refresh_interval,
                 service_name=QUALITY_SERVICE_NAME,
-                description="Refresh portfolio-management quality artifact",
+                description="Refresh Mino quality artifact",
             ),
             0o644,
             True,
@@ -2825,7 +2908,7 @@ def apply_install(args) -> dict:
             render_interval_timer_unit(
                 interval=args.receipt_dispatch_interval,
                 service_name=RECEIPT_SERVICE_NAME,
-                description="Retry portfolio-management durable receipts",
+                description="Retry Mino durable receipts",
             ),
             0o644,
             True,
@@ -2846,7 +2929,7 @@ def apply_install(args) -> dict:
             render_timer_unit(
                 on_calendar=unit_backup_on_calendar,
                 service_name=SQLITE_BACKUP_SERVICE_NAME,
-                description="Create portfolio-management SQLite consistent recovery backup",
+                description="Create Mino SQLite consistent recovery backup",
             ),
             0o644,
             True,
@@ -2951,7 +3034,7 @@ def apply_install(args) -> dict:
     result["systemd"]["feishu_role_mapping"] = role_mapping
     result["legacy_feishu_role_sources"]["detected"] = legacy_role_sources
     result["next_steps"] = [
-        "fill the explicit futu.profiles mappings and cash_flow.effects.cutover_date",
+        "configure explicit nav.accounts, optional futu.profiles mappings (if using Futu sync), and cash_flow.effects.cutover_date",
         f"systemctl start {FEISHU_PREFLIGHT_SERVICE_NAME}",
         f"systemctl status {TIMER_NAME} {EVENING_TIMER_NAME} {CASH_FLOW_TIMER_NAME} {RECEIPT_TIMER_NAME}",
         f"systemctl status {API_SERVICE_NAME}",
@@ -2966,7 +3049,7 @@ def _print_plan(payload: dict, *, as_json: bool) -> None:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     mode = "dry-run" if payload.get("dry_run") else "applied"
-    print(f"portfolio-management Linux install plan ({mode})")
+    print(f"Mino Linux install plan ({mode})")
     for key, value in payload.get("paths", {}).items():
         print(f"  {key}: {value}")
     systemd = payload.get("systemd", {})
@@ -2999,11 +3082,11 @@ def _print_plan(payload: dict, *, as_json: bool) -> None:
             print(f"    {path}: {status}")
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Install portfolio-management Linux systemd assets")
+    parser = argparse.ArgumentParser(description="Install Mino Linux systemd assets")
     parser.add_argument("--apply", action="store_true", help="write files; default is dry-run")
     parser.add_argument("--json", action="store_true", help="output JSON")
-    parser.add_argument("--app-dir", default="/opt/portfolio-management/current", help="checked-out application directory")
-    parser.add_argument("--config-dir", default="/etc/portfolio-management", help="configuration directory")
+    parser.add_argument("--app-dir", default="/opt/mino/current", help="checked-out application directory")
+    parser.add_argument("--config-dir", default="/etc/mino", help="configuration directory")
     parser.add_argument("--config-file", default=None, help="config YAML path; defaults to CONFIG_DIR/config.yaml")
     parser.add_argument("--env-file", default=None, help="systemd EnvironmentFile path")
     parser.add_argument(
@@ -3014,11 +3097,11 @@ def build_parser() -> argparse.ArgumentParser:
             "names only; no values are imported"
         ),
     )
-    parser.add_argument("--data-dir", default="/var/lib/portfolio-management/.data", help="runtime state/cache directory")
-    parser.add_argument("--reports-dir", default="/var/lib/portfolio-management/reports", help="report output directory")
+    parser.add_argument("--data-dir", default="/var/lib/mino/data", help="runtime state/cache directory")
+    parser.add_argument("--reports-dir", default="/var/lib/mino/reports", help="report output directory")
     parser.add_argument("--systemd-dir", default="/etc/systemd/system", help="systemd unit directory")
     parser.add_argument("--python", default=None, help="Python interpreter for systemd job")
-    parser.add_argument("--launcher", default="/usr/local/bin/pm", help="pm launcher path")
+    parser.add_argument("--launcher", default="/usr/local/bin/mino", help="mino launcher path")
     parser.add_argument("--run-user", default=_default_user(), help="systemd User for the oneshot service")
     parser.add_argument(
         "--morning-on-calendar",
@@ -3088,22 +3171,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--enable-lynx-api",
         action="store_true",
-        help="load pm-lynx-api-token encrypted credential into portfolio-management-api.service",
+        help="load mino-lynx-api-token encrypted credential into mino-api.service",
     )
     parser.add_argument(
         "--include-lynx-secondary-token",
         action="store_true",
-        help="also load pm-lynx-api-secondary-token during Lynx token rotation",
+        help="also load mino-lynx-api-secondary-token during Lynx token rotation",
     )
     parser.add_argument(
         "--include-lynx-read-token",
         action="store_true",
-        help="also load optional read-only pm-lynx-api-read-token credential",
+        help="also load optional read-only mino-lynx-api-read-token credential",
     )
     parser.add_argument(
         "--include-lynx-read-secondary-token",
         action="store_true",
-        help="also load optional pm-lynx-api-read-secondary-token credential",
+        help="also load optional mino-lynx-api-read-secondary-token credential",
     )
     parser.add_argument(
         "--quality-refresh-interval",

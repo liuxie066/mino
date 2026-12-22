@@ -123,7 +123,7 @@ def test_auth_preflight_rejects_before_writes(installation, monkeypatch, bad):
     else:
         db.unlink()
         db.mkdir()
-    with pytest.raises(RuntimeError, match='pm web auth init'):
+    with pytest.raises(RuntimeError, match='mino admin auth init'):
         install.apply_install(args)
     assert not commands
     assert not paths.systemd_dir.exists()

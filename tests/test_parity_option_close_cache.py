@@ -97,7 +97,7 @@ def seed_options(tmp_path, monkeypatch, *, include_options=True):
 def run_l2(data, path, storage, calendar):
     return verify_l2_parity(feishu_storage=storage, sqlite_path=path, accounts=['lx', 'sy', 'hb'],
         as_of_month='2026-01', price_fetcher=_FrozenPriceFetcher(), calendar=calendar, now_utc=NOW,
-        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3',
+        data_dir=data, effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3',
         existing_nav_date='2026-01-15', calculable_nav_date='2026-01-16')
 
 
@@ -110,7 +110,7 @@ def test_full_option_rounds_and_recovery(tmp_path, monkeypatch):
         if round_number == 3:
             bundle = tmp_path / 'backup'
             assert backup_consistent_recovery(out_dir=bundle, data_dir=data, db_path=path,
-                effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'pm_operation_state.sqlite3')['success']
+                effects_db_path=data / 'cash_flow_effects.sqlite3', operation_db_path=data / 'mino_operation_state.sqlite3')['success']
             data = tmp_path / 'restored-empty'
             assert not data.exists()
             assert restore_consistent_recovery(from_dir=bundle, target_data_dir=data, verify_only=False, confirm=True)['success']

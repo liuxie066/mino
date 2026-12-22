@@ -234,7 +234,7 @@ def test_empty_v1_and_v2_cold_start_retry_preserves_schema_version_and_write_seq
         data_dir=data_dir,
     )
     OperationStateStore(
-        db_path=data_dir / "pm_operation_state.sqlite3",
+        db_path=data_dir / "mino_operation_state.sqlite3",
         data_dir=data_dir,
     )
     monkeypatch.setattr(

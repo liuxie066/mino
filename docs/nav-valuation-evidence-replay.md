@@ -9,8 +9,8 @@ Holdings 或 cash-flow 校验，也不会接受本地路径或任意 JSON。
 用同一账户和日期重放：
 
 ```bash
-./pm daily-job \
-  --account lx \
+./mino admin job daily-job \
+  --account demo \
   --nav-date 2026-08-13 \
   --valuation-ref 'nav-valuation-evidence:v1:...' \
   --write --confirm --json
@@ -35,13 +35,13 @@ snapshot 仍由现有正式写入路径计算和保存。
 用当前纯 Holdings validator 重新验证，再要求 normalized digest 等于命令中的
 expected digest。不会修改或回滚当前 Holdings。
 
-先 preview。以下是 `lx / 2026-08-13` 的已确认输入：
+先 preview。以下为示例账户 `demo / 2026-08-13` 的命令模板（请替换为实际账户与失败回执中的已确认输入）：
 
 ```bash
-./pm nav evidence prepare-historical \
-  --account lx \
+./mino admin job nav-evidence \
+  --account demo \
   --nav-date 2026-08-13 \
-  --source-run-id 'daily-nav-job-20260814T081131264745-multi-00fc7d67:lx' \
+  --source-run-id 'daily-nav-job-20260814T081131264745-multi-00fc7d67:demo' \
   --expected-holdings-digest c5c224999115a39638ffc46e1e83cf49562804fea76d00df73af4e77286df815 \
   --expected-cash-flow-fingerprint 667bad901de6a740e84124c76d02bd9a3c14cc97982fdc97e91d6d4265b17009 \
   --source-effect-store-revision cfs_d39268c5b600401ab5b83eb367294984 \

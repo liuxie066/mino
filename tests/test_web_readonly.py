@@ -142,13 +142,13 @@ def test_pm_web_auth_init_imports_zero_heavy_modules(tmp_path: Path):
     script = f"""
 import getpass, json, sys
 sys.path.insert(0, {str(ROOT)!r})
-from scripts import pm as pm_cli
+from scripts import mino as mino_cli
 
 answers = iter(["cli-pass-01", "cli-pass-01"])
-getpass.getpass = lambda _p="": next(answers)
+getpass.getpass = lambda _p="", stream=None: next(answers)
 
-rc = pm_cli.main([
-    "web", "auth", "init",
+rc = mino_cli.main([
+    "admin", "auth", "init",
     "--username", "user",
     "--state-dir", {str(state_dir)!r},
     "--json",
@@ -158,10 +158,11 @@ print(json.dumps({{"loaded": sorted(sys.modules.keys())}}))
 """
     proc = subprocess.run(
         [sys.executable, "-c", script],
-        env={"PATH": "", "PM_DATA_DIR": str(data_dir)},
+        env={"PATH": "", "MINO_DATA_DIR": str(data_dir), "HOME": str(tmp_path / "home")},
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     lines = [line for line in proc.stdout.splitlines() if line.strip().startswith('{"loaded"')]
@@ -172,7 +173,7 @@ print(json.dumps({{"loaded": sorted(sys.modules.keys())}}))
         for mod in FORBIDDEN_MODULES
         if mod in loaded or any(name.startswith(mod + ".") for name in loaded)
     ]
-    assert violations == [], f"Forbidden heavy modules imported by pm web auth init: {violations}"
+    assert violations == [], f"Forbidden heavy modules imported by mino admin auth init: {violations}"
 
 
 def test_write_client_only_stdlib_and_web_no_forbidden_imports():

@@ -15,25 +15,25 @@ if str(REPO_ROOT) not in sys.path:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="portfolio-web",
+        prog="mino-web",
         description="Run the standalone Mino Web read-only server",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="path to config.yaml (defaults to PORTFOLIO_CONFIG_FILE or repo config.yaml)",
+        help="path to config.yaml (defaults to MINO_CONFIG_FILE or ~/.mino/config.yaml)",
     )
     parser.add_argument(
         "--host",
         default=None,
-        help="override numeric listen IP (overrides web.listen_host and PM_WEB_LISTEN_HOST)",
+        help="override numeric listen IP (overrides web.listen_host and MINO_WEB_LISTEN_HOST)",
     )
     parser.add_argument(
         "--port",
         type=int,
         default=None,
-        help="override listen port (overrides web.port and PM_WEB_PORT)",
+        help="override listen port (overrides web.port and MINO_WEB_PORT)",
     )
     return parser
 
@@ -68,9 +68,11 @@ def load_runtime(
 
     merged_env = dict(os.environ if environ is None else environ)
     if host is not None:
-        merged_env["PM_WEB_LISTEN_HOST"] = host
+        merged_env["MINO_WEB_LISTEN_HOST"] = host
+        merged_env.pop("PM_WEB_LISTEN_HOST", None)
     if port is not None:
-        merged_env["PM_WEB_PORT"] = str(port)
+        merged_env["MINO_WEB_PORT"] = str(port)
+        merged_env.pop("PM_WEB_PORT", None)
 
     settings = load_web_settings(config_path, environ=merged_env, repo_root=REPO_ROOT)
     auth = AuthStore(settings.auth_db_path, session_ttl_seconds=settings.session_ttl_seconds)
@@ -91,7 +93,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     uvicorn_kwargs = build_uvicorn_kwargs(settings)
     logging.getLogger(__name__).info(
-        "portfolio-web starting on %s:%s",
+        "mino-web starting on %s:%s",
         uvicorn_kwargs["host"],
         uvicorn_kwargs["port"],
     )

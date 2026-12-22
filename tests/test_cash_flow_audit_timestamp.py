@@ -235,7 +235,7 @@ def test_stale_local_plan_is_rejected_without_backup(tmp_path, monkeypatch):
 ])
 def test_cli_rejects_unsafe_arguments_before_storage(monkeypatch, overrides):
     from types import SimpleNamespace
-    from scripts.pm import cmd_cash_flow_effects_audit_timestamp
+    from src.cli.admin_ops import cmd_cash_flow_effects_audit_timestamp
     from src.feishu_storage import FeishuStorage
 
     monkeypatch.setattr(FeishuStorage, "__init__", lambda *_a, **_kw: pytest.fail("storage constructed"))
@@ -248,7 +248,7 @@ def test_cli_rejects_unsafe_arguments_before_storage(monkeypatch, overrides):
 def test_cli_plan_and_apply_use_saved_private_plan(tmp_path, monkeypatch, capsys):
     import json
     from types import SimpleNamespace
-    from scripts.pm import cmd_cash_flow_effects_audit_timestamp
+    from src.cli.admin_ops import cmd_cash_flow_effects_audit_timestamp
     from src import config, feishu_storage
 
     service, storage, _ = completed(tmp_path, monkeypatch)
