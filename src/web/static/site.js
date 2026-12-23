@@ -491,6 +491,8 @@ document.addEventListener('DOMContentLoaded', function () {
     accounts: [],
     view: 'overview',
     range: 'ytd',
+    customStart: '',
+    customEnd: '',
     metric: 'nav',
     holdingsView: 'broker',
     asOf: '',
@@ -510,6 +512,7 @@ document.addEventListener('DOMContentLoaded', function () {
     quality: null,
     formDirty: false,
     historySeq: 0,
+    historyLoaded: false,
     holdingsSeq: 0,
     manualHoldingsSeq: 0,
     cashSeq: 0,
@@ -1387,12 +1390,33 @@ document.addEventListener('DOMContentLoaded', function () {
       const b = node('button', label);
       b.type = 'button';
       b.setAttribute('aria-pressed', String(state[key] === value));
+      if (key === 'range' && value === 'custom') {
+        b.setAttribute('aria-expanded', String(!$('chart-custom-panel').hidden));
+        b.setAttribute('aria-controls', 'chart-custom-panel');
+      }
       b.addEventListener('click', guarded(async () => {
-        state[key] = value;
-        state.chartHoverIdx = null;
-        segments(id, values, key);
-        if (key === 'range') await loadHistory();
-        else renderChart();
+        if (key === 'range') {
+          if (value === 'custom') {
+            const panel = $('chart-custom-panel');
+            customEditSeq += 1;
+            clearCustomError();
+            panel.hidden = !panel.hidden;
+            if (!panel.hidden && state.range === 'custom') {
+              $('chart-start-date').value = state.customStart;
+              $('chart-end-date').value = state.customEnd;
+            }
+            b.setAttribute('aria-expanded', String(!panel.hidden));
+            if (!panel.hidden) $('chart-start-date').focus();
+          } else {
+            closeCustomPanel();
+            await loadHistory({range: value}, true);
+          }
+        } else {
+          state[key] = value;
+          state.chartHoverIdx = null;
+          segments(id, values, key);
+          renderChart();
+        }
       }));
       return b;
     }));
@@ -1440,12 +1464,12 @@ document.addEventListener('DOMContentLoaded', function () {
     const series = state.series || [];
     const valid = series.filter(r => r[state.metric] !== null && r[state.metric] !== undefined);
     chart.replaceChildren();
-    $('chart-anchor').textContent = state.historyAnchor
+    $('chart-anchor').textContent = (state.range === 'custom' ? '自定义 ' + state.customStart + ' ~ ' + state.customEnd + ' · ' : '') + (state.historyAnchor
       ? ('基准 ' + state.historyAnchor.date + ' · 单位净值 ' + fmtDecimal(state.historyAnchor.nav, 6))
-      : '—';
+      : '—');
     if (!valid.length) {
       paintChartReadout(null);
-      $('chart-note').replaceChildren(node('span', '暂无可绘制的数据，缺值不会补零'));
+      $('chart-note').replaceChildren(node('span', state.range === 'custom' && !series.length ? '所选区间暂无净值记录，请修改日期或选择快捷区间。' : state.range === 'custom' && state.metric !== 'nav' ? '暂无区间收益基准，可切换“净值”查看当日单位净值。' : '暂无可绘制的数据，缺值不会补零'));
       return;
     }
 
@@ -1669,15 +1693,75 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   });
 
-  async function loadHistory() {
+  const chartRanges = [['1m', '近一月'], ['3m', '近三月'], ['ytd', '今年以来'], ['1y', '近一年'], ['all', '全部'], ['custom', '自定义']];
+  let customEditSeq = 0;
+  function clearCustomError() {
+    $('chart-custom-error').hidden = true;
+    $('chart-custom-error').textContent = '';
+  }
+  for (const id of ['chart-start-date', 'chart-end-date']) {
+    $(id).addEventListener('input', () => { customEditSeq += 1; clearCustomError(); });
+  }
+  function closeCustomPanel() {
+    customEditSeq += 1;
+    $('chart-custom-panel').hidden = true;
+    clearCustomError();
+    segments('chart-ranges', chartRanges, 'range');
+  }
+  $('chart-custom-panel').addEventListener('submit', e => {
+    e.preventDefault();
+    guarded(async () => {
+      customEditSeq += 1;
+      const startField = $('chart-start-date');
+      const endField = $('chart-end-date');
+      const start = startField.value;
+      const end = endField.value;
+      const error = $('chart-custom-error');
+      let message = '';
+      if (startField.validity.badInput || endField.validity.badInput) message = '请填写有效日期（年份为 0001–9999）。';
+      else if (!start) message = '请选择开始日期后再应用。';
+      else if (!end) message = '请选择结束日期后再应用。';
+      else if (!startField.validity.valid || !endField.validity.valid) message = '请填写有效日期（年份为 0001–9999）。';
+      else if (start > end) message = '开始日期不能晚于结束日期，请调整起止日期后再应用。';
+      error.textContent = message;
+      error.hidden = !error.textContent;
+      if (error.textContent) return;
+      await loadHistory({range: 'custom', customStart: start, customEnd: end}, true);
+    })();
+  });
+
+  async function loadHistory(target = {range: state.range, customStart: state.customStart, customEnd: state.customEnd}, recoverInitialFailure = false) {
     const seq = ++state.historySeq;
-    const data = await api(path('nav-history', '?range=' + state.range));
-    if (!data || seq !== state.historySeq) return;
+    const editSeq = customEditSeq;
+    const account = state.account;
+    const generation = state.generation;
+    const query = new URLSearchParams({range: target.range});
+    if (target.range === 'custom') {
+      query.set('start_date', target.customStart);
+      query.set('end_date', target.customEnd);
+    }
+    let data;
+    try {
+      data = await api(path('nav-history', '?' + query), generation);
+    } catch (err) {
+      // An early user request must not leave initialization without a valid chart.
+      if (recoverInitialFailure && !state.historyLoaded && seq === state.historySeq && generation === state.generation && account === state.account) {
+        await loadHistory({range: 'ytd', preserveDraft: true});
+      }
+      throw err;
+    }
+    if (!data || seq !== state.historySeq || generation !== state.generation || account !== state.account || data.account !== account) return;
+    state.historyLoaded = true;
+    state.range = target.range;
+    state.customStart = target.range === 'custom' ? target.customStart : '';
+    state.customEnd = target.range === 'custom' ? target.customEnd : '';
     state.series = data.series || [];
     state.history = data.table_rows || [];
     state.historyFallback = data.range_fallback_reason;
     state.historyAnchor = data.anchor || null;
     state.chartHoverIdx = null;
+    if (!target.preserveDraft && editSeq === customEditSeq) closeCustomPanel();
+    else segments('chart-ranges', chartRanges, 'range');
     renderChart();
     renderHistoryTable();
   }
@@ -3120,6 +3204,10 @@ document.addEventListener('DOMContentLoaded', function () {
     state.account = $('investment-account').value;
     state.asOf = '';
     state.range = 'ytd';
+    state.historyLoaded = false;
+    state.customStart = state.customEnd = '';
+    $('chart-start-date').value = $('chart-end-date').value = '';
+    closeCustomPanel();
     state.metric = 'nav';
     state.holdingsView = 'broker';
     state.overview = null;
@@ -3172,8 +3260,9 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     segments('chart-metrics', [['nav', '净值'], ['period_return_pct', '收益率']], 'metric');
-    segments('chart-ranges', [['1m', '近一月'], ['3m', '近三月'], ['ytd', '今年以来'], ['1y', '近一年'], ['all', '全部']], 'range');
+    segments('chart-ranges', chartRanges, 'range');
 
+    const initialHistorySeq = state.historySeq;
     const data = await api(path('overview'), generation);
     if (!data) return;
     state.overview = data;
@@ -3200,7 +3289,10 @@ document.addEventListener('DOMContentLoaded', function () {
       })
     );
     $('snapshot-select').value = '';
-    await Promise.all([loadHistory(), loadHoldings(), loadManualHoldings(), loadCash()]);
+    // Initialization must also preserve drafts edited before history starts loading.
+    const historyLoad = state.historySeq === initialHistorySeq
+      ? loadHistory({range: 'ytd', preserveDraft: true}) : Promise.resolve();
+    await Promise.all([historyLoad, loadHoldings(), loadManualHoldings(), loadCash()]);
   }
 
   $('investment-account').addEventListener('change', guarded(switchAccount));

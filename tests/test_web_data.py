@@ -709,3 +709,43 @@ def test_r1_repository_fixes_futu_dup_dedup_blockers_fx_isolation_and_malformed_
     assert cf_res['nav_blockers']['pending_fx_count'] == 1
     assert cf_res['nav_blockers']['pending_effect_count'] == 2
     assert cf_res['nav_blockers']['total_blocker_count'] == 3
+
+
+def test_custom_nav_range_inclusive_anchor_empty_and_full_table(business):
+    _, client = business
+    all_rows = get(client, 'nav-history?range=all').json()['table_rows']
+    data = get(client, 'nav-history?range=custom&start_date=2026-12-14&end_date=2026-12-18').json()
+    assert [r['date'] for r in data['series']] == ['2026-12-14', '2026-12-15', '2026-12-16', '2026-12-18']
+    assert data['anchor'] == {'date': '2026-12-11', 'nav': '1.02'}
+    assert data['series'][-1]['period_return_pct'] == '3.9216'
+    assert data['series'][-1]['gap_dates'] == ['2026-12-17']
+    assert data['table_rows'] == all_rows
+    assert data['start_date'] == '2026-12-14' and data['end_date'] == '2026-12-18'
+    single = get(client, 'nav-history?range=custom&start_date=2026-12-18&end_date=2026-12-18').json()
+    assert len(single['series']) == 1 and single['series'][0]['period_return_pct'] == '0.9524'
+    first = get(client, 'nav-history?range=custom&start_date=2025-12-31&end_date=2025-12-31').json()
+    assert first['series'][0]['period_return_pct'] is None
+    for start, end in [('2026-12-17', '2026-12-17'), ('2030-01-01', '2030-01-02')]:
+        empty = get(client, f'nav-history?range=custom&start_date={start}&end_date={end}').json()
+        assert empty['series'] == [] and empty['anchor'] is None
+        assert empty['effective_range'] == 'custom' and empty['range_fallback_reason'] is None
+        assert empty['table_rows'] == all_rows
+    full = get(client, 'nav-history?range=custom&start_date=2000-01-01&end_date=2030-01-01').json()
+    assert len(full['series']) == len(all_rows)
+
+
+@pytest.mark.parametrize('query', [
+    'range=custom', 'range=custom&start_date=2026-01-01',
+    'range=custom&end_date=2026-01-01',
+    'range=custom&start_date=2026-02-30&end_date=2026-03-01',
+    'range=custom&start_date=20260101&end_date=2026-03-01',
+    'range=custom&start_date=2026-03-02&end_date=2026-03-01',
+    'range=all&start_date=2026-01-01', 'end_date=2026-01-01',
+    'range=custom&start_date=2026-01-01&start_date=2026-01-02&end_date=2026-03-01',
+    'range=custom&start_date=2026-01-01&end_date=2026-03-01&end_date=2026-03-02',
+    'range=all&range=custom', 'include_full_table=true&include_full_table=false',
+])
+def test_custom_nav_invalid_query(business, query):
+    response = get(business[1], 'nav-history?' + query)
+    assert response.status_code == 400
+    assert response.json()['error_code'] == 'INVALID_REQUEST'

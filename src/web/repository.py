@@ -673,23 +673,33 @@ class WebRepository:
                 'holdings_changed_after_snapshot': post['detected'], 'quality_summary': self._quality_summary(c, account),
                 'nav_blockers': self._nav_blockers(c, account)}
 
-    def _nav_history(self, c, account, range='ytd', include_full_table=True):
+    def _nav_history(self, c, account, range='ytd', include_full_table=True, start_date=None, end_date=None):
         records = self._navs(c, account)
         latest = date.fromisoformat(records[-1]['date']) if records else date.today()
-        start = None if range == 'all' else date(latest.year, 1, 1) if range == 'ytd' else latest-timedelta(days={'1m': 30, '3m': 90, '1y': 365}[range])
+        start = end = None
+        if range == 'custom':
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        elif range == 'ytd':
+            start = date(latest.year, 1, 1)
+        elif range != 'all':
+            start = latest - timedelta(days={'1m': 30, '3m': 90, '1y': 365}[range])
         anchors = [r for r in records if start and date.fromisoformat(r['date']) < start
                    and dec(r['nav']) is not None and dec(r['nav']) > 0
                    and (range != 'ytd' or date.fromisoformat(r['date']).year == latest.year-1)]
         fallback = range == 'ytd' and not anchors
-        selected = records if fallback or range == 'all' else [r for r in records if date.fromisoformat(r['date']) >= start]
+        selected = records if fallback or range == 'all' else [r for r in records if date.fromisoformat(r['date']) >= start
+                and (end is None or date.fromisoformat(r['date']) <= end)]
         valid = [r for r in selected if dec(r['nav']) is not None and dec(r['nav']) > 0]
         anchor = anchors[-1] if anchors else valid[0] if valid else None
+        if range == 'custom' and not valid:
+            anchor = None
         series = []
         for r in selected:
             series.append({k: r[k] for k in ('date', 'nav', 'total_value', 'pnl', 'cash_flow', 'daily_nav_change')} | r['gap_meta'] | {
                 'period_return_pct': number((dec(r['nav'])/dec(anchor['nav'])-1)*100, 4) if anchor and dec(r['nav']) is not None and (len(selected) > 1 or r['date'] > anchor['date']) else None})
         fields = ['date', *NAV_FIELDS, 'daily_nav_change', 'finality_status', 'has_holdings_snapshot', 'gap_meta', 'metric_null_reasons']
         return {'success': True, 'composite_nav_supported': False, 'account': account,
+                'start_date': start_date, 'end_date': end_date,
                 'requested_range': range, 'effective_range': 'all' if fallback else range,
                 'range_fallback_reason': 'MISSING_PRIOR_YEAR_ANCHOR' if fallback else None,
                 'anchor': {'date': anchor['date'], 'nav': anchor['nav']} if anchor else None, 'series': series,
