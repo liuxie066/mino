@@ -1693,3 +1693,310 @@ def test_custom_nav_draft_lifecycle_and_initial_failure(tmp_path):
         await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
 
     run_chrome_flow(tmp_path, flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
+    """#167: Live CNY cash/MMF balance displays market value directly while preserving T+1 weight and other asset semantics."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_167_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE nav_history SET total_value='1000000.00' WHERE account='acct_primary' AND date='2026-12-18'")
+            db.execute("DELETE FROM holdings WHERE account IN ('acct_primary', 'acct_secondary')")
+            db.execute("DELETE FROM holdings_snapshot WHERE account IN ('acct_primary', 'acct_secondary')")
+            db.execute("ALTER TABLE holdings_snapshot RENAME TO hs_167_orig")
+            db.execute("CREATE TABLE holdings_snapshot AS SELECT * FROM hs_167_orig")
+
+            # acct_primary: only CNY cash/MMF changed or added, plus unchanged Futu CNY-CASH, zeroed CNY-CASH, historical 2026-12-16
+            primary_live = [
+                ('p167-1', '中金财富', 'CNY-CASH', '人民币现金', 'cash', '150000', 'CNY', '现金', 'manual', None),
+                ('p167-2', '中金财富', 'CNY-MMF', '人民币货基', 'mmf', '50000', 'CNY', '现金', 'manual', None),
+                ('p167-3', '富途', 'CNY-CASH', '富途现金', 'cash', '200000', 'CNY', '现金', 'futu_sync', None),
+                ('p167-4', '招商证券', 'CNY-CASH', '清零现金', 'cash', '0', 'CNY', '现金', 'manual', None),
+            ]
+            for rid, broker, aid, name, kind, qty, ccy, region, src, mult in primary_live:
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,data_source,contract_multiplier,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    (rid, 'acct_primary', broker, aid, name, kind, qty, ccy, region, src, mult, '2026-12-18T02:00:00Z', '2026-12-18T02:00:00Z'),
+                )
+            primary_snaps = [
+                ('2026-12-18', '中金财富', 'CNY-CASH', '人民币现金', '100000', 'CNY', '1.00', '100000.00'),
+                ('2026-12-18', '富途', 'CNY-CASH', '富途现金', '200000', 'CNY', '1.00', '200000.00'),
+                ('2026-12-16', '中金财富', 'CNY-CASH', '人民币现金', '80000', 'CNY', '1.00', '80000.00'),
+            ]
+            for idx, (day, broker, aid, name, qty, ccy, px, mv) in enumerate(primary_snaps):
+                db.execute(
+                    "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f'p167-s-{idx}', day, 'acct_primary', aid, name, broker, qty, ccy, px, px, mv, f'p167-s-{idx}', day + 'T00:15:00Z'),
+                )
+
+            # acct_secondary: mixed changed CNY cash/MMF + changed foreign cash + stock/fund/option/pending
+            secondary_live = [
+                ('s167-1', '中金财富', 'CNY-CASH', '人民币现金', 'cash', '2000', 'CNY', '现金', 'manual', None),
+                ('s167-2', 'IBKR', 'USD-CASH', '美元现金', 'cash', '800', 'USD', '现金', 'manual', None),
+                ('s167-3', '中金财富', '600519.SH', '测试股票', 'a_stock', '20', 'CNY', '中国资产', 'manual', None),
+                ('s167-4', '中金财富', '510300.SH', '测试基金', 'exchange_fund', '200', 'CNY', '中国资产', 'manual', None),
+                ('s167-5', 'IBKR', 'OPT-2026', '测试期权', 'option', '2', 'USD', '美国资产', 'manual', 100),
+                ('s167-6', '富途', 'CNY-FUTU-PENDING', '富途在途资产', 'other', '500', 'CNY', '现金', 'futu_sync', None),
+            ]
+            for rid, broker, aid, name, kind, qty, ccy, region, src, mult in secondary_live:
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,data_source,contract_multiplier,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    (rid, 'acct_secondary', broker, aid, name, kind, qty, ccy, region, src, mult, '2026-12-18T02:00:00Z', '2026-12-18T02:00:00Z'),
+                )
+            secondary_snaps = [
+                ('2026-12-18', '中金财富', 'CNY-CASH', '人民币现金', '1000', 'CNY', '1.00', '1000.00', None),
+                ('2026-12-18', 'IBKR', 'USD-CASH', '美元现金', '500', 'USD', '1.00', '3600.00', None),
+                ('2026-12-18', '中金财富', '600519.SH', '测试股票', '10', 'CNY', '100.00', '1000.00', None),
+                ('2026-12-18', '中金财富', '510300.SH', '测试基金', '100', 'CNY', '4.00', '400.00', None),
+                ('2026-12-18', 'IBKR', 'OPT-2026', '测试期权', '1', 'USD', '5.00', '3600.00', 100),
+                ('2026-12-18', '富途', 'CNY-FUTU-PENDING', '富途在途资产', '200', 'CNY', '1.00', '200.00', None),
+            ]
+            for idx, (day, broker, aid, name, qty, ccy, px, mv, mult) in enumerate(secondary_snaps):
+                db.execute(
+                    "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,contract_multiplier,dedup_key,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f's167-s-{idx}', day, 'acct_secondary', aid, name, broker, qty, ccy, px, px, mv, mult, f's167-s-{idx}', day + 'T00:15:00Z'),
+                )
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_167_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("document.querySelectorAll('#holdings-table tbody tr.group-broker').length === 2")
+
+        # 1. acct_primary: changed CNY-CASH & added CNY-MMF display live balance, 1.00 CNY price, no 待估值, weight — with T+1 tooltip
+        p_rows = await evaluate("""(() => {
+            const read = name => {
+                const tr = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total') && r.textContent.includes(name));
+                const price = tr.querySelector('[data-col=price]');
+                const mv = tr.querySelector('[data-col=market_value]');
+                const wt = tr.querySelector('[data-col=weight]');
+                return {
+                    stale: tr.textContent.includes('待估值'),
+                    price: price.textContent,
+                    priceTitle: price.title,
+                    mv: mv.textContent,
+                    wt: wt.textContent,
+                    wtTitle: wt.title,
+                };
+            };
+            const groups = [...document.querySelectorAll('#holdings-table tbody tr.group-broker')].map(r => r.textContent);
+            return {
+                cashChanged: read('人民币现金'),
+                mmfAdded: read('人民币货基'),
+                futuUnchanged: read('富途现金'),
+                groups,
+                noticeHidden: document.getElementById('holdings-update').hidden,
+                noticeText: document.getElementById('holdings-update').textContent,
+            };
+        })()""")
+        assert p_rows['cashChanged']['stale'] is False and p_rows['cashChanged']['mv'] == '150,000.00', p_rows
+        assert p_rows['cashChanged']['price'] == '1.00 CNY' and p_rows['cashChanged']['priceTitle'] == '', p_rows
+        assert p_rows['cashChanged']['wt'] == '—' and 'T+1' in p_rows['cashChanged']['wtTitle'] and '定稿总资产' in p_rows['cashChanged']['wtTitle'], p_rows
+        assert p_rows['mmfAdded']['stale'] is False and p_rows['mmfAdded']['mv'] == '50,000.00', p_rows
+        assert p_rows['mmfAdded']['price'] == '1.00 CNY' and p_rows['mmfAdded']['wt'] == '—' and 'T+1' in p_rows['mmfAdded']['wtTitle'], p_rows
+        assert p_rows['futuUnchanged']['stale'] is False and p_rows['futuUnchanged']['mv'] == '200,000.00' and p_rows['futuUnchanged']['wt'] == '20.00%' and p_rows['futuUnchanged']['wtTitle'] == '', p_rows
+        assert any('中金财富' in g and '¥200,000.00' in g and '%' not in g for g in p_rows['groups']), p_rows
+        assert any('富途' in g and '¥200,000.00' in g and '20.00%' in g for g in p_rows['groups']), p_rows
+        assert not p_rows['noticeHidden'] and '待估值' not in p_rows['noticeText'] and '实时余额' in p_rows['noticeText'], p_rows
+
+        # Detail drawer matches live CNY balance
+        await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r => r.textContent.includes('人民币货基')).querySelector('.row-title-btn').click()")
+        await wait("document.getElementById('asset-detail-dialog').open")
+        detail = await evaluate("document.getElementById('asset-detail-body').textContent")
+        assert '¥50,000.00' in detail and '1.00 CNY' in detail, detail
+        await evaluate("document.querySelector('[data-close=asset-detail-dialog]').click()")
+
+        # 2. Merged view CASH+MMF sums valid members (150k + 50k + 200k = 400k), no 待估值, weight — (never partial 20.00%)
+        await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=merged]').click()")
+        await wait("document.querySelector('#holdings-table tbody').textContent.includes('CASH+MMF')")
+        merged = await evaluate("""(() => {
+            const tr = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total') && r.textContent.includes('CASH+MMF'));
+            return {
+                stale: tr.textContent.includes('待估值'),
+                price: tr.querySelector('[data-col=price]').textContent,
+                mv: tr.querySelector('[data-col=market_value]').textContent,
+                wt: tr.querySelector('[data-col=weight]').textContent,
+                wtTitle: tr.querySelector('[data-col=weight]').title,
+            };
+        })()""")
+        assert merged['stale'] is False and merged['price'] == '—' and merged['mv'] == '400,000.00' and merged['wt'] == '—' and 'T+1' in merged['wtTitle'], merged
+
+        # 3. Zeroed CNY-CASH keeps zero semantics; historical as_of keeps frozen snapshot semantics
+        await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=broker]').click()")
+        await evaluate("const cb=document.getElementById('holding-include-zero');cb.checked=true;cb.dispatchEvent(new Event('change'));")
+        await wait("document.getElementById('holdings-table').textContent.includes('清零现金')")
+        zero_row = await evaluate("""(() => {
+            const tr = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => r.textContent.includes('清零现金'));
+            return { zero: tr.textContent.includes('已清零'), stale: tr.textContent.includes('待估值'), mv: tr.querySelector('[data-col=market_value]').textContent, wt: tr.querySelector('[data-col=weight]').textContent, price: tr.querySelector('[data-col=price]').textContent };
+        })()""")
+        assert zero_row == {'zero': True, 'stale': False, 'mv': '0.00', 'wt': '0.00%', 'price': '—'}, zero_row
+
+        await evaluate("const s=document.getElementById('snapshot-select');s.value='2026-12-16';s.dispatchEvent(new Event('change'));")
+        await wait("!document.getElementById('historical-notice').hidden && document.getElementById('holdings-table').textContent.includes('80,000.00')")
+        assert await evaluate("document.getElementById('holdings-update').hidden")
+
+        # 4. acct_secondary: changed USD-CASH / stock / fund / option / CNY-FUTU-PENDING stay 待估值 and hide stale MV; CASH+MMF stays 待估值
+        await evaluate("const a=document.getElementById('investment-account');a.value='acct_secondary';a.dispatchEvent(new Event('change'));")
+        await wait("document.getElementById('holdings-table').textContent.includes('美元现金') && document.getElementById('holdings-table').textContent.includes('测试期权')")
+        sec = await evaluate("""(() => {
+            const read = name => {
+                const tr = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total') && r.textContent.includes(name));
+                return { stale: tr.textContent.includes('待估值'), mv: tr.querySelector('[data-col=market_value]').textContent, price: tr.querySelector('[data-col=price]').textContent };
+            };
+            return {
+                cnyCash: read('人民币现金'),
+                usdCash: read('美元现金'),
+                stock: read('测试股票'),
+                fund: read('测试基金'),
+                opt: read('测试期权'),
+                pending: read('富途在途资产'),
+                notice: document.getElementById('holdings-update').textContent,
+            };
+        })()""")
+        assert sec['cnyCash'] == {'stale': False, 'mv': '2,000.00', 'price': '1.00 CNY'}, sec
+        for key in ('usdCash', 'stock', 'fund', 'opt', 'pending'):
+            assert sec[key] == {'stale': True, 'mv': '—', 'price': '—'}, (key, sec)
+        assert '待估值' in sec['notice'], sec
+
+        await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=merged]').click()")
+        await wait("document.querySelector('#holdings-table tbody').textContent.includes('CASH+MMF')")
+        sec_merged = await evaluate("""(() => {
+            const tr = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total') && r.textContent.includes('CASH+MMF'));
+            return { stale: tr.textContent.includes('待估值'), mv: tr.querySelector('[data-col=market_value]').textContent, wt: tr.querySelector('[data-col=weight]').textContent };
+        })()""")
+        assert sec_merged == {'stale': True, 'mv': '—', 'wt': '—'}, sec_merged
+
+    harness.run_chrome_flow(tmp_path / 'chrome-167', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_shared_delete_dialog_close_race_and_isolation_chrome(tmp_path, monkeypatch):
+    """#166: Late/normal close on shared delete dialog, cross-record preview isolation, and cancel performs zero DELETE."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_166_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute(
+                "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,asset_class,data_source,row_version,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                ('h166-1', 'acct_primary', '中金财富', '510300.SH', '沪深300ETF', 'exchange_fund', '100', 'CNY', '中国资产', 'manual', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z'),
+            )
+            db.execute("DELETE FROM cash_flow WHERE account='acct_primary'")
+            db.executemany(
+                "INSERT INTO cash_flow(record_id,flow_date,account,broker,amount,currency,flow_type,exchange_rate,cny_amount,source,remark,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,'1.0000',?,'manual',?,?,?)",
+                [
+                    ('cf166-1', '2026-12-18', 'acct_primary', '中金财富', '50000', 'CNY', 'DEPOSIT', '50000.00', '流水A', '2026-12-18T01:00:00Z', '2026-12-18T01:00:00Z'),
+                    ('cf166-2', '2026-12-17', 'acct_primary', '中金财富', '80000', 'CNY', 'DEPOSIT', '80000.00', '流水B', '2026-12-17T01:00:00Z', '2026-12-17T01:00:00Z'),
+                ],
+            )
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_166_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("document.querySelector('#holdings-table button[data-action=delete]') !== null")
+
+        # Install controlled /delete-preview responder, close-event counter, and DELETE request recorder
+        await evaluate(r"""(() => {
+            window.__origFetch166 = window.fetch;
+            window.__deleteCalls = [];
+            window.__closeEvents = 0;
+            window.__pendingPreviews = {};
+            document.getElementById('delete-confirm-dialog').addEventListener('close', () => { window.__closeEvents += 1; });
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                if (opts && opts.method === 'DELETE') window.__deleteCalls.push(s);
+                if (s.includes('/delete-preview')) {
+                    const key = s.includes('cf166-1') ? 'cf166-1' : s.includes('cf166-2') ? 'cf166-2' : 'other';
+                    if (window.__holdPreview && window.__holdPreview[key]) {
+                        const payload = await new Promise(resolve => { window.__pendingPreviews[key] = resolve; });
+                        return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                    }
+                    const rev = key === 'cf166-2';
+                    return new Response(JSON.stringify({
+                        success: true, requires_reversal_choice: rev, target_rows: [], preview_hash: 'prev-' + key,
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetch166(url, opts);
+            };
+        })()""")
+
+        # 1. Late-arriving old close: cancel holding delete and immediately reopen cash delete in same turn
+        await evaluate("window.__holdPreview = { 'cf166-1': true }; document.querySelector('#holdings-table button[data-action=delete]').click();")
+        await wait("document.getElementById('delete-confirm-dialog').open")
+        await evaluate("""(() => {
+            window.__closeBefore = window.__closeEvents;
+            document.querySelector('[data-close=delete-confirm-dialog]').click();
+            document.querySelector('#workspace-nav [data-view=cash]').click();
+            const rowA = [...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水A'));
+            rowA.querySelector('button[data-action=delete]').click();
+        })()""")
+        # Wait until the queued native close event from holding cancel has actually arrived while cash delete is open
+        await wait("window.__closeEvents > window.__closeBefore && typeof window.__pendingPreviews['cf166-1'] === 'function'")
+        assert await evaluate("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-confirm-dialog').contains(document.activeElement)")
+        await evaluate("window.__pendingPreviews['cf166-1']({ success: true, requires_reversal_choice: false, target_rows: [], preview_hash: 'p-late' }); delete window.__pendingPreviews['cf166-1'];")
+        await wait("document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额') && !document.getElementById('cash-delete-submit').disabled")
+
+        # 2. Normal close order: cancel and wait for close event to settle, then reopen cash delete normally
+        await evaluate("window.__holdPreview = {}; window.__closeBefore = window.__closeEvents; document.querySelector('[data-close=delete-confirm-dialog]').click();")
+        await wait("!document.getElementById('delete-confirm-dialog').open && window.__closeEvents > window.__closeBefore")
+        await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水A')).querySelector('button[data-action=delete]').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额') && !document.getElementById('cash-delete-submit').disabled")
+        await evaluate("window.__closeBefore = window.__closeEvents; document.querySelector('[data-close=delete-confirm-dialog]').click();")
+        await wait("!document.getElementById('delete-confirm-dialog').open && window.__closeEvents > window.__closeBefore")
+
+        # 3. Switching records: stale slow preview for cf166-1 must NOT overwrite cf166-2 or a reopened holding delete
+        await evaluate("window.__holdPreview = { 'cf166-1': true }; [...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水A')).querySelector('button[data-action=delete]').click();")
+        await wait("document.getElementById('delete-confirm-dialog').open && typeof window.__pendingPreviews['cf166-1'] === 'function'")
+        await evaluate("""(() => {
+            document.querySelector('[data-close=delete-confirm-dialog]').click();
+            const rowB = [...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水B'));
+            rowB.querySelector('button[data-action=delete]').click();
+        })()""")
+        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-preview-card').textContent.includes('已调整过手工现金余额')")
+        await evaluate("window.__pendingPreviews['cf166-1']({ success: true, requires_reversal_choice: false, target_rows: [], preview_hash: 'stale-a' }); delete window.__pendingPreviews['cf166-1'];")
+        await evaluate("new Promise(r => setTimeout(r, 40))")
+        state_b = await evaluate("""({
+            summary: document.getElementById('cash-delete-summary').textContent,
+            preview: document.getElementById('delete-preview-card').textContent,
+            revHidden: document.getElementById('delete-reversal-wrap').hidden,
+            submitDisabled: document.getElementById('cash-delete-submit').disabled,
+        })""")
+        assert '80,000.00' in state_b['summary'] and '已调整过手工现金余额' in state_b['preview'] and not state_b['revHidden'] and state_b['submitDisabled'], state_b
+
+        # Switch from in-flight cash preview to holding delete and resolve stale cash preview -> holding modal stays clean
+        await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click();")
+        await wait("!document.getElementById('delete-confirm-dialog').open")
+        await evaluate("window.__holdPreview = { 'cf166-1': true }; [...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水A')).querySelector('button[data-action=delete]').click();")
+        await wait("typeof window.__pendingPreviews['cf166-1'] === 'function'")
+        await evaluate("""(() => {
+            document.querySelector('[data-close=delete-confirm-dialog]').click();
+            document.querySelector('#workspace-nav [data-view=holdings]').click();
+            document.querySelector('#holdings-table button[data-action=delete]').click();
+        })()""")
+        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-confirm-title').textContent === '删除手工持仓'")
+        await evaluate("window.__pendingPreviews['cf166-1']({ success: true, requires_reversal_choice: false, target_rows: [], preview_hash: 'stale-to-holding' }); delete window.__pendingPreviews['cf166-1'];")
+        await evaluate("new Promise(r => setTimeout(r, 40))")
+        assert await evaluate("document.getElementById('delete-confirm-title').textContent === '删除手工持仓' && document.getElementById('delete-preview-card').hidden && !document.getElementById('cash-delete-submit').disabled")
+
+        # 4. Cancel performs zero DELETE requests and preserves all rows
+        await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click();")
+        await wait("!document.getElementById('delete-confirm-dialog').open")
+        assert await evaluate("window.__deleteCalls.length") == 0
+        assert await evaluate("document.getElementById('holdings-table').textContent.includes('沪深300ETF')")
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("document.querySelectorAll('#cash-table tbody tr').length === 2")
+        await evaluate("window.fetch = window.__origFetch166")
+
+    harness.run_chrome_flow(tmp_path / 'chrome-166', flow)

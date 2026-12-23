@@ -777,6 +777,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
       });
       dialog.addEventListener('close', () => {
+        if (dialog.open) return;
         state.formDirty = false;
         const meta = dialogMeta.get(dialog);
         if (!meta) return;
@@ -1242,30 +1243,21 @@ document.addEventListener('DOMContentLoaded', function () {
       for (const live of liveRows) {
         const sk = live.broker + '||' + String(live.asset_id || '').trim().toUpperCase();
         const snap = snapByKey.get(sk) || null;
-        const liveCat = categoryFromType(live.asset_id, live.asset_type, live.contract_multiplier);
-        const matchesSnap = Boolean(
-          snap
-          && snap.market_value_cny !== null
-          && live.quantity !== null
-          && snap.quantity !== null
-          && decimalCompare(live.quantity, snap.quantity) === 0
-          && String(live.currency || '').toUpperCase() === String(snap.currency || '').toUpperCase()
-          && String(live.contract_multiplier ?? '') === String(snap.contract_multiplier ?? '')
-          && (!snap.normalized_category || snap.normalized_category === liveCat)
-        );
+        const val = evaluateLiveHoldingValuation(live, snap);
         members.push({
           broker: live.broker,
           asset_id: live.asset_id,
           asset_name: live.asset_name || (snap && snap.asset_name) || live.asset_id,
           asset_type: live.asset_type || (snap && snap.asset_type) || '',
           asset_class: live.asset_class || (snap && snap.asset_class) || '—',
-          normalized_category: liveCat,
+          normalized_category: val.normCat,
           currency: live.currency,
           quantity: live.quantity,
           avg_cost: live.avg_cost,
-          price: matchesSnap ? snap.price : null,
-          market_value_cny: matchesSnap ? snap.market_value_cny : null,
-          weight: matchesSnap ? snap.weight : null,
+          price: val.price,
+          market_value_cny: val.market_value_cny,
+          weight: val.weight,
+          weight_pending_t1: val.weight_pending_t1,
           data_source: live.data_source || (snap && snap.data_source) || '',
         });
       }
@@ -1313,13 +1305,16 @@ document.addEventListener('DOMContentLoaded', function () {
     const totalQty = qtyApplicable && members.length ? decimalSum(members.map(m => m.quantity)) : null;
 
     const kpiStrip = node('div', undefined, 'detail-kpi-strip');
-    const addStat = (label, value) => {
+    const addStat = (label, value, title) => {
       const box = node('div', undefined, 'detail-kpi-item');
-      box.append(node('span', label, 'detail-kpi-label'), node('span', value, 'detail-kpi-val'));
+      const valEl = node('span', value, 'detail-kpi-val');
+      if (title) valEl.title = title;
+      box.append(node('span', label, 'detail-kpi-label'), valEl);
       kpiStrip.append(box);
     };
+    const weightPendingT1 = totalMv !== null && totalWeight === null && members.some(m => m.weight_pending_t1);
     addStat(mode === 'historical' ? '快照估值 · 人民币' : '最新估值 · 人民币', totalMv !== null ? fmtCny(totalMv, false) : '—');
-    addStat('组合占比', totalWeight !== null ? fmtPercentDecimal(totalWeight) : '—');
+    addStat('组合占比', totalWeight !== null ? fmtPercentDecimal(totalWeight) : '—', weightPendingT1 ? WEIGHT_PENDING_T1_TITLE : undefined);
     body.append(kpiStrip);
 
     const kv = node('div', undefined, 'kv-list');
@@ -1873,6 +1868,39 @@ document.addEventListener('DOMContentLoaded', function () {
     return assetType ? 'other' : 'historical_unknown';
   }
 
+  const WEIGHT_PENDING_T1_TITLE = '占比按 T+1 定稿总资产计算，待下次定稿更新';
+
+  function evaluateLiveHoldingValuation(live, snap) {
+    const normCat = categoryFromType(live.asset_id, live.asset_type, live.contract_multiplier);
+    const hasQty = parseDecimalParts(live.quantity) !== null;
+    const liveQtyZero = hasQty && decimalSign(live.quantity) === 0;
+    const snapshotMatchesLive = Boolean(
+      snap
+      && snap.market_value_cny !== null
+      && live.quantity !== null
+      && snap.quantity !== null
+      && decimalCompare(live.quantity, snap.quantity) === 0
+      && String(live.currency || '').toUpperCase() === String(snap.currency || '').toUpperCase()
+      && String(live.contract_multiplier ?? '') === String(snap.contract_multiplier ?? '')
+      && (!snap.normalized_category || snap.normalized_category === normCat)
+    );
+    const valuationValid = snapshotMatchesLive && !liveQtyZero;
+    const liveCnyCash = !valuationValid
+      && !liveQtyZero
+      && hasQty
+      && (normCat === 'cash' || normCat === 'mmf')
+      && String(live.currency || '').trim().toUpperCase() === 'CNY';
+    return {
+      normCat,
+      liveQtyZero,
+      price: valuationValid ? snap.price : (liveCnyCash ? '1' : null),
+      market_value_cny: liveQtyZero ? '0.00' : (valuationValid ? snap.market_value_cny : (liveCnyCash ? live.quantity : null)),
+      weight: liveQtyZero ? '0.000000' : (valuationValid ? snap.weight : null),
+      valuation_stale: !valuationValid && !liveQtyZero && !liveCnyCash,
+      weight_pending_t1: liveCnyCash,
+    };
+  }
+
   function buildUnifiedCurrentRows() {
     const snapData = state.latestHoldings || state.holdings || {};
     const liveData = state.manualHoldings || {};
@@ -1884,20 +1912,8 @@ document.addEventListener('DOMContentLoaded', function () {
     for (const live of liveData.items || []) {
       const key = live.broker + '||' + String(live.asset_id || '').trim().toUpperCase();
       const snap = snapMap.get(key) || null;
-      const normCat = categoryFromType(live.asset_id, live.asset_type, live.contract_multiplier);
-      const qtyApplicable = !['cash', 'mmf', 'pending_asset'].includes(normCat);
-      const liveQtyZero = live.quantity !== null && decimalSign(live.quantity) === 0;
-      const snapshotMatchesLive = Boolean(
-        snap
-        && snap.market_value_cny !== null
-        && live.quantity !== null
-        && snap.quantity !== null
-        && decimalCompare(live.quantity, snap.quantity) === 0
-        && String(live.currency || '').toUpperCase() === String(snap.currency || '').toUpperCase()
-        && String(live.contract_multiplier ?? '') === String(snap.contract_multiplier ?? '')
-        && (!snap.normalized_category || snap.normalized_category === normCat)
-      );
-      const valuationValid = snapshotMatchesLive && !liveQtyZero;
+      const val = evaluateLiveHoldingValuation(live, snap);
+      const qtyApplicable = !['cash', 'mmf', 'pending_asset'].includes(val.normCat);
       detailRows.push({
         asset_id: live.asset_id,
         asset_name: live.asset_name || (snap && snap.asset_name) || live.asset_id,
@@ -1908,12 +1924,13 @@ document.addEventListener('DOMContentLoaded', function () {
         quantity: live.quantity,
         quantity_applicable: qtyApplicable,
         avg_cost: live.avg_cost,
-        price: valuationValid ? snap.price : null,
-        market_value_cny: liveQtyZero ? '0.00' : (valuationValid ? snap.market_value_cny : null),
-        weight: liveQtyZero ? '0.000000' : (valuationValid ? snap.weight : null),
-        normalized_category: normCat,
-        valuation_stale: !valuationValid && !liveQtyZero,
-        is_zero_holding: liveQtyZero,
+        price: val.price,
+        market_value_cny: val.market_value_cny,
+        weight: val.weight,
+        normalized_category: val.normCat,
+        valuation_stale: val.valuation_stale,
+        weight_pending_t1: val.weight_pending_t1,
+        is_zero_holding: val.liveQtyZero,
         data_source: live.data_source,
         editable_by_manual: live.editable_by_manual,
         readonly_reason: live.readonly_reason,
@@ -1950,6 +1967,7 @@ document.addEventListener('DOMContentLoaded', function () {
         market_value_cny: validMv ? decimalSum(members.map(m => m.market_value_cny)) : null,
         weight: validWeight ? decimalSum(members.map(m => m.weight)) : null,
         valuation_stale: members.some(m => m.valuation_stale),
+        weight_pending_t1: validMv && !validWeight && members.some(m => m.weight_pending_t1),
         is_zero_holding: members.every(m => m.is_zero_holding),
         constituent_count: members.length,
         editable_by_manual: false,
@@ -2040,7 +2058,7 @@ document.addEventListener('DOMContentLoaded', function () {
         } else if (col === 'market_value') {
           c = cell(tr, fmtDecimal(r.market_value_cny, 2), r.market_value_cny === null ? 'T+1 待估值' : undefined, 'num');
         } else if (col === 'weight') {
-          c = cell(tr, fmtPercentDecimal(r.weight), undefined, 'num');
+          c = cell(tr, fmtPercentDecimal(r.weight), r.weight === null && r.weight_pending_t1 ? WEIGHT_PENDING_T1_TITLE : undefined, 'num');
         } else if (col === 'actions') {
           c = cell(tr, '', undefined, 'num');
           if (r.editable_by_manual && r.manual_row) {
@@ -2107,6 +2125,21 @@ document.addEventListener('DOMContentLoaded', function () {
     body.replaceChildren();
 
     const unified = !isHistorical && liveData ? buildUnifiedCurrentRows() : null;
+    let updateNotice = '';
+    if (!isHistorical && snapData && snapData.holdings_changed_after_snapshot) {
+      const hasStale = Boolean(unified && unified.detailRows.some(r => r.valuation_stale));
+      const hasLiveCny = Boolean(unified && unified.detailRows.some(r => r.weight_pending_t1));
+      if (hasStale && hasLiveCny) {
+        updateNotice = '部分持仓在最新快照后已更新；待估值行按 T+1 口径显示，人民币现金/货基按实时余额展示市值且占比待下次定稿更新。';
+      } else if (hasLiveCny) {
+        updateNotice = '部分持仓在最新快照后已更新；人民币现金/货基按实时余额展示市值，占比待下次定稿更新。';
+      } else if (hasStale || !unified) {
+        updateNotice = '部分持仓在最新快照后已更新；变动行按 T+1 口径显示为待估值。';
+      } else {
+        updateNotice = '部分持仓在最新快照后已更新；总资产与占比按最新定稿快照展示。';
+      }
+    }
+    showNotice('holdings-update', updateNotice);
     const sourceRows = isHistorical
       ? (state.holdingsView === 'merged' ? (snapData.merged_rows || []) : (snapData.detail_rows || []))
       : (unified ? (state.holdingsView === 'merged' ? unified.mergedRows : unified.detailRows) : (snapData ? (state.holdingsView === 'merged' ? snapData.merged_rows : snapData.detail_rows) : []));
@@ -2246,7 +2279,6 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!data || seq !== state.holdingsSeq) return;
     state.holdings = data;
     if (!requestedAsOf) state.latestHoldings = data;
-    showNotice('holdings-update', !state.asOf && data.holdings_changed_after_snapshot ? '部分持仓在最新快照后已更新；变动行按 T+1 口径显示为待估值。' : '');
     renderHoldings();
   }
 
@@ -2892,6 +2924,7 @@ document.addEventListener('DOMContentLoaded', function () {
   let effectRefTimer = null;
 
   $('delete-confirm-dialog').addEventListener('close', () => {
+    if ($('delete-confirm-dialog').open) return;
     deletePreviewSeq += 1;
     cashDeleting = null;
     holdingDeleting = null;
