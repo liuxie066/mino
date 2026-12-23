@@ -595,9 +595,22 @@ def create_app(
             if resource == "nav-history":
                 selected = query.get("range", "ytd")
                 full = query.get("include_full_table", "true").lower()
-                if selected not in {"1m", "3m", "ytd", "1y", "all"} or full not in {"true", "false"}:
+                if selected not in {"1m", "3m", "ytd", "1y", "all", "custom"} or full not in {"true", "false"}:
                     raise ValueError
                 params = {"range": selected, "include_full_table": full == "true"}
+                for key in ("range", "include_full_table", "start_date", "end_date"):
+                    if len(query.getlist(key)) > 1:
+                        raise ValueError
+                if selected == "custom":
+                    for key in ("start_date", "end_date"):
+                        day = query.get(key, "")
+                        if date.fromisoformat(day).isoformat() != day:
+                            raise ValueError
+                        params[key] = day
+                    if params["start_date"] > params["end_date"]:
+                        raise ValueError
+                elif "start_date" in query or "end_date" in query:
+                    raise ValueError
             if resource == "holdings" and "as_of" in query:
                 day = query["as_of"]
                 if date.fromisoformat(day).isoformat() != day:

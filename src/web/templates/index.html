@@ -63,6 +63,12 @@
               <div class="section-title-group"><h2>净值与收益走势</h2><p id="chart-anchor" class="card-sub">—</p></div>
               <div class="chart-controls"><div id="chart-metrics" class="segmented segmented-compact" aria-label="走势指标"></div><div id="chart-ranges" class="segmented segmented-compact" aria-label="走势区间"></div><button type="button" class="btn-secondary btn-chart-history" id="history-btn">历史明细{{ icon.chevron_right() }}</button></div>
             </div>
+            <form id="chart-custom-panel" class="chart-custom-panel" hidden novalidate>
+              <label class="form-field"><span>开始日期</span><span class="icon-field"><input id="chart-start-date" type="date" min="0001-01-01" max="9999-12-31" required>{{ icon.calendar() }}</span></label>
+              <label class="form-field"><span>结束日期</span><span class="icon-field"><input id="chart-end-date" type="date" min="0001-01-01" max="9999-12-31" required>{{ icon.calendar() }}</span></label>
+              <button type="submit" class="btn-primary btn-inline">应用</button>
+              <p id="chart-custom-error" role="alert" hidden></p>
+            </form>
             <p id="chart-readout" class="chart-readout" aria-live="polite">—</p>
             <div id="chart-svg-wrap" class="chart-svg-wrap" tabindex="0" aria-label="净值与收益走势图，可用左右方向键切换查看日期"><svg id="nav-chart" viewBox="0 0 900 252" role="img" aria-label="投资账户历史走势"></svg></div>
             <div id="chart-note" class="chart-legend"></div>

@@ -502,8 +502,21 @@ operation. Investment accounts must be explicitly configured in
 
 The authenticated read endpoints are `/api/accounts` and
 `/api/accounts/{account}/{overview,nav-history,snapshots,holdings,cash-flows,quality}`.
-`nav-history` accepts `range=1m|3m|ytd|1y|all` and
+`nav-history` accepts `range=1m|3m|ytd|1y|all|custom` and
 `include_full_table=true|false`; its table always covers all recorded history.
+`custom` requires single ISO `start_date` and `end_date` (inclusive, start ≤ end);
+other ranges reject these dates. Invalid or repeated parameters return 400.
+Custom ranges use the latest valid NAV before the start as the return baseline
+(or the first selected valid NAV when none exists), keep Decimal precision and
+never fall back on an empty selection. The response includes both requested dates;
+empty custom selections have no anchor. The overview applies a draft only after a
+successful response, displays its dates, and retains the last valid chart on errors.
+Date inputs use the native 0001–9999 calendar bounds. Pending history responses
+preserve a newer date draft and its validation message; initialization also leaves
+existing drafts open. Reopening or editing clears
+obsolete validation messages. If an early user request fails before any history has
+loaded, the overview loads default `ytd` once while preserving the draft.
+Metric changes keep the interval; account changes and page reload reset to `ytd`.
 `holdings` accepts an optional ISO `as_of` date. `cash-flows` accepts an optional
 four-digit `year` and `flow_type=DEPOSIT|WITHDRAW|PENDING`; available years are
 computed before filtering, and totals describe the filtered results.
