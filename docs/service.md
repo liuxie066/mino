@@ -604,9 +604,14 @@ environment override fails closed.
 
 ### Mino 手工持仓维护
 
-持仓页默认展示封存快照；「手工持仓维护」展示实时主表，无实时估值。
-`GET /api/accounts/{account}/manual-holdings` 直接只读 SQLite，不依赖写入服务，
-仅接受可选 `include_zero=false|true`，默认隐藏数量为零的持仓。
+`GET /api/accounts/{account}/manual-holdings` 直接只读 SQLite 返回实时主表（不含估值字段），
+不依赖写入服务，仅接受可选 `include_zero=false|true`，默认隐藏数量为零的持仓。
+持仓页实时视图合并实时主表与最新封存快照：仅人民币计价的现金与货币基金
+（`normalized_category` 为 `cash` / `mmf` 且 `currency=CNY`、`quantity!=0`）
+在快照后新增或余额变动时，直接按实时余额展示人民币市值（单价 `1.00 CNY`、不标「待估值」），
+占比在未定稿前显示 `—` 并悬停说明按 T+1 定稿总资产计算，未变动项保持快照权重；
+`CASH+MMF` 合并行按有效成员汇总，缺权重不误算；变动外币现金/货基、股票、基金、期权、
+在途资产、清零行及指定 `as_of` 历史快照视图保持原有 T+1 语义。
 返回账户状态、手工/同步时间、非富途券商联想，以及每行的版本、来源与只读原因。
 富途数据源、全部富途券商别名、富途在途资产及归档账户均不可手工维护。
 
@@ -628,7 +633,9 @@ environment override fails closed.
 
 V8 Web writes also expose `POST /api/accounts/{account}/cash-flows/{record_id}/delete-preview`
 and `POST /api/accounts/{account}/cash-flows/reconcile-fx`, forwarded to the matching
-internal routes. The six-field cash-flow form resolves historical FX automatically;
+internal routes. The shared delete confirmation dialog ignores stale `close` events
+when already reopened and isolates obsolete preview responses across rapid reopen or
+record switches. The six-field cash-flow form resolves historical FX automatically;
 a missing quote keeps the original currency and null rate/CNY amount, blocks only
 the affected account's official NAV, and preserves quote date/source evidence when
 backfilled. SQLite `mino admin audit cash-flow effects scan` retries pending FX
