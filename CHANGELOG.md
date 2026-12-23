@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.44 - 2026-12-23
+
+- Choose custom start and end dates for the NAV chart on the Overview page.
+- See the current value of CNY cash and money market funds as soon as their balances change. Portfolio weights still use finalized valuations.
+- Reopen the cash flow deletion dialog without the preview getting stuck loading.
+
 ## 0.2.43 - 2026-12-23
 
 - Use the bundled Mino agent guide to select a portfolio, preview changes and verify results through the existing CLI. Initial configuration now reports concurrent creation without overwriting the existing file.
