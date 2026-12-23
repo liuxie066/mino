@@ -93,7 +93,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
 
             # 5 Chinese chart ranges + keyboard ArrowLeft/ArrowRight readout + single sign
             ranges = await evaluate("[...document.querySelectorAll('#chart-ranges button')].map(b => b.textContent)")
-            assert ranges == ['近一月', '近三月', '今年以来', '近一年', '全部']
+            assert ranges == ['近一月', '近三月', '今年以来', '近一年', '全部', '自定义']
             await evaluate("document.querySelector('#chart-metrics button:last-child').click()")
             await wait("document.querySelector('#chart-metrics button:last-child').getAttribute('aria-pressed')==='true' && document.getElementById('chart-readout').textContent.includes('较基准收益')")
             readout_before = await evaluate("document.getElementById('chart-readout').textContent")
@@ -101,7 +101,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             await evaluate("(() => { const w=document.getElementById('chart-svg-wrap');w.focus();w.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})); })()")
             await wait(f"document.getElementById('chart-readout').textContent !== {readout_before!r}")
             await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='全部').click()")
-            await wait("document.querySelector('#chart-ranges button:last-child').getAttribute('aria-pressed')==='true'")
+            await wait("[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='全部').getAttribute('aria-pressed')==='true'")
 
             # Asset detail read-only drawer from Top 10 click
             await evaluate("document.querySelector('#holdings-allocation .row-title-btn').click()")
@@ -1510,3 +1510,186 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
         await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
 
     harness.run_chrome_flow(tmp_path / 'chrome-r4', flow, expected_network_statuses=(401,))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_custom_nav_chrome_ranges_and_stale_results(tmp_path):
+    async def flow(send, evaluate, wait):
+        async def click(label):
+            await evaluate(f"[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==={label!r}).click()")
+
+        async def apply(start, end):
+            await evaluate(f"document.getElementById('chart-start-date').value={start!r};document.getElementById('chart-end-date').value={end!r};document.getElementById('chart-custom-panel').requestSubmit()")
+
+        async def applied(start, end):
+            await wait(f"document.getElementById('chart-anchor').textContent.includes('自定义 {start} ~ {end}') && document.getElementById('chart-custom-panel').hidden")
+
+        await send('Emulation.setTimezoneOverride', {'timezoneId': 'America/Los_Angeles'})
+        for width in (1440, 390, 320):
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 900, 'deviceScaleFactor': 1, 'mobile': width < 600})
+            await wait("document.querySelectorAll('#nav-chart path').length > 0")
+            before = await evaluate("[document.getElementById('chart-readout').textContent,document.getElementById('chart-anchor').textContent,document.querySelectorAll('#nav-chart .chart-hit').length]")
+            await click('自定义')
+            await apply('', '')
+            await wait("document.getElementById('chart-custom-error').textContent.includes('开始日期')")
+            await apply('2026-12-14', '')
+            await wait("document.getElementById('chart-custom-error').textContent.includes('结束日期')")
+            await apply('2026-12-18', '2026-12-14')
+            await wait("document.getElementById('chart-custom-error').textContent.includes('不能晚于')")
+            assert await evaluate("[document.getElementById('chart-readout').textContent,document.getElementById('chart-anchor').textContent,document.querySelectorAll('#nav-chart .chart-hit').length]") == before
+            assert await evaluate("Math.max(0,document.documentElement.scrollWidth-innerWidth)") == 0
+            await apply('2026-12-14', '2026-12-18')
+            await applied('2026-12-14', '2026-12-18')
+            assert await evaluate("document.querySelectorAll('#nav-chart .chart-hit').length") == 4
+            assert await evaluate("document.querySelectorAll('#nav-chart .chart-gap').length") > 0
+            assert await evaluate("document.getElementById('chart-readout').textContent.includes('2026-12-18')")
+            await evaluate("document.querySelector('#chart-metrics button:last-child').click()")
+            await applied('2026-12-14', '2026-12-18')
+            await click('自定义')
+            assert await evaluate("document.getElementById('chart-start-date').value") == '2026-12-14'
+            await apply('2026-12-17', '2026-12-17')
+            await applied('2026-12-17', '2026-12-17')
+            assert await evaluate("document.getElementById('nav-chart').childElementCount") == 0
+            assert await evaluate("document.getElementById('chart-note').textContent.includes('暂无净值记录')")
+            await click('自定义')
+            await apply('2025-12-31', '2025-12-31')
+            await applied('2025-12-31', '2025-12-31')
+            assert await evaluate("document.getElementById('chart-note').textContent.includes('切换')")
+            await evaluate("document.querySelector('#chart-metrics button:first-child').click()")
+            await wait("document.querySelectorAll('#nav-chart .chart-hit').length === 1")
+            assert await evaluate("document.getElementById('chart-readout').textContent.includes('2025-12-31')")
+            assert await evaluate("document.getElementById('chart-readout').textContent.includes('1.000000')")
+            for label in ('近一月', '近三月', '今年以来', '近一年', '全部'):
+                await click(label)
+                await wait(f"[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==={label!r}).getAttribute('aria-pressed')==='true'")
+                assert not await evaluate("document.getElementById('chart-anchor').textContent.includes('自定义')")
+            assert await evaluate("Math.max(0,document.documentElement.scrollWidth-innerWidth)") == 0
+
+        # Hold an old range response after its HTTP request completed, then supersede it.
+        await evaluate("""window.originalFetch=window.fetch;window.fetch=async (...args)=>{const response=await originalFetch(...args);if(String(args[0]).includes('start_date=2026-12-14')){window.oldReady=true;await new Promise(r=>window.releaseOld=r);}return response;};""")
+        await click('自定义')
+        await apply('2026-12-14', '2026-12-18')
+        await wait('window.oldReady === true')
+        await click('自定义')  # panel is still open while request pending; close it
+        await click('自定义')
+        await apply('2026-12-18', '2026-12-18')
+        await applied('2026-12-18', '2026-12-18')
+        await evaluate('window.releaseOld();window.fetch=window.originalFetch')
+        await wait("document.querySelectorAll('#nav-chart .chart-hit').length === 1")
+        await applied('2026-12-18', '2026-12-18')
+
+        # Failed loads also preserve the applied range and chart.
+        await evaluate("window.fetch=async (...args)=>{if(String(args[0]).includes('range=1m')) throw new Error('isolated failure');return originalFetch(...args);}")
+        await click('近一月')
+        await wait("!document.getElementById('business-notice').hidden")
+        await applied('2026-12-18', '2026-12-18')
+        assert await evaluate("document.querySelectorAll('#nav-chart .chart-hit').length") == 1
+        await evaluate('window.fetch=window.originalFetch')
+
+        # A pending old account result must not cross into the next account.
+        await evaluate("""window.fetch=async (...args)=>{const response=await originalFetch(...args);if(String(args[0]).includes('start_date=2026-12-14')){window.accountOldReady=true;await new Promise(r=>window.releaseAccountOld=r);}return response;};""")
+        await click('自定义')
+        await apply('2026-12-14', '2026-12-18')
+        await wait('window.accountOldReady === true')
+        await evaluate("document.getElementById('investment-account').value='acct_secondary';document.getElementById('investment-account').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('chart-readout').textContent.includes('2026-12-18') && document.querySelectorAll('#nav-chart .chart-hit').length===1")
+        await evaluate('window.releaseAccountOld();window.fetch=window.originalFetch')
+        await wait("document.querySelector('#chart-ranges button:nth-child(3)').getAttribute('aria-pressed')==='true'")
+        assert await evaluate("document.getElementById('chart-start-date').value") == ''
+
+        # Delay initialization overview; a custom range applied before it finishes survives.
+        await send('Page.addScriptToEvaluateOnNewDocument', {'source': "const nativeFetch=window.fetch;window.fetch=async (...args)=>{const response=await nativeFetch(...args);if(String(args[0]).endsWith('/overview')){window.overviewHeld=true;await new Promise(r=>window.releaseOverview=r);}return response;};"})
+        await send('Page.reload')
+        await wait('window.overviewHeld === true')
+        assert await evaluate("document.getElementById('chart-start-date').value") == ''
+        assert await evaluate("document.querySelector('#chart-ranges button:nth-child(3)').getAttribute('aria-pressed')") == 'true'
+        await click('自定义')
+        await apply('2026-12-18', '2026-12-18')
+        await applied('2026-12-18', '2026-12-18')
+        await evaluate('window.releaseOverview()')
+        await wait("document.getElementById('snapshot-select').options.length > 1")
+        await applied('2026-12-18', '2026-12-18')
+        assert await evaluate("document.querySelectorAll('#nav-chart .chart-hit').length") == 1
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTimezoneOverride', {'timezoneId': 'Asia/Shanghai'})
+
+    run_chrome_flow(tmp_path, flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_custom_nav_draft_lifecycle_and_initial_failure(tmp_path):
+    async def flow(send, evaluate, wait):
+        custom = "[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='自定义').click()"
+        submit = "document.getElementById('chart-custom-panel').requestSubmit()"
+        # Hold initialization history until the user is correcting an invalid draft.
+        script = """const original=window.fetch;window.fetch=async(...args)=>{const r=await original(...args);if(String(args[0]).includes('/nav-history')){window.historyHeld=true;await new Promise(resolve=>window.releaseHistory=resolve);}return r;};"""
+        injected = await send('Page.addScriptToEvaluateOnNewDocument', {'source': script})
+        await send('Page.reload')
+        await wait('window.historyHeld === true')
+        await evaluate(custom)
+        await evaluate(submit)
+        await wait("!document.getElementById('chart-custom-error').hidden")
+        await evaluate('window.releaseHistory()')
+        await wait("document.querySelectorAll('#nav-chart .chart-hit').length > 0")
+        assert await evaluate("!document.getElementById('chart-custom-panel').hidden && !document.getElementById('chart-custom-error').hidden")
+        await send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': injected['identifier']})
+
+        # A pending shortcut also preserves a newer invalid draft.
+        await evaluate("window.fetch=async(...args)=>{const r=await original(...args);if(String(args[0]).includes('range=all')){window.shortcutHeld=true;await new Promise(resolve=>window.releaseShortcut=resolve);}return r;};[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='全部').click()")
+        await wait('window.shortcutHeld === true')
+        await evaluate(custom)
+        await evaluate("document.getElementById('chart-start-date').value='2026-12-18';document.getElementById('chart-end-date').value='2026-12-14';"+submit)
+        await wait("document.getElementById('chart-custom-error').textContent.includes('不能晚于')")
+        await evaluate('window.releaseShortcut()')
+        await wait("[...document.querySelectorAll('#chart-ranges button')].find(b=>b.textContent==='全部').getAttribute('aria-pressed')==='true'")
+        assert await evaluate("!document.getElementById('chart-custom-panel').hidden && !document.getElementById('chart-custom-error').hidden")
+        await evaluate("window.fetch=original;document.getElementById('chart-start-date').value='2026-12-14';document.getElementById('chart-end-date').value='2026-12-18';"+submit)
+        await wait("document.getElementById('chart-custom-panel').hidden && document.getElementById('chart-anchor').textContent.includes('自定义')")
+        await evaluate(custom)
+        await evaluate("document.getElementById('chart-start-date').value='2026-12-18';document.getElementById('chart-end-date').value='2026-12-14';"+submit)
+        await wait("!document.getElementById('chart-custom-error').hidden")
+        await evaluate(custom+';'+custom)
+        assert await evaluate("document.getElementById('chart-custom-error').hidden && document.getElementById('chart-start-date').value==='2026-12-14'")
+        for start, end in [('10000-01-01', '2026-12-18'), ('2026-12-14', '20260-12-18')]:
+            await evaluate(f"document.getElementById('chart-start-date').value={start!r};document.getElementById('chart-end-date').value={end!r};"+submit)
+            await wait("document.getElementById('chart-custom-error').textContent.includes('有效日期')")
+            assert await evaluate("document.getElementById('business-notice').hidden")
+        await evaluate("document.getElementById('chart-start-date').value='2026-12-14';document.getElementById('chart-end-date').value='2026-12-18';document.getElementById('chart-start-date').dispatchEvent(new Event('input'))")
+        assert await evaluate("document.getElementById('chart-custom-error').hidden")
+        for width in (1440, 650):
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+            layout = await evaluate("""(() => {const p=document.getElementById('chart-custom-panel');const a=p.querySelector('input').getBoundingClientRect();const b=p.querySelector('button').getBoundingClientRect();return {sameRow:Math.abs(a.bottom-b.bottom)<1,padding:parseInt(getComputedStyle(p).paddingLeft),overflow:document.documentElement.scrollWidth-innerWidth};})()""")
+            assert layout['overflow'] == 0
+            if width == 1440:
+                assert layout['sameRow']
+            else:
+                assert layout['padding'] == 12
+
+        await evaluate(submit)
+        await wait("document.getElementById('chart-custom-panel').hidden && document.getElementById('chart-anchor').textContent.includes('2026-12-14 ~ 2026-12-18')")
+        assert await evaluate("document.getElementById('business-notice').hidden")
+
+        # Failed early user request must still obtain the default history.
+        injected = await send('Page.addScriptToEvaluateOnNewDocument', {'source': """const original=window.fetch;window.fetch=async(...args)=>{if(String(args[0]).includes('range=custom'))throw new Error('isolated early failure');const r=await original(...args);if(String(args[0]).endsWith('/overview')){window.overviewHeld=true;await new Promise(resolve=>window.releaseOverview=resolve);}return r;};"""})
+        await send('Page.reload')
+        await wait('window.overviewHeld === true')
+        # Draft validation may happen before the initial history request even starts.
+        await evaluate(custom)
+        await evaluate(submit)
+        await wait("!document.getElementById('chart-custom-error').hidden")
+        await evaluate('window.releaseOverview()')
+        await wait("document.querySelectorAll('#nav-chart .chart-hit').length > 0")
+        assert await evaluate("!document.getElementById('chart-custom-panel').hidden && !document.getElementById('chart-custom-error').hidden")
+        await evaluate('window.overviewHeld=false')
+        await send('Page.reload')
+        await wait('window.overviewHeld === true')
+        await evaluate(custom)
+        await evaluate("document.getElementById('chart-start-date').value='2026-12-14';document.getElementById('chart-end-date').value='2026-12-18';"+submit)
+        await wait("!document.getElementById('business-notice').hidden")
+        await evaluate('window.releaseOverview()')
+        await wait("document.querySelectorAll('#nav-chart .chart-hit').length > 0")
+        assert await evaluate("document.querySelector('#chart-ranges button:nth-child(3)').getAttribute('aria-pressed')") == 'true'
+        await send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': injected['identifier']})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    run_chrome_flow(tmp_path, flow)
