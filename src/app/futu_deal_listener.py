@@ -4,9 +4,16 @@ from time import monotonic
 from queue import Queue, Empty, Full
 from threading import Event, Thread
 
-from .futu_listener_sdk import DealSession
+from .futu_listener_sdk import DealSession, SESSION_ERROR_CODES
 
 LOGGER = logging.getLogger(__name__)
+_SESSION_ERROR_CODES = {code: code for code in SESSION_ERROR_CODES}
+
+
+def _session_error_code(exc):
+    if type(exc) is RuntimeError and len(exc.args) == 1 and type(exc.args[0]) is str:
+        return _SESSION_ERROR_CODES.get(exc.args[0], 'session_error')
+    return 'session_error'
 
 
 class FutuDealListener:
@@ -56,11 +63,17 @@ class FutuDealListener:
                 delay = 1
                 while not self.stop.wait(10):
                     session.check()
-            except Exception:
+            except Exception as exc:
+                LOGGER.warning("mino_deal_listener_session_failed account=%s reason=%s",
+                               account, _session_error_code(exc))
                 self._emit(account, 'disconnected')
             finally:
                 if session is not None:
-                    session.close()
+                    try:
+                        session.close()
+                    except Exception:
+                        LOGGER.warning("mino_deal_listener_session_failed account=%s reason=%s",
+                                       account, 'session_error')
             if self.stop.wait(delay):
                 break
             delay = min(delay * 2, 60)
