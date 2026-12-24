@@ -17,11 +17,16 @@ HTTP 服务的既有 `futu-refresh-worker` 独占锁拥有成交监听；不新�
 - `active`：显式接管成交触发源；两个 OM refresh HTTP 入口（包括重放）返回
   `503 PM_SERVICE_UNAVAILABLE`，保留既有版本头及公开契约。手动 CLI 独立来源仍可领取。
 
-监听模式要求唯一端点、唯一 REAL 账户映射，一个 OpenD 仅有一个实际 REAL 账户。
-建立和重连时核实账户列表、交易登录及单账户订阅实际应答；每个原始推送包还核对
-`header.accID/trdEnv`。错误账户或模拟环境不会写入另一组合。不以用户登录名、市场
-过滤或 SDK DataFrame 推断账户身份。HK、US、ETF、期权等推送均可触发全量同步。
-配置开关不进入既有 profile/质量证据指纹。
+监听模式要求唯一端点、唯一 REAL 账户映射；同一 OpenD 的 `get_acc_list` 允许同时
+返回多个 `REAL`（含历史 `DISABLED`）及模拟账户，建立和重连时仍严格校验全表无不可
+解析或重复 `acc_id`，且配置 `acc_id` 唯一命中 `trd_env == "REAL"` 且字符串状态
+`acc_status`（`strip().upper() == "ACTIVE"`）活跃的账户，并仅对配置账户发送单账户
+订阅。每个原始推送包继续核对 `header.accID/trdEnv`，错误账户、禁用账户或模拟环境
+不会写入另一组合。会话建立、周期校验或关闭失败时，仅记录脱敏的
+`mino_deal_listener_session_failed` 白名单阶段错误码（未知异常归一为
+`session_error`），不输出原始异常、堆栈、凭据、端点、`acc_id` 或账户行。不以用户
+登录名、市场过滤或 SDK DataFrame 推断账户身份。HK、US、ETF、期权等推送均可触发全量
+同步。配置开关不进入既有 profile/质量证据指纹。
 
 切换前须另行授权实机观察验收：停止旧发送端，排空 legacy 在途及 durable OM 请求，
 停止全部旧服务实例，再以 active 配置重启。存在未完成 OM 行时纯 fail closed：

@@ -226,7 +226,7 @@ def test_legacy_migration_schema_and_backup_table_lists(env):
 class FakeContext:
     instances = []
     subscribe = 0
-    accounts = [{'acc_id': 101, 'trd_env': 'REAL'}]
+    accounts = [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}]
     logged_in = True
     connect_result = 0
 
@@ -267,19 +267,98 @@ def sdk(monkeypatch):
     monkeypatch.setattr(FakeContext, 'subscribe', 0)
     monkeypatch.setattr(FakeContext, 'connect_result', 0)
     monkeypatch.setattr(FakeContext, 'logged_in', True)
-    monkeypatch.setattr(FakeContext, 'accounts', [{'acc_id': 101, 'trd_env': 'REAL'}])
+    monkeypatch.setattr(FakeContext, 'accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}])
     return SimpleNamespace(OpenSecTradeContext=FakeContext, TradeDealHandlerBase=object,
                            RET_OK=0, TrdMarket=SimpleNamespace(NONE='NONE'),
                            listener_protocol=(SimpleNamespace(pack_req=Mock(), unpack_rsp=Mock()), 1))
 
 
-@pytest.mark.parametrize('field,value', [('subscribe', -1), ('connect_result', -1),
-                                       ('logged_in', '0'), ('accounts', [{'acc_id': 202, 'trd_env': 'REAL'}]),
-                                       ('accounts', [{'acc_id': 101, 'trd_env': 'SIMULATE'}]),
-                                       ('accounts', [{'acc_id': 101, 'trd_env': 'REAL'}, {'acc_id': 202, 'trd_env': 'REAL'}])])
-def test_sdk_fails_closed_and_closes(sdk, monkeypatch, field, value):
+@pytest.mark.parametrize('field,value,code', [
+    ('subscribe', -1, 'subscription_failed'),
+    ('connect_result', -1, 'connection_failed'),
+    ('logged_in', '0', 'trade_login_unavailable'),
+    ('accounts', [], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 202, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'SIMULATE', 'acc_status': 'ACTIVE'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'real', 'acc_status': 'ACTIVE'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'DISABLED'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': None}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': ''}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'N/A'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 1}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': True}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': ['ACTIVE']}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'DISABLED'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': '101', 'trd_env': 'SIMULATE', 'acc_status': 'ACTIVE'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': 202, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': 202, 'trd_env': 'REAL', 'acc_status': 'DISABLED'}], 'account_identity_mismatch'),
+    ('accounts', [{'acc_id': None, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': 'bad', 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': True, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': 101.0, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': 0, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': -101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'}], 'account_verification_failed'),
+    ('accounts', [{'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+                  {'acc_id': 'corrupt', 'trd_env': 'REAL', 'acc_status': 'DISABLED'}], 'account_verification_failed'),
+])
+def test_sdk_fails_closed_and_closes(sdk, monkeypatch, field, value, code):
     monkeypatch.setattr(FakeContext, field, value)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match=f'^{code}$'):
+        DealSession(PROFILE, Mock(), sdk=sdk)
+    assert FakeContext.instances[-1].closed
+
+
+@pytest.mark.parametrize('target_row', [
+    {'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+    {'acc_id': '101', 'trd_env': 'REAL', 'acc_status': ' active '},
+])
+def test_deal_session_allows_multi_real_active_and_disabled_accounts_with_single_subscription(sdk, monkeypatch, target_row):
+    accounts = [
+        target_row,
+        {'acc_id': 202, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+        {'acc_id': 303, 'trd_env': 'REAL', 'acc_status': 'DISABLED'},
+        {'acc_id': 404, 'trd_env': 'SIMULATE', 'acc_status': 'ACTIVE'},
+        {'acc_id': 505, 'trd_env': 'SIMULATE', 'acc_status': 'N/A'},
+    ]
+    monkeypatch.setattr(FakeContext, 'accounts', accounts)
+    events = []
+    session = DealSession(PROFILE, events.append, sdk=sdk)
+    try:
+        assert session.live
+        for acc, env in [(202, 1), (303, 1), (404, 0), (101, 0), (101, 1)]:
+            pb = SimpleNamespace(s2c=SimpleNamespace(header=SimpleNamespace(accID=acc, trdEnv=env, trdMarket=1),
+                                                     orderFill=SimpleNamespace(SerializeToString=lambda: b'fill')))
+            session.context.handler.on_recv_rsp(pb)
+        assert len(events) == 1
+        monkeypatch.setattr(FakeContext, 'accounts', [
+            {'acc_id': 101, 'trd_env': 'REAL', 'acc_status': 'DISABLED'},
+            {'acc_id': 202, 'trd_env': 'REAL', 'acc_status': 'ACTIVE'},
+        ])
+        with pytest.raises(RuntimeError, match='^account_identity_mismatch$'):
+            session.check()
+    finally:
+        session.close()
+    assert session.context.closed
+
+
+def test_sdk_malformed_state_and_account_list_fail_closed(sdk, monkeypatch):
+    monkeypatch.setattr(FakeContext, 'get_global_state', lambda _: (0, 'unexpected-payload'))
+    with pytest.raises(RuntimeError, match='^trade_login_unavailable$'):
+        DealSession(PROFILE, Mock(), sdk=sdk)
+    assert FakeContext.instances[-1].closed
+    monkeypatch.setattr(FakeContext, 'get_global_state', lambda _: (0, {'trd_logined': True}))
+    monkeypatch.setattr(FakeContext, 'get_acc_list', lambda _: (0, 'not-a-dataframe'))
+    with pytest.raises(RuntimeError, match='^account_verification_failed$'):
+        DealSession(PROFILE, Mock(), sdk=sdk)
+    assert FakeContext.instances[-1].closed
+    monkeypatch.setattr(FakeContext, 'get_acc_list', lambda _: (0, SimpleNamespace(to_dict=lambda _: ['bad-row'])))
+    with pytest.raises(RuntimeError, match='^account_verification_failed$'):
         DealSession(PROFILE, Mock(), sdk=sdk)
     assert FakeContext.instances[-1].closed
 
@@ -1095,3 +1174,118 @@ def test_listener_compaction_leaves_same_account_non_listener_pending_failures_u
     settle(store, listener_item, result(positions=[{'quantity_changed': True}]))
     for source in before:
         assert store.get_futu_refresh(account='alice', request_id=source) == before[source]
+
+
+def test_real_sdk_get_acc_list_dataframe_contract_with_multi_real_accounts(sdk, monkeypatch):
+    pytest.importorskip('futu')
+    import pandas as pd
+    from futu.common.pb import Trd_GetAccList_pb2
+    from futu.trade.trade_query import GetAccountList
+
+    def build_df(entries):
+        rsp = Trd_GetAccList_pb2.Response()
+        rsp.retType = 0
+        for acc_id, env, status in entries:
+            item = rsp.s2c.accList.add()
+            item.accID = acc_id
+            item.trdEnv = env
+            if status is not None:
+                item.accStatus = status
+            item.trdMarketAuthList.append(1)
+        ret, _, rows = GetAccountList.unpack_rsp(rsp)
+        assert ret == 0
+        return pd.DataFrame(rows)
+
+    large_id = 281756455988247915
+    profile = PROFILE | {'acc_id': large_id}
+    df = build_df([
+        (large_id, 1, 0),          # REAL ACTIVE (configured)
+        (large_id + 1, 1, 0),      # REAL ACTIVE (other)
+        (large_id + 2, 1, 1),      # REAL DISABLED (historical)
+        (999999999, 0, 0),         # SIMULATE ACTIVE
+    ])
+    monkeypatch.setattr(FakeContext, 'get_acc_list', lambda _: (0, df))
+    monkeypatch.setattr(FakeContext, '_query_sync', lambda self, *a, **kw: (
+        (0, '', None) if kw == {'acc_id_list': [large_id], 'conn_id': 99} else (-1, 'wrong-sub', None)))
+    session = DealSession(profile, Mock(), sdk=sdk)
+    assert session.live
+    session.close()
+
+    disabled_df = build_df([(large_id, 1, 1), (large_id + 1, 1, 0)])
+    monkeypatch.setattr(FakeContext, 'get_acc_list', lambda _: (0, disabled_df))
+    with pytest.raises(RuntimeError, match='^account_identity_mismatch$'):
+        DealSession(profile, Mock(), sdk=sdk)
+
+    missing_status_df = build_df([(large_id, 1, None), (large_id + 1, 1, 0)])
+    monkeypatch.setattr(FakeContext, 'get_acc_list', lambda _: (0, missing_status_df))
+    with pytest.raises(RuntimeError, match='^account_identity_mismatch$'):
+        DealSession(profile, Mock(), sdk=sdk)
+
+
+@pytest.mark.parametrize('exc,expected_code', [
+    (RuntimeError('connection_failed'), 'connection_failed'),
+    (RuntimeError('handler_registration_failed'), 'handler_registration_failed'),
+    (RuntimeError('trade_login_unavailable'), 'trade_login_unavailable'),
+    (RuntimeError('account_verification_failed'), 'account_verification_failed'),
+    (RuntimeError('account_identity_mismatch'), 'account_identity_mismatch'),
+    (RuntimeError('subscription_failed'), 'subscription_failed'),
+    (RuntimeError('secret-token host=10.0.0.9:11111 acc_id=281756455988247915 row={"card_num":"999"}'), 'session_error'),
+    (OSError('raw-os-error 127.0.0.1:12345 secret-key'), 'session_error'),
+    (type('CustomRuntime', (RuntimeError,), {})('connection_failed'), 'session_error'),
+])
+def test_session_logs_only_whitelisted_stage_codes_without_leaks(env, caplog, exc, expected_code):
+    store, _ = env
+    listener = FutuDealListener(store, 'observe', {'alice': MAPPINGS['alice']},
+                                session_factory=lambda *_: (_ for _ in ()).throw(exc))
+
+    def stop_immediately(_seconds):
+        listener.stop.set()
+        return True
+
+    listener.stop.wait = stop_immediately
+    with caplog.at_level('WARNING', logger='src.app.futu_deal_listener'):
+        listener._session('alice', MAPPINGS['alice'])
+    records = [r for r in caplog.records if r.name == 'src.app.futu_deal_listener']
+    assert len(records) == 1
+    assert records[0].exc_info is None
+    assert records[0].getMessage() == f'mino_deal_listener_session_failed account=alice reason={expected_code}'
+    for secret in ('secret-token', 'secret-key', '10.0.0.9', '11111', '127.0.0.1', '12345', '281756455988247915', 'card_num', 'raw-os-error'):
+        assert secret not in caplog.text
+    assert listener.observed_disconnects['alice'] == 1
+
+
+def test_session_close_exception_is_redacted_and_does_not_leak_or_crash(env, caplog):
+    store, _ = env
+
+    class BadCloseSession:
+        def __init__(self, profile, emit):
+            pass
+
+        def check(self):
+            raise RuntimeError('account_identity_mismatch')
+
+        def close(self):
+            raise OSError('close-failed secret=top host=10.1.2.3:11111 acc_id=987654321')
+
+    listener = FutuDealListener(store, 'observe', {'alice': MAPPINGS['alice']}, session_factory=BadCloseSession)
+    waits = []
+
+    def scripted_wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 1:
+            return False  # enter check()
+        listener.stop.set()
+        return True
+
+    listener.stop.wait = scripted_wait
+    with caplog.at_level('WARNING', logger='src.app.futu_deal_listener'):
+        listener._session('alice', MAPPINGS['alice'])
+    messages = [r.getMessage() for r in caplog.records if r.name == 'src.app.futu_deal_listener']
+    assert messages == [
+        'mino_deal_listener_session_failed account=alice reason=account_identity_mismatch',
+        'mino_deal_listener_session_failed account=alice reason=session_error',
+    ]
+    assert all(r.exc_info is None for r in caplog.records if r.name == 'src.app.futu_deal_listener')
+    for secret in ('close-failed', 'secret=top', '10.1.2.3', '11111', '987654321'):
+        assert secret not in caplog.text
+    assert listener.observed_disconnects['alice'] == 1
