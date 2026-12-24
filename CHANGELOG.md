@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.45 - 2026-12-24
+
+- Update the desktop workspace with V12 icons, themes and motion that highlights changes and respects reduced-motion preferences (#155).
+- Allow multiple real Futu subaccounts on one OpenD connection. The listener subscribes only to the uniquely matched, active real account and reports session failures using redacted error codes (#172).
+
 ## 0.2.44 - 2026-12-23
 
 - Choose custom start and end dates for the NAV chart on the Overview page.
