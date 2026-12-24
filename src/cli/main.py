@@ -15,6 +15,7 @@ from .commands.cash import register_cash_resource
 from .commands.cash_flow import register_cash_flow_resource
 from .commands.group import register_group_resource
 from .commands.holding import register_holding_resource
+from .commands.incidents import register_incidents_resource
 from .commands.performance import register_performance_resource
 from .commands.quality import register_quality_resource
 from .commands.snapshot import register_snapshot_resource
@@ -73,6 +74,7 @@ RESOURCE_REGISTRATIONS: tuple[ResourceRegistration, ...] = (
     ResourceRegistration(name="snapshot", register=register_snapshot_resource),
     ResourceRegistration(name="sync", register=register_sync_resource),
     ResourceRegistration(name="quality", register=register_quality_resource),
+    ResourceRegistration(name="incidents", register=register_incidents_resource),
     ResourceRegistration(name="admin", register=register_admin_resource),
 )
 

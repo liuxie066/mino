@@ -1427,3 +1427,19 @@ class PortfolioService:
             accounts=accounts,
             run_date=run_date,
         )
+
+    def incident_service(self, **kwargs: Any):
+        from src.app.incident_service import IncidentService
+
+        return IncidentService(**kwargs)
+
+    def list_incidents(
+        self,
+        *,
+        since: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        return self.incident_service().list_incidents(
+            since=since,
+            limit=limit,
+        )

@@ -238,10 +238,10 @@ def _seed_snapshot(
     storage.snapshots.batch_upsert_holding_snapshots([snap])
 
 
-# ========== 1. Full 10-Resource Schema Registry ==========
+# ========== 1. Full 11-Resource Schema Registry ==========
 
 
-def test_all_ten_resources_schema_and_neutral_examples(tmp_path: Path):
+def test_all_business_resources_schema_and_neutral_examples(tmp_path: Path):
     _, _, env = _init_offline_env(tmp_path)
 
     res = _run_mino(["--schema"], env=env)
@@ -258,6 +258,7 @@ def test_all_ten_resources_schema_and_neutral_examples(tmp_path: Path):
         "snapshot",
         "sync",
         "quality",
+        "incidents",
     }
     business_resources = {
         k for k, v in root["resources"].items() if not v.get("admin_only")

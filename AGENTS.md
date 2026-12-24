@@ -8,7 +8,7 @@ Mino 投资组合管理工具，以唯一 `mino` CLI + 本地 HTTP 服务完成�
 
 | 位置 | 职责 |
 |---|---|
-| `mino` → `scripts/mino.py` → `src/cli/` | 唯一产品 CLI（10 个投资业务资源 + `admin` 运维命令组） |
+| `mino` → `scripts/mino.py` → `src/cli/` | 唯一产品 CLI（11 个投资业务资源 + `admin` 运维命令组） |
 | `scripts/service.py`、`scripts/serve.py`、`src/service/` | 服务进程、HTTP/client、`PortfolioService` 应用边界 |
 | `src/app/`、`src/domain/` | 用例编排与纯计算；新业务进入 service/app，纯计算进入 domain |
 | `src/pricing/`、`src/feishu/repositories/` | 行情/FX 与飞书表级存储 |

@@ -75,6 +75,10 @@ def test_workspace_static_contract():
     assert '@media (hover: hover) and (pointer: fine)' in v12_css
     assert '@media (prefers-reduced-motion: reduce)' in v12_css
     assert '0.01ms' in v12_css
+    # Prevent WebKit dynamic theme-switch SVG repaint bug (#176): no var(--mino-ico-color) indirection or cascading SVG color transition
+    assert 'var(--mino-ico-color)' not in v12_css
+    assert 'var(--mino-ico-color)' not in ico_css
+    assert 'color var(--mino-ico-dur)' not in ico_css
     assert '/static/mino-v12-motion.css' in html
     assert '/static/mino-v12-motion.css' not in (ROOT / 'src/web/templates/login.html').read_text()
     assert '/static/mino-v12-motion.css' not in (ROOT / 'src/web/templates/base.html').read_text()

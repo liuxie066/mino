@@ -690,6 +690,33 @@ def create_app(
     def health(request: Request):
         return _service(request).health()
 
+    @app.get("/incidents", tags=["system"])
+    def list_incidents(
+        request: Request,
+        since: Optional[str] = Query(None, description="Opaque incremental cursor from prior next_cursor."),
+        limit: int = Query(100, ge=1, le=500),
+    ):
+        from src.domain.incidents import IncidentCursorError
+
+        try:
+            payload = _service(request).list_incidents(since=since, limit=limit)
+        except IncidentCursorError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "success": False,
+                    "error_code": exc.code,
+                    "message": str(exc).removeprefix(f"{exc.code}: "),
+                    "request_id": f"req-{uuid4().hex}",
+                    "details": {},
+                },
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            content={"success": True, **payload},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/quality/status", tags=["quality"])
     def quality_status(request: Request):
         request_id = f"req-{uuid4().hex}"

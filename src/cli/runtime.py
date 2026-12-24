@@ -21,8 +21,10 @@ from src.app.performance_query_service import PerformanceQueryError
 from src.app.snapshot_query_service import SnapshotQueryError
 from src.domain.broker_policy import BrokerPolicyError
 from src.domain.holding_mutations import HoldingMutationConflictError
+from src.domain.incidents import IncidentCursorError
 from src.maintenance.legacy_migration import LegacyMigrationError
 from src.service.application import PortfolioService
+from src.service.client import PortfolioServiceResponseError
 from src.storage.protocol import StorageError, UnsupportedStorageOperationError
 from src.storage.sqlite.connection import NumericDomainError
 from src.storage.sqlite.storage import SqliteStorage
@@ -305,6 +307,30 @@ def map_exception(exc: BaseException) -> CliError:
         )
     if isinstance(exc, FormatConflictError):
         return CliError(exc.code, str(exc), exit_code=2, retryable=False)
+    if isinstance(exc, IncidentCursorError):
+        return CliError(
+            exc.code,
+            _strip_code_prefix(exc.code, str(exc)),
+            exit_code=2,
+            retryable=False,
+        )
+    if isinstance(exc, PortfolioServiceResponseError):
+        status_code = exc.status_code
+        err_code = exc.error_code
+        err_msg = exc.error_message or str(exc)
+        if err_code == "INVALID_CURSOR":
+            return CliError("INVALID_CURSOR", err_msg, exit_code=2, retryable=False)
+        if status_code in (400, 422):
+            return CliError(err_code or "INVALID_ARGUMENTS", err_msg, exit_code=2, retryable=False)
+        if status_code is not None and status_code >= 500:
+            return CliError(
+                err_code or "SERVICE_ERROR",
+                err_msg,
+                exit_code=1,
+                retryable=True,
+                status="unavailable",
+            )
+        return CliError(err_code or "SERVICE_ERROR", err_msg, exit_code=1, retryable=False)
     if isinstance(exc, LegacyMigrationRequiredError):
         return CliError(
             exc.code,
