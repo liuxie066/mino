@@ -195,10 +195,6 @@
   :is(button:not(:disabled), a):hover .mino-ico[data-icon="back"] {
     transform: translateX(-2.5px);
   }
-  :is(button:not(:disabled), a):hover .mino-ico .close-x,
-  :is(button:not(:disabled), a):hover .mino-ico .plus-cross {
-    transform: rotate(90deg);
-  }
   :is(button:not(:disabled), a):hover .mino-ico .gear-body {
     transform: rotate(45deg);
   }
