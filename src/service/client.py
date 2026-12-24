@@ -26,6 +26,19 @@ class PortfolioServiceOutcomeUnknown(PortfolioServiceError):
 class PortfolioServiceResponseError(PortfolioServiceError):
     """Raised when the local service responds with an invalid/error payload."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        error_code: Optional[str] = None,
+        error_message: Optional[str] = None,
+    ) -> None:
+        self.status_code = status_code
+        self.error_code = error_code
+        self.error_message = error_message
+        super().__init__(message)
+
 
 def _query_value(value: Any) -> Any:
     if isinstance(value, set):
@@ -116,7 +129,25 @@ class PortfolioServiceClient:
                 payload = response.read().decode("utf-8")
         except HTTPError as e:
             detail = e.read().decode("utf-8", errors="replace")
-            raise PortfolioServiceResponseError(f"service returned HTTP {e.code}: {detail}") from e
+            parsed_code: Optional[str] = None
+            parsed_msg: Optional[str] = None
+            try:
+                err_obj = json.loads(detail)
+                if isinstance(err_obj, dict):
+                    raw_code = err_obj.get("error_code")
+                    if isinstance(raw_code, str) and raw_code.strip():
+                        parsed_code = raw_code.strip()
+                    raw_msg = err_obj.get("message") or err_obj.get("error") or err_obj.get("detail")
+                    if isinstance(raw_msg, str) and raw_msg.strip():
+                        parsed_msg = raw_msg.strip()
+            except Exception:
+                pass
+            raise PortfolioServiceResponseError(
+                f"service returned HTTP {e.code}: {detail}",
+                status_code=int(e.code),
+                error_code=parsed_code,
+                error_message=parsed_msg,
+            ) from e
         except (OSError, URLError) as e:
             if method.upper() == "POST":
                 raise PortfolioServiceOutcomeUnknown(
@@ -146,6 +177,14 @@ class PortfolioServiceClient:
 
     def health(self) -> Dict[str, Any]:
         return self._get("/health")
+
+    def list_incidents(
+        self,
+        *,
+        since: Optional[str] = None,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        return self._get("/incidents", {"since": since, "limit": limit})
 
     def quality_status(self) -> Dict[str, Any]:
         token = self.quality_read_token or str(config.get("quality.read_token") or "")

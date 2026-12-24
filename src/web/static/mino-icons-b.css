@@ -62,22 +62,20 @@
   flex: 0 0 auto;
   vertical-align: middle;
   overflow: visible;
-  stroke: var(--mino-ico-color);
+  stroke: currentColor;
   fill: none;
   stroke-linecap: round;
   stroke-linejoin: round;
   transition:
     transform var(--mino-ico-dur) var(--mino-ico-ease),
-    opacity var(--mino-ico-dur) var(--mino-ico-ease),
-    color var(--mino-ico-dur) var(--mino-ico-ease);
+    opacity var(--mino-ico-dur) var(--mino-ico-ease);
 }
 .mino-ico * {
   transition:
     transform var(--mino-ico-dur) var(--mino-ico-ease),
     opacity var(--mino-ico-dur) var(--mino-ico-ease),
     fill var(--mino-ico-dur) var(--mino-ico-ease),
-    stroke-dashoffset var(--mino-ico-dur) var(--mino-ico-ease),
-    color var(--mino-ico-dur) var(--mino-ico-ease);
+    stroke-dashoffset var(--mino-ico-dur) var(--mino-ico-ease);
 }
 
 .mino-ico-20 { width: 20px; height: 20px; stroke-width: 1.75; }
