@@ -48,6 +48,7 @@ description: |
 | `snapshot` | `list` `get` `compare` | 查历史快照、核对前后差异 |
 | `sync` | `run` `status` | 当前仅支持已配置的富途直连 |
 | `quality` | `status` `check` | 本地只读检查，不能证明外部行情或交易日历可用 |
+| `incidents` | `list` | 只读拉取脱敏的后台运行故障，支持 `--since <cursor>` 增量轮询 |
 
 ## 读结果与生成报告
 
