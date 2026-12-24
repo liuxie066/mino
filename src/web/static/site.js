@@ -11,6 +11,21 @@
   }
 })();
 
+(function trackInputModality() {
+  'use strict';
+  function setModality(mode) {
+    if (document.documentElement) {
+      document.documentElement.dataset.inputModality = mode;
+    }
+  }
+  document.addEventListener('pointerdown', function () { setModality('pointer'); }, true);
+  document.addEventListener('mousedown', function () { setModality('pointer'); }, true);
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Shift' || ev.key === 'Control' || ev.key === 'Alt' || ev.key === 'Meta') return;
+    setModality('keyboard');
+  }, true);
+})();
+
 document.addEventListener('DOMContentLoaded', function onReady() {
   'use strict';
 
@@ -181,6 +196,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
         pwInput.type = visible ? 'password' : 'text';
         togglePwBtn.setAttribute('aria-pressed', visible ? 'false' : 'true');
         togglePwBtn.setAttribute('aria-label', visible ? '显示密码' : '隐藏密码');
+        togglePwBtn.dataset.tip = visible ? '显示密码' : '隐藏密码';
       });
     }
 
@@ -291,6 +307,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     document.querySelectorAll('[data-pw-toggle]').forEach(function bindPwEye(btn) {
       var initInput = document.getElementById(btn.dataset.pwToggle);
       btn.classList.toggle('is-eye-off', !initInput || initInput.type === 'password');
+      btn.dataset.tip = (!initInput || initInput.type === 'password') ? '显示密码' : '隐藏密码';
       btn.addEventListener('click', function onTogglePwField() {
         var input = document.getElementById(btn.dataset.pwToggle);
         if (!input) return;
@@ -299,6 +316,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
         btn.setAttribute('aria-pressed', visible ? 'false' : 'true');
         btn.classList.toggle('is-eye-off', visible);
         btn.setAttribute('aria-label', (visible ? '显示' : '隐藏') + (btn.getAttribute('aria-label') || '').replace(/^(显示|隐藏)/, ''));
+        btn.dataset.tip = visible ? '显示密码' : '隐藏密码';
       });
     });
 
@@ -348,6 +366,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           btn.classList.add('is-eye-off');
           var label = btn.getAttribute('aria-label') || '';
           if (label) btn.setAttribute('aria-label', '显示' + label.replace(/^(显示|隐藏)/, ''));
+          btn.dataset.tip = '显示密码';
         });
       }
       setPwNotice('');
@@ -362,16 +381,51 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     }
 
     if (pwDialog) {
-      pwDialog.addEventListener('close', resetPwFormState);
+      var pwCloseHandled = true;
+      var runPwReset = function () {
+        if (pwDialog.open || pwCloseHandled) return;
+        pwCloseHandled = true;
+        resetPwFormState();
+      };
+      pwDialog.addEventListener('close', runPwReset);
+      pwDialog.addEventListener('cancel', function () {
+        window.setTimeout(runPwReset, 0);
+      });
+      pwDialog.addEventListener('pw-opened', function () {
+        pwCloseHandled = false;
+      });
     }
 
     if (openPwBtn && pwDialog) {
       openPwBtn.addEventListener('click', function onOpenPw() {
         var acctMenu = document.getElementById('account-menu');
         var acctBtn = document.getElementById('account-menu-btn');
+        var qPop = document.getElementById('quality-popover');
         if (acctMenu) acctMenu.hidden = true;
         if (acctBtn) acctBtn.setAttribute('aria-expanded', 'false');
+        if (qPop && !qPop.hidden) {
+          qPop.hidden = true;
+          ['snapshot-time', 'quality-btn', 'quality-banner-detail'].forEach(function (id) {
+            var el = document.getElementById(id);
+            if (el) el.setAttribute('aria-expanded', 'false');
+          });
+        }
+        document.querySelectorAll('.mino-select.is-dropdown-open').forEach(function (wrap) {
+          wrap.classList.remove('is-dropdown-open', 'is-flip-right');
+          var trig = wrap.querySelector('.mino-select-trigger');
+          var menu = wrap.querySelector('.mino-select-menu');
+          if (trig) trig.setAttribute('aria-expanded', 'false');
+          if (menu) menu.hidden = true;
+        });
+        document.querySelectorAll('dialog[open]').forEach(function (other) {
+          if (other !== pwDialog) {
+            other.dataset.suppressFocusReturn = 'true';
+            other.close();
+          }
+        });
+        delete pwDialog.dataset.suppressFocusReturn;
         resetPwFormState();
+        pwDialog.dispatchEvent(new Event('pw-opened'));
         if (typeof pwDialog.showModal === 'function') {
           pwDialog.showModal();
         }
@@ -502,6 +556,7 @@ document.addEventListener('DOMContentLoaded', function () {
   ];
   const state = {
     account: '',
+    defaultAccount: '',
     accounts: [],
     view: 'overview',
     range: 'ytd',
@@ -525,6 +580,8 @@ document.addEventListener('DOMContentLoaded', function () {
     cashData: null,
     quality: null,
     formDirty: false,
+    urlHydrated: false,
+    pendingInitialYear: '',
     historySeq: 0,
     historyLoaded: false,
     holdingsSeq: 0,
@@ -571,7 +628,7 @@ document.addEventListener('DOMContentLoaded', function () {
     futu_sync: '富途自动同步',
     manual: '手工维护',
     cash_flow_effect: '现金流变动同步',
-    feishu_import: '历史导入',
+    feishu_import: '手工台账导入',
     repair: '维护修正',
     mixed: '多来源混合',
   };
@@ -794,13 +851,345 @@ document.addEventListener('DOMContentLoaded', function () {
     notice.hidden = !text;
   }
 
-  /* Focus trap & scroll/focus restoration for all native dialogs */
+  /* P2-9: Lightweight Non-Intrusive Toast (never steals focus) */
+  function showToast(message, kind = 'info', durationMs = 3200) {
+    const host = $('mino-toast-host');
+    if (!host || !message) return;
+    while (host.children.length >= 3) host.firstElementChild.remove();
+    const toast = node('div', message, 'mino-toast' + (kind === 'warn' ? ' is-warn' : ''));
+    host.append(toast);
+    requestAnimationFrame(() => toast.classList.add('is-visible'));
+    window.setTimeout(() => {
+      toast.classList.remove('is-visible');
+      window.setTimeout(() => toast.remove(), 220);
+    }, durationMs);
+  }
+
+  /* P2-9: Equal-Height Independent-Class Skeletons (zero stale business DOM, zero fake .kpi / .chart-hit / <tr>) */
+  function renderOverviewSkeletons() {
+    const kpiHost = $('kpi-grid');
+    if (kpiHost) {
+      kpiHost.setAttribute('aria-busy', 'true');
+      kpiHost.replaceChildren(...Array.from({ length: 8 }, (_, idx) => {
+        const box = node('div', undefined, 'kpi-skeleton');
+        box.setAttribute('aria-hidden', 'true');
+        box.append(
+          node('span', undefined, 'skeleton-bar is-sm'),
+          node('span', undefined, 'skeleton-bar ' + (idx === 0 ? 'is-hero' : 'is-lg')),
+          node('span', undefined, 'skeleton-bar is-md')
+        );
+        return box;
+      }));
+    }
+    const chartWrap = $('chart-svg-wrap');
+    const navChart = $('nav-chart');
+    if (navChart) {
+      navChart.replaceChildren();
+      navChart.hidden = true;
+    }
+    if (chartWrap) {
+      chartWrap.setAttribute('aria-busy', 'true');
+      if (!chartWrap.querySelector('.chart-skeleton')) {
+        const sk = node('div', undefined, 'chart-skeleton');
+        sk.setAttribute('aria-hidden', 'true');
+        chartWrap.append(sk);
+      }
+    }
+    for (const id of ['category-allocation', 'holdings-allocation']) {
+      const host = $(id);
+      if (!host) continue;
+      host.setAttribute('aria-busy', 'true');
+      const wrap = node('div', undefined, 'alloc-skeleton');
+      wrap.setAttribute('aria-hidden', 'true');
+      for (let i = 0; i < 4; i++) {
+        const row = node('div', undefined, 'alloc-skeleton-row');
+        row.append(
+          node('span', undefined, 'skeleton-bar is-md'),
+          node('span', undefined, 'skeleton-bar is-sm'),
+          node('span', undefined, 'skeleton-bar is-md')
+        );
+        wrap.append(row);
+      }
+      host.replaceChildren(wrap);
+    }
+  }
+  function clearChartSkeleton() {
+    const chartWrap = $('chart-svg-wrap');
+    const navChart = $('nav-chart');
+    if (chartWrap) {
+      chartWrap.removeAttribute('aria-busy');
+      const sk = chartWrap.querySelector('.chart-skeleton');
+      if (sk) sk.remove();
+    }
+    if (navChart) navChart.hidden = false;
+  }
+  function renderCashSummarySkeleton() {
+    const host = $('cash-summary');
+    if (!host) return;
+    host.setAttribute('aria-busy', 'true');
+    host.replaceChildren(...Array.from({ length: 3 }, (_, idx) => {
+      const box = node('div', undefined, 'cash-stat-skeleton');
+      box.setAttribute('aria-hidden', 'true');
+      box.append(
+        node('span', undefined, 'skeleton-bar is-sm'),
+        node('span', undefined, 'skeleton-bar ' + (idx === 0 ? 'is-hero' : 'is-lg')),
+        node('span', undefined, 'skeleton-bar is-md')
+      );
+      return box;
+    }));
+  }
+  function setTableSkeleton(skeletonId, cardId, show) {
+    const sk = $(skeletonId);
+    const card = $(cardId);
+    if (card) {
+      if (show) card.setAttribute('aria-busy', 'true');
+      else card.removeAttribute('aria-busy');
+    }
+    if (!sk) return;
+    if (show && !sk.childElementCount) {
+      for (let i = 0; i < 5; i++) {
+        const row = node('div', undefined, 'table-skeleton-row');
+        row.append(
+          node('span', undefined, 'skeleton-bar is-lg'),
+          node('span', undefined, 'skeleton-bar is-sm'),
+          node('span', undefined, 'skeleton-bar is-md'),
+          node('span', undefined, 'skeleton-bar is-sm'),
+          node('span', undefined, 'skeleton-bar is-md')
+        );
+        sk.append(row);
+      }
+    }
+    sk.hidden = !show;
+  }
+  function clearAllSkeletons() {
+    const kpiHost = $('kpi-grid');
+    if (kpiHost && kpiHost.querySelector('.kpi-skeleton')) {
+      kpiHost.removeAttribute('aria-busy');
+      kpiHost.replaceChildren();
+    }
+    clearChartSkeleton();
+    for (const id of ['category-allocation', 'holdings-allocation']) {
+      const host = $(id);
+      if (host && host.querySelector('.alloc-skeleton')) {
+        host.removeAttribute('aria-busy');
+        host.replaceChildren();
+      }
+    }
+    const cashSum = $('cash-summary');
+    if (cashSum && cashSum.querySelector('.cash-stat-skeleton')) {
+      cashSum.removeAttribute('aria-busy');
+      cashSum.replaceChildren();
+    }
+    setTableSkeleton('holdings-table-skeleton', 'holdings-table-card', false);
+    setTableSkeleton('cash-table-skeleton', 'cash-table-card', false);
+  }
+
+  /* P1-1: Unified Lightweight Custom Downward-Expanding Dropdown */
+  const customSelectRegistry = new Map();
+  function closeAllCustomSelects(exceptSelect = null) {
+    for (const [sel, apiObj] of customSelectRegistry.entries()) {
+      if (sel !== exceptSelect) apiObj.close(false);
+    }
+  }
+  function syncCustomSelect(selectEl) {
+    const entry = selectEl && customSelectRegistry.get(selectEl);
+    if (entry) entry.sync();
+  }
+  function initCustomSelect(selectEl, opts = {}) {
+    if (!selectEl || customSelectRegistry.has(selectEl)) return;
+    const wrapper = selectEl.parentElement;
+    if (!wrapper) return;
+    const variant = opts.variant || 'filter';
+    const align = opts.align || 'left';
+    wrapper.classList.add('mino-select');
+    wrapper.dataset.variant = variant;
+    wrapper.dataset.align = align;
+
+    selectEl.classList.add('mino-select-native');
+    selectEl.hidden = true;
+    selectEl.setAttribute('aria-hidden', 'true');
+    selectEl.tabIndex = -1;
+
+    const existingSvgs = [...wrapper.children].filter(el => el.tagName && el.tagName.toLowerCase() === 'svg');
+    const chevronSvg = existingSvgs.find(el => el.dataset.icon === 'chevron-down') || null;
+    const leadingSvg = existingSvgs.find(el => el !== chevronSvg) || null;
+
+    const trigger = node('button', undefined, 'mino-select-trigger');
+    trigger.type = 'button';
+    trigger.id = selectEl.id + '-trigger';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', selectEl.id + '-listbox');
+    const ariaLabel = selectEl.getAttribute('aria-label') || '';
+    if (ariaLabel) trigger.setAttribute('aria-label', ariaLabel);
+
+    const valueSpan = node('span', '', 'mino-select-value');
+    if (leadingSvg) trigger.append(leadingSvg);
+    trigger.append(valueSpan);
+    if (chevronSvg) trigger.append(chevronSvg);
+
+    const menu = node('div', undefined, 'mino-select-menu');
+    menu.id = selectEl.id + '-listbox';
+    menu.setAttribute('role', 'listbox');
+    if (ariaLabel) menu.setAttribute('aria-label', ariaLabel);
+    menu.hidden = true;
+
+    wrapper.append(trigger, menu);
+
+    function getOptionButtons() {
+      return [...menu.querySelectorAll('.mino-select-option:not([disabled])')];
+    }
+    function close(restoreFocus = false) {
+      if (menu.hidden) return;
+      menu.hidden = true;
+      wrapper.classList.remove('is-dropdown-open', 'is-flip-right');
+      trigger.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && trigger.isConnected) {
+        trigger.focus({ preventScroll: true });
+      }
+    }
+    function open(focusMode = 'auto', initialFocus = 'selected') {
+      if (selectEl.disabled || !selectEl.options.length) return;
+      closeAllCustomSelects(selectEl);
+      $('account-menu').hidden = true;
+      $('account-menu-btn').setAttribute('aria-expanded', 'false');
+      closeQualityPopover(false);
+
+      wrapper.classList.remove('is-flip-right');
+      menu.hidden = false;
+      if (align !== 'right') {
+        const trigRect = trigger.getBoundingClientRect();
+        const menuW = menu.offsetWidth;
+        if (trigRect.left + menuW > window.innerWidth - 12) {
+          wrapper.classList.add('is-flip-right');
+        }
+      }
+      wrapper.classList.add('is-dropdown-open');
+      trigger.setAttribute('aria-expanded', 'true');
+
+      const btns = getOptionButtons();
+      const selectedBtn = btns.find(b => b.getAttribute('aria-selected') === 'true') || btns[0] || null;
+      if (selectedBtn && typeof selectedBtn.scrollIntoView === 'function') {
+        selectedBtn.scrollIntoView({ block: 'nearest' });
+      }
+      const useKeyboardFocus = focusMode === 'keyboard' || document.documentElement.dataset.inputModality === 'keyboard';
+      if (useKeyboardFocus && btns.length) {
+        const targetBtn = initialFocus === 'first' ? btns[0] : initialFocus === 'last' ? btns[btns.length - 1] : selectedBtn;
+        if (targetBtn) targetBtn.focus({ preventScroll: true });
+      }
+    }
+    function commitValue(val) {
+      const changed = selectEl.value !== val;
+      selectEl.value = val;
+      close(true);
+      sync();
+      if (changed) {
+        selectEl.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    function sync() {
+      const wasOpen = !menu.hidden;
+      const focusWasInMenu = wasOpen && menu.contains(document.activeElement);
+      if (wasOpen) close(focusWasInMenu);
+      trigger.disabled = Boolean(selectEl.disabled);
+      const optsList = Array.from(selectEl.options);
+      const selectedOpt = optsList.find(o => o.value === selectEl.value) || optsList[0] || null;
+      valueSpan.textContent = selectedOpt ? selectedOpt.textContent : '';
+      menu.replaceChildren(...optsList.map(opt => {
+        const btn = node('button', undefined, 'mino-select-option');
+        btn.type = 'button';
+        btn.setAttribute('role', 'option');
+        btn.dataset.value = opt.value;
+        btn.setAttribute('aria-selected', String(selectedOpt ? opt.value === selectedOpt.value : false));
+        btn.disabled = Boolean(opt.disabled);
+        btn.tabIndex = -1;
+        btn.append(node('span', opt.textContent, 'mino-select-opt-label'));
+        btn.addEventListener('click', () => commitValue(opt.value));
+        return btn;
+      }));
+    }
+
+    trigger.addEventListener('click', () => {
+      if (menu.hidden) open('pointer');
+      else close(false);
+    });
+    trigger.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        open('keyboard', 'selected');
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        open('keyboard', 'last');
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (menu.hidden) open('keyboard', 'selected');
+        else close(true);
+      } else if (e.key === 'Escape' && !menu.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+      }
+    });
+    menu.addEventListener('keydown', e => {
+      const btns = getOptionButtons();
+      if (!btns.length) return;
+      const curIdx = btns.indexOf(document.activeElement);
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const next = btns[(curIdx + 1) % btns.length];
+        next.focus({ preventScroll: true });
+        next.scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        const prev = btns[(curIdx <= 0 ? btns.length : curIdx) - 1];
+        prev.focus({ preventScroll: true });
+        prev.scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        btns[0].focus({ preventScroll: true });
+        btns[0].scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        const last = btns[btns.length - 1];
+        last.focus({ preventScroll: true });
+        last.scrollIntoView({ block: 'nearest' });
+      } else if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        const active = curIdx >= 0 ? btns[curIdx] : btns[0];
+        if (active) commitValue(active.dataset.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        close(true);
+      } else if (e.key === 'Tab') {
+        close(false);
+      }
+    });
+
+    new MutationObserver(sync).observe(selectEl, { childList: true, attributes: true, attributeFilter: ['disabled'] });
+    selectEl.addEventListener('change', sync);
+    customSelectRegistry.set(selectEl, { sync, open, close, trigger, menu, wrapper });
+    sync();
+  }
+
+  /* Focus trap, anti-stacking & scroll/focus restoration for all native dialogs */
   const dialogMeta = new WeakMap();
   function focusableIn(root) {
     return [...root.querySelectorAll('button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
       .filter(el => !el.hidden && !el.closest('[hidden]') && el.getClientRects().length > 0);
   }
-  function openModal(dialog, triggerEl, scrollEl) {
+  function openModal(dialog, triggerEl, scrollEl, focusTarget = null) {
+    closeAllCustomSelects();
+    $('account-menu').hidden = true;
+    $('account-menu-btn').setAttribute('aria-expanded', 'false');
+    closeQualityPopover(false);
+    document.querySelectorAll('dialog[open]').forEach(other => {
+      if (other !== dialog) {
+        other.dataset.suppressFocusReturn = 'true';
+        other.close();
+      }
+    });
+    delete dialog.dataset.suppressFocusReturn;
     const main = document.querySelector('.business-main');
     dialogMeta.set(dialog, {
       trigger: triggerEl || document.activeElement,
@@ -808,6 +1197,7 @@ document.addEventListener('DOMContentLoaded', function () {
       mainTop: main ? main.scrollTop : 0,
       scrollEl: scrollEl || null,
       scrollLeft: scrollEl ? scrollEl.scrollLeft : 0,
+      closeHandled: false,
     });
     if (!dialog.dataset.trapBound) {
       dialog.dataset.trapBound = 'true';
@@ -816,7 +1206,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const items = focusableIn(dialog);
         if (!items.length) return;
         const first = items[0], last = items[items.length - 1];
-        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog || !dialog.contains(document.activeElement))) {
+        if (e.shiftKey && (!items.includes(document.activeElement) || document.activeElement === first)) {
           e.preventDefault();
           last.focus();
         } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
@@ -824,10 +1214,16 @@ document.addEventListener('DOMContentLoaded', function () {
           first.focus();
         }
       });
-      dialog.addEventListener('close', () => {
+      const handleDialogClosed = () => {
         if (dialog.open) return;
-        state.formDirty = false;
         const meta = dialogMeta.get(dialog);
+        if (meta && meta.closeHandled) return;
+        if (meta) meta.closeHandled = true;
+        state.formDirty = false;
+        if (dialog.dataset.suppressFocusReturn === 'true') {
+          delete dialog.dataset.suppressFocusReturn;
+          return;
+        }
         if (!meta) return;
         const m = document.querySelector('.business-main');
         if (m) m.scrollTop = meta.mainTop;
@@ -836,9 +1232,16 @@ document.addEventListener('DOMContentLoaded', function () {
         if (meta.trigger && meta.trigger.isConnected && typeof meta.trigger.focus === 'function') {
           meta.trigger.focus({ preventScroll: true });
         }
+      };
+      dialog.addEventListener('close', handleDialogClosed);
+      dialog.addEventListener('cancel', () => {
+        window.setTimeout(handleDialogClosed, 0);
       });
     }
     dialog.showModal();
+    if (focusTarget && focusTarget.isConnected && typeof focusTarget.focus === 'function') {
+      focusTarget.focus({ preventScroll: true });
+    }
   }
   window.addEventListener('beforeunload', e => {
     if (state.formDirty && document.querySelector('dialog[open]')) {
@@ -864,12 +1267,103 @@ document.addEventListener('DOMContentLoaded', function () {
     };
   }
 
-  /* Navigation & URL hash synchronization */
+  /* Navigation & P1-7 URL Query/Hash Synchronization */
+  function isValidIsoDate(text) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(text || ''))) return false;
+    const [y, m, d] = String(text).split('-').map(Number);
+    if (y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
   function viewFromHash() {
     const h = (window.location.hash || '').split('?')[0].toLowerCase();
     if (h === '#holdings') return 'holdings';
     if (h === '#cashflows' || h === '#cash') return 'cash';
     return 'overview';
+  }
+  function readInitialUrlState() {
+    const rawHash = window.location.hash || '';
+    const hashQueryIdx = rawHash.indexOf('?');
+    const hashParams = hashQueryIdx >= 0 ? new URLSearchParams(rawHash.slice(hashQueryIdx + 1)) : new URLSearchParams();
+    const searchParams = new URLSearchParams(window.location.search || '');
+    const get = key => (searchParams.has(key) ? searchParams.get(key) : hashParams.get(key)) || '';
+    return {
+      account: get('account').trim(),
+      metric: get('metric').trim(),
+      range: get('range').trim(),
+      start: get('start').trim(),
+      end: get('end').trim(),
+      asOf: get('as_of').trim(),
+      view: get('view').trim(),
+      q: get('q').trim().slice(0, 120),
+      zero: get('zero').trim() === '1',
+      year: get('year').trim(),
+      dir: get('dir').trim(),
+    };
+  }
+  let searchUrlTimer = null;
+  function buildAccountHref(hash) {
+    if (state.account && state.defaultAccount && state.account !== state.defaultAccount) {
+      return window.location.pathname + '?account=' + encodeURIComponent(state.account) + hash;
+    }
+    return hash;
+  }
+  function syncNavLinkHrefs() {
+    document.querySelectorAll('#workspace-nav a.nav-item').forEach(a => {
+      const spec = VIEWS.find(v => v[0] === a.dataset.view);
+      if (spec) a.href = buildAccountHref(spec[3]);
+    });
+    const homeLink = $('brand-home-link');
+    if (homeLink) homeLink.href = buildAccountHref('#overview');
+    const allocLink = $('alloc-go-holdings');
+    if (allocLink) allocLink.href = buildAccountHref('#holdings');
+  }
+  function syncUrlState(flushSearch = false) {
+    if (flushSearch && searchUrlTimer) {
+      clearTimeout(searchUrlTimer);
+      searchUrlTimer = null;
+    }
+    syncNavLinkHrefs();
+    if (!state.urlHydrated) return;
+    const spec = VIEWS.find(v => v[0] === state.view) || VIEWS[0];
+    const params = new URLSearchParams();
+    if (state.account && state.defaultAccount && state.account !== state.defaultAccount) {
+      params.set('account', state.account);
+    }
+    if (state.view === 'overview') {
+      if (state.metric && state.metric !== 'nav') params.set('metric', state.metric);
+      if (state.range && state.range !== 'ytd') {
+        params.set('range', state.range);
+        if (state.range === 'custom' && state.customStart && state.customEnd) {
+          params.set('start', state.customStart);
+          params.set('end', state.customEnd);
+        }
+      }
+    } else if (state.view === 'holdings') {
+      if (state.asOf) params.set('as_of', state.asOf);
+      if (state.holdingsView && state.holdingsView !== 'broker') params.set('view', state.holdingsView);
+      const q = ($('holdings-search') ? $('holdings-search').value : '').trim().slice(0, 120);
+      if (q) params.set('q', q);
+      if (!state.asOf && $('holding-include-zero') && $('holding-include-zero').checked) params.set('zero', '1');
+    } else if (state.view === 'cash') {
+      const y = $('cash-year') ? $('cash-year').value : '';
+      const d = $('cash-type') ? $('cash-type').value : '';
+      if (y) params.set('year', y);
+      if (d) params.set('dir', d);
+    }
+    const qs = params.toString();
+    const nextUrl = window.location.pathname + (qs ? '?' + qs : '') + spec[3];
+    const curUrl = window.location.pathname + window.location.search + window.location.hash;
+    if (nextUrl !== curUrl) {
+      try { window.history.replaceState(null, '', nextUrl); } catch (_e) { /* ignore */ }
+    }
+  }
+  function scheduleSearchUrlSync() {
+    if (searchUrlTimer) clearTimeout(searchUrlTimer);
+    searchUrlTimer = window.setTimeout(() => {
+      searchUrlTimer = null;
+      syncUrlState();
+    }, 150);
   }
   function setView(view, updateHash = true) {
     if (typeof handlePcBreakpointChange === 'function') handlePcBreakpointChange();
@@ -881,8 +1375,12 @@ document.addEventListener('DOMContentLoaded', function () {
       if (a.dataset.view === state.view) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     });
-    if (updateHash && window.location.hash !== spec[3]) {
-      try { window.history.replaceState(null, '', spec[3]); } catch (_e) { /* ignore */ }
+    if (updateHash) {
+      if (state.urlHydrated) {
+        syncUrlState(true);
+      } else if (window.location.hash !== spec[3]) {
+        try { window.history.replaceState(null, '', window.location.pathname + window.location.search + spec[3]); } catch (_e) { /* ignore */ }
+      }
     }
     renderHeaderContext();
     renderQualityChrome();
@@ -895,6 +1393,7 @@ document.addEventListener('DOMContentLoaded', function () {
     a.href = hash;
     a.dataset.view = view;
     a.dataset.tip = label;
+    a.dataset.tipScope = 'rail';
     a.setAttribute('aria-label', label);
     const navIconName = view === 'cash' ? 'cashflows' : view;
     const navMaskId = view === 'overview' ? 'v12-ov-1' : view === 'holdings' ? 'v12-ho-1' : undefined;
@@ -913,7 +1412,11 @@ document.addEventListener('DOMContentLoaded', function () {
   });
   window.addEventListener('hashchange', () => setView(viewFromHash(), false));
   $('overview-go-holdings').addEventListener('click', () => setView('holdings'));
-  $('alloc-go-holdings').addEventListener('click', () => setView('holdings'));
+  $('alloc-go-holdings').addEventListener('click', e => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    setView('holdings');
+  });
   $('overview-go-cash').addEventListener('click', () => setView('cash'));
   function prefersReducedMotion() {
     return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -929,14 +1432,27 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 
   /* Account menu & popovers keyboard/click-outside */
-  $('password-dialog').addEventListener('close', () => $('account-menu-btn').focus({ preventScroll: true }));
+  const pwDialogEl = $('password-dialog');
+  let pwFocusCloseHandled = true;
+  const handlePwDialogCloseFocus = () => {
+    if (pwDialogEl.open || pwFocusCloseHandled) return;
+    pwFocusCloseHandled = true;
+    if (pwDialogEl.dataset.suppressFocusReturn === 'true') {
+      delete pwDialogEl.dataset.suppressFocusReturn;
+      return;
+    }
+    $('account-menu-btn').focus({ preventScroll: true });
+  };
+  pwDialogEl.addEventListener('pw-opened', () => { pwFocusCloseHandled = false; });
+  pwDialogEl.addEventListener('close', handlePwDialogCloseFocus);
+  pwDialogEl.addEventListener('cancel', () => { window.setTimeout(handlePwDialogCloseFocus, 0); });
   $('password-dialog').addEventListener('keydown', e => {
     const pwDialog = $('password-dialog');
     if (e.key !== 'Tab' || !pwDialog.open) return;
     const items = focusableIn(pwDialog);
     if (!items.length) return;
     const first = items[0], last = items[items.length - 1];
-    if (e.shiftKey && (document.activeElement === first || document.activeElement === pwDialog || !pwDialog.contains(document.activeElement))) {
+    if (e.shiftKey && (!items.includes(document.activeElement) || document.activeElement === first)) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && (document.activeElement === last || !pwDialog.contains(document.activeElement))) {
@@ -946,11 +1462,19 @@ document.addEventListener('DOMContentLoaded', function () {
   });
   $('account-menu-btn').addEventListener('click', () => {
     const open = $('account-menu').hidden;
+    if (open) {
+      closeAllCustomSelects();
+      closeQualityPopover(false);
+    }
     $('account-menu').hidden = !open;
     $('account-menu-btn').setAttribute('aria-expanded', String(open));
     if (open) {
-      const first = $('account-menu').querySelector('button');
-      if (first) first.focus({ preventScroll: true });
+      if (document.documentElement.dataset.inputModality === 'keyboard') {
+        const first = $('account-menu').querySelector('button');
+        if (first) first.focus({ preventScroll: true });
+      } else {
+        $('account-menu').focus({ preventScroll: true });
+      }
     }
   });
   $('account-menu').addEventListener('keydown', e => {
@@ -958,8 +1482,16 @@ document.addEventListener('DOMContentLoaded', function () {
     const items = focusableIn($('account-menu'));
     if (!items.length) return;
     const first = items[0], last = items[items.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    if (document.activeElement === $('account-menu')) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus({ preventScroll: true });
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
   });
 
   let lastQualityTrigger = null;
@@ -1050,6 +1582,9 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
     lastQualityTrigger = trigger;
+    closeAllCustomSelects();
+    $('account-menu').hidden = true;
+    $('account-menu-btn').setAttribute('aria-expanded', 'false');
     pop.replaceChildren();
     const head = node('div', undefined, 'quality-pop-head');
     const q = state.quality || {};
@@ -1103,14 +1638,27 @@ document.addEventListener('DOMContentLoaded', function () {
 
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    let handled = false;
+    if (document.querySelector('.mino-select.is-dropdown-open')) {
+      closeAllCustomSelects();
+      handled = true;
+    }
     if (!$('account-menu').hidden) {
       $('account-menu').hidden = true;
       $('account-menu-btn').setAttribute('aria-expanded', 'false');
       $('account-menu-btn').focus({ preventScroll: true });
+      handled = true;
     }
-    if (!$('quality-popover').hidden) closeQualityPopover(true);
+    if (!$('quality-popover').hidden) {
+      closeQualityPopover(true);
+      handled = true;
+    }
+    if (handled) e.preventDefault();
   });
   document.addEventListener('click', e => {
+    if (!e.target.closest('.mino-select')) {
+      closeAllCustomSelects();
+    }
     if (!e.target.closest('.account-settings')) {
       $('account-menu').hidden = true;
       $('account-menu-btn').setAttribute('aria-expanded', 'false');
@@ -1287,6 +1835,7 @@ document.addEventListener('DOMContentLoaded', function () {
       { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + ' 年起' : '按历史净值起算') },
     ];
     const pc = isPcViewport();
+    $('kpi-grid').removeAttribute('aria-busy');
     $('kpi-grid').replaceChildren(...specs.map(item => {
       const card = node('article', undefined, 'kpi');
       const lbl = node('p', item.label, 'kpi-label');
@@ -1318,6 +1867,7 @@ document.addEventListener('DOMContentLoaded', function () {
   /* Dual Allocation Cards (Left: Asset Distribution with In-Transit separate; Right: Top 10 investment holdings) */
   function renderCategoryAllocation(rows) {
     const host = $('category-allocation');
+    host.removeAttribute('aria-busy');
     host.replaceChildren();
     const foot = $('category-footnote');
     foot.hidden = true;
@@ -1363,6 +1913,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function renderTopHoldingsAllocation(rows) {
     const host = $('holdings-allocation');
+    host.removeAttribute('aria-busy');
     host.replaceChildren();
     if (!rows.length) {
       host.append(node('p', '暂无可用持仓分布', 'card-empty'));
@@ -1376,7 +1927,7 @@ document.addEventListener('DOMContentLoaded', function () {
     tbl.append(thead);
     const tbody = node('tbody');
     for (const r of rows) {
-      const tr = node('tr');
+      const tr = node('tr', undefined, 'is-clickable-row');
       const tdName = node('td');
       const btn = node('button', undefined, 'row-title-btn');
       btn.type = 'button';
@@ -1385,6 +1936,12 @@ document.addEventListener('DOMContentLoaded', function () {
         btn.append(node('span', r.asset_id, 'allocation-code'));
       }
       btn.addEventListener('click', () => openAssetDetail(r.asset_id, r.asset_name, btn, 'overview_latest'));
+      tr.addEventListener('click', e => {
+        if (e.target.closest('button, a, input, select, label')) return;
+        const sel = window.getSelection && String(window.getSelection());
+        if (sel) return;
+        openAssetDetail(r.asset_id, r.asset_name, btn, 'overview_latest');
+      });
       tdName.append(btn);
       tr.append(tdName);
       tr.append(node('td', fmtPercentDecimal(r.weight), 'num'));
@@ -1510,8 +2067,9 @@ document.addEventListener('DOMContentLoaded', function () {
     if (members.length === 1) {
       const m = members[0];
       const priceText = m.price !== null && m.price !== undefined ? fmtPrice(m.price, assetType) + (m.currency ? ' ' + m.currency : '') : '—';
+      const costText = m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? ' ' + m.currency : '') : '—';
       addKv(mode === 'historical' ? '快照单价' : '最新单价', priceText);
-      addKv('平均成本', m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) : '—');
+      addKv('平均成本', costText);
       addKv('所属券商', m.broker || '—');
       addKv('数据来源', DATA_SOURCE_LABELS[m.data_source] || '—');
     } else {
@@ -1547,7 +2105,7 @@ document.addEventListener('DOMContentLoaded', function () {
           tr.append(
             node('td', m.broker || '—'),
             node('td', qtyApplicable ? fmtQuantity(m.quantity) : '—', 'num'),
-            node('td', m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) : '—', 'num'),
+            node('td', m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? ' ' + m.currency : '') : '—', 'num'),
             node('td', m.market_value_cny !== null && m.market_value_cny !== undefined ? fmtDecimal(m.market_value_cny, 2) : '—', 'num'),
             node('td', DATA_SOURCE_LABELS[m.data_source] || '—')
           );
@@ -1558,7 +2116,7 @@ document.addEventListener('DOMContentLoaded', function () {
       wrap.append(tbl);
       body.append(wrap);
     }
-    openModal($('asset-detail-dialog'), triggerEl);
+    openModal($('asset-detail-dialog'), triggerEl, null, $('asset-detail-title'));
   }
 
   /* V8 Equidistant 5-Range Chart with Hover, Keyboard Arrow Reading & Callout Avoidance */
@@ -1578,9 +2136,14 @@ document.addEventListener('DOMContentLoaded', function () {
             customEditSeq += 1;
             clearCustomError();
             panel.hidden = !panel.hidden;
-            if (!panel.hidden && state.range === 'custom') {
-              $('chart-start-date').value = state.customStart;
-              $('chart-end-date').value = state.customEnd;
+            if (!panel.hidden) {
+              if (state.range === 'custom') {
+                $('chart-start-date').value = state.customStart;
+                $('chart-end-date').value = state.customEnd;
+              } else if (state.series && state.series.length > 0) {
+                $('chart-start-date').value = state.series[0].date || '';
+                $('chart-end-date').value = state.series[state.series.length - 1].date || '';
+              }
             }
             b.setAttribute('aria-expanded', String(!panel.hidden));
             if (!panel.hidden) $('chart-start-date').focus();
@@ -1593,6 +2156,7 @@ document.addEventListener('DOMContentLoaded', function () {
           state.chartHoverIdx = null;
           segments(id, values, key);
           renderChart();
+          syncUrlState();
         }
       }));
       return b;
@@ -1652,7 +2216,30 @@ document.addEventListener('DOMContentLoaded', function () {
     legend.append(left, node('span', '按记录等距显示，悬停或按方向键查看', 'chart-legend-hint'));
   }
 
+  /* Exact Liang-Barsky segment-AABB intersection check for chart callout avoidance */
+  function segmentIntersectsRect(x0, y0, x1, y1, rx1, ry1, rx2, ry2) {
+    let t0 = 0, t1 = 1;
+    const dx = x1 - x0, dy = y1 - y0;
+    const tests = [[-dx, x0 - rx1], [dx, rx2 - x0], [-dy, y0 - ry1], [dy, ry2 - y0]];
+    for (const [p, q] of tests) {
+      if (p === 0) {
+        if (q < 0) return false;
+      } else {
+        const r = q / p;
+        if (p < 0) {
+          if (r > t1) return false;
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) return false;
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+    return t0 <= t1;
+  }
+
   function renderChart() {
+    clearChartSkeleton();
     const chart = $('nav-chart');
     const series = state.series || [];
     const valid = series.filter(r => r[state.metric] !== null && r[state.metric] !== undefined);
@@ -1737,7 +2324,7 @@ document.addEventListener('DOMContentLoaded', function () {
       chart.append(svg('path', { d: areaD, fill: 'url(#nav-area-grad)', class: 'chart-area' }));
     }
 
-    // Active floating callout geometry (computed before gap badges for collision avoidance)
+    // Active floating callout geometry with exact Liang-Barsky polyline avoidance & clamping
     const activeCoord = coords[activeIdx];
     const calloutVal = isNav
       ? fmtDecimal(activeCoord.p.nav, 4)
@@ -1745,11 +2332,50 @@ document.addEventListener('DOMContentLoaded', function () {
     const calloutText = activeCoord.p.date + ' · ' + calloutVal;
     const calloutW = Math.max(146, calloutText.length * 7.2 + 18);
     const calloutH = 26;
-    const flipLeft = activeCoord.x > plotX1 - (calloutW + 20);
-    const calloutX = flipLeft
-      ? Math.max(plotX0, activeCoord.x - calloutW - 14)
-      : Math.min(plotX1 - calloutW, activeCoord.x + 14);
-    const calloutY = Math.max(plotY0 + 2, Math.min(plotY1 - calloutH - 6, activeCoord.y - calloutH / 2));
+    const minCX = padL + 2;
+    const maxCX = Math.max(minCX, W - padR - calloutW - 2);
+    const minCY = plotY0 + 2;
+    const maxCY = Math.max(minCY, plotY1 - calloutH - 2);
+    const clampX = x => Math.max(minCX, Math.min(maxCX, x));
+    const clampY = y => Math.max(minCY, Math.min(maxCY, y));
+    const dotBox = { x1: activeCoord.x - 10, y1: activeCoord.y - 10, x2: activeCoord.x + 10, y2: activeCoord.y + 10 };
+    const leftX = clampX(activeCoord.x - calloutW - 14);
+    const rightX = clampX(activeCoord.x + 14);
+    const centerX = clampX(activeCoord.x - calloutW / 2);
+    const aboveY = clampY(activeCoord.y - calloutH - 14);
+    const belowY = clampY(activeCoord.y + 14);
+    const midY = clampY(activeCoord.y - calloutH / 2);
+    const candidates = [
+      [leftX, aboveY], [rightX, aboveY],
+      [leftX, belowY], [rightX, belowY],
+      [centerX, aboveY], [centerX, belowY],
+      [leftX, minCY], [rightX, minCY],
+      [leftX, maxCY], [rightX, maxCY],
+      [leftX, midY], [rightX, midY],
+    ];
+    let bestCandidate = { x: leftX, y: midY, score: Infinity };
+    for (const [cx, cy] of candidates) {
+      const rx1 = cx - 4, ry1 = cy - 4, rx2 = cx + calloutW + 4, ry2 = cy + calloutH + 4;
+      let score = 0;
+      if (!(rx2 < dotBox.x1 || rx1 > dotBox.x2 || ry2 < dotBox.y1 || ry1 > dotBox.y2)) {
+        score += 1000;
+      }
+      for (let i = 1; i < coords.length; i++) {
+        if (segmentIntersectsRect(coords[i - 1].x, coords[i - 1].y, coords[i].x, coords[i].y, rx1, ry1, rx2, ry2)) {
+          score += 12;
+        }
+      }
+      for (const c of coords) {
+        if (c.x >= rx1 && c.x <= rx2 && c.y >= ry1 && c.y <= ry2) score += 3;
+      }
+      const dist = Math.hypot((cx + calloutW / 2) - activeCoord.x, (cy + calloutH / 2) - activeCoord.y);
+      score += dist * 0.002;
+      if (score < bestCandidate.score) {
+        bestCandidate = { x: cx, y: cy, score };
+      }
+    }
+    const calloutX = bestCandidate.x;
+    const calloutY = bestCandidate.y;
     const placedBoxes = [{ x1: calloutX - 8, y1: calloutY - 6, x2: calloutX + calloutW + 8, y2: calloutY + calloutH + 6 }];
     const overlapsAny = box => placedBoxes.some(b => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2));
 
@@ -1911,10 +2537,10 @@ document.addEventListener('DOMContentLoaded', function () {
       const end = endField.value;
       const error = $('chart-custom-error');
       let message = '';
-      if (startField.validity.badInput || endField.validity.badInput) message = '请填写有效日期（年份为 0001–9999）。';
+      if (startField.validity.badInput || endField.validity.badInput) message = '请填写有效日期，年份需在 0001 至 9999 之间。';
       else if (!start) message = '请选择开始日期后再应用。';
       else if (!end) message = '请选择结束日期后再应用。';
-      else if (!startField.validity.valid || !endField.validity.valid) message = '请填写有效日期（年份为 0001–9999）。';
+      else if (!startField.validity.valid || !endField.validity.valid) message = '请填写有效日期，年份需在 0001 至 9999 之间。';
       else if (start > end) message = '开始日期不能晚于结束日期，请调整起止日期后再应用。';
       error.textContent = message;
       error.hidden = !error.textContent;
@@ -1923,7 +2549,7 @@ document.addEventListener('DOMContentLoaded', function () {
     })();
   });
 
-  async function loadHistory(target = {range: state.range, customStart: state.customStart, customEnd: state.customEnd}, recoverInitialFailure = false) {
+  async function loadHistory(target = {range: state.range, customStart: state.customStart, customEnd: state.customEnd}, recoverInitialFailure = false, opts = {}) {
     const seq = ++state.historySeq;
     const editSeq = customEditSeq;
     const account = state.account;
@@ -1940,6 +2566,9 @@ document.addEventListener('DOMContentLoaded', function () {
       // An early user request must not leave initialization without a valid chart.
       if (recoverInitialFailure && !state.historyLoaded && seq === state.historySeq && generation === state.generation && account === state.account) {
         await loadHistory({range: 'ytd', preserveDraft: true});
+        if (opts.silentRecovery) return;
+      } else {
+        clearChartSkeleton();
       }
       throw err;
     }
@@ -1957,6 +2586,7 @@ document.addEventListener('DOMContentLoaded', function () {
     else segments('chart-ranges', chartRanges, 'range');
     renderChart();
     renderHistoryTable();
+    syncUrlState();
   }
 
   function cell(row, text, title, cls) {
@@ -1966,8 +2596,34 @@ document.addEventListener('DOMContentLoaded', function () {
     return td;
   }
 
-  /* History Detail Drawer (6 core columns + toggleable full audit columns) */
+  /* History Detail Drawer (6 core columns + toggleable full audit columns + P2-7 null reasons) */
+  function updateHistoryScrollCue() {
+    const frame = $('history-table-frame');
+    const wrap = frame && frame.querySelector('.drawer-table-wrap');
+    if (!frame || !wrap) return;
+    const hasMoreRight = state.historyAllCols && (wrap.scrollLeft + wrap.clientWidth < wrap.scrollWidth - 2);
+    frame.classList.toggle('has-scroll-right', hasMoreRight);
+  }
+  const historyTableWrap = document.querySelector('#history-table-frame .drawer-table-wrap');
+  if (historyTableWrap) {
+    historyTableWrap.addEventListener('scroll', updateHistoryScrollCue, { passive: true });
+  }
+  function appendNullableMetricCell(tr, text, reasonLabel, cls) {
+    if (text === '—' && reasonLabel) {
+      const td = node('td', undefined, cls);
+      const span = node('span', '—', 'cell-empty-reason');
+      span.tabIndex = 0;
+      span.dataset.tip = reasonLabel;
+      span.dataset.tipPos = 'top-end';
+      td.append(span);
+      tr.append(td);
+      return td;
+    }
+    return cell(tr, text, reasonLabel, cls);
+  }
   function renderHistoryTable() {
+    const dlg = $('history-dialog');
+    if (dlg) dlg.classList.toggle('is-expanded-cols', state.historyAllCols);
     const table = $('history-table');
     table.classList.toggle('show-all-cols', state.historyAllCols);
     table.querySelectorAll('thead th.extra-col').forEach(th => { th.hidden = !state.historyAllCols; });
@@ -2002,9 +2658,11 @@ document.addEventListener('DOMContentLoaded', function () {
         b.addEventListener('click', guarded(async () => {
           state.asOf = r.date;
           $('snapshot-select').value = r.date;
+          syncCustomSelect($('snapshot-select'));
           await loadHoldings();
           $('history-dialog').close();
           setView('holdings');
+          syncUrlState();
           const focusTarget = !$('historical-notice').hidden ? $('historical-notice') : $('workspace-main');
           if (focusTarget) {
             if (!focusTarget.hasAttribute('tabindex')) focusTarget.setAttribute('tabindex', '-1');
@@ -2020,8 +2678,8 @@ document.addEventListener('DOMContentLoaded', function () {
       cell(tr, fmtDecimal(r.shares, 2), (r.metric_null_reasons.shares || {}).label, 'num');
       const pnlText = fmtCny(r.pnl, true);
       const dailyPctText = fmtSignedPercent(r.daily_nav_change, true, 2);
-      cell(tr, pnlText, (r.metric_null_reasons.pnl || {}).label, 'num' + pnlCellCls(pnlText));
-      cell(tr, dailyPctText, (r.metric_null_reasons.daily_nav_change || {}).label, 'num' + pnlCellCls(dailyPctText));
+      appendNullableMetricCell(tr, pnlText, (r.metric_null_reasons.pnl || {}).label, 'num' + pnlCellCls(pnlText));
+      appendNullableMetricCell(tr, dailyPctText, (r.metric_null_reasons.daily_nav_change || {}).label, 'num' + pnlCellCls(dailyPctText));
       const extras = [
         ['cash_flow', fmtCny(r.cash_flow, true), false],
         ['mtd_nav_change', fmtSignedPercent(r.mtd_nav_change, true, 2), true],
@@ -2039,19 +2697,41 @@ document.addEventListener('DOMContentLoaded', function () {
       tdFin.hidden = !state.historyAllCols;
       body.append(tr);
     }
+    const expandLabel = $('history-expand-label');
+    if (expandLabel) expandLabel.textContent = '展开全部 ' + state.history.length + ' 条记录';
     $('history-expand').hidden = state.history.length <= 30 || state.expanded;
     $('history-cols-toggle').textContent = state.historyAllCols ? '收起为 6 列' : '展开全部列';
     $('history-cols-toggle').setAttribute('aria-pressed', String(state.historyAllCols));
+    requestAnimationFrame(updateHistoryScrollCue);
   }
   $('history-btn').addEventListener('click', () => {
     state.expanded = false;
     state.historyAllCols = false;
     renderHistoryTable();
-    openModal($('history-dialog'), $('history-btn'));
+    openModal($('history-dialog'), $('history-btn'), null, $('history-title'));
+    if (historyTableWrap) historyTableWrap.scrollLeft = 0;
   });
   $('history-close').addEventListener('click', () => $('history-dialog').close());
   $('history-expand').addEventListener('click', () => { state.expanded = true; renderHistoryTable(); });
-  $('history-cols-toggle').addEventListener('click', () => { state.historyAllCols = !state.historyAllCols; renderHistoryTable(); });
+  $('history-cols-toggle').addEventListener('click', () => {
+    const expanding = !state.historyAllCols;
+    state.historyAllCols = expanding;
+    renderHistoryTable();
+    if (expanding && historyTableWrap) {
+      requestAnimationFrame(() => {
+        updateHistoryScrollCue();
+        if (historyTableWrap.scrollWidth > historyTableWrap.clientWidth + 2 && historyTableWrap.scrollLeft === 0) {
+          historyTableWrap.scrollTo({
+            left: Math.min(120, historyTableWrap.scrollWidth - historyTableWrap.clientWidth),
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          });
+        }
+      });
+    } else if (!expanding && historyTableWrap) {
+      historyTableWrap.scrollLeft = 0;
+      updateHistoryScrollCue();
+    }
+  });
 
   /* ============================================================================
    * Unified Holdings Single Page (Option A: Live Editable + Historical Read-Only)
@@ -2073,7 +2753,7 @@ document.addEventListener('DOMContentLoaded', function () {
     return assetType ? 'other' : 'historical_unknown';
   }
 
-  const WEIGHT_PENDING_T1_TITLE = '占比按 T+1 定稿总资产计算，待下次定稿更新';
+  const WEIGHT_PENDING_T1_TITLE = '占比按定稿总资产计算，下次定稿后更新';
 
   function evaluateLiveHoldingValuation(live, snap) {
     const normCat = categoryFromType(live.asset_id, live.asset_type, live.contract_multiplier);
@@ -2241,9 +2921,10 @@ document.addEventListener('DOMContentLoaded', function () {
     body.append(heading);
 
     for (const r of groupRows) {
-      const tr = node('tr');
+      const tr = node('tr', undefined, 'is-clickable-row');
       tr.hidden = initialCollapsed;
       members.push(tr);
+      let rowTitleBtn = null;
       for (const col of colOrder) {
         let c;
         if (col === 'asset') {
@@ -2255,6 +2936,7 @@ document.addEventListener('DOMContentLoaded', function () {
           if (r.is_zero_holding) titleSpan.append(node('span', '已清零', 'pill-neutral'));
           btn.append(titleSpan, node('span', r.asset_id, 'asset-secondary'));
           btn.addEventListener('click', () => openAssetDetail(r.asset_id, r.asset_name, btn, state.asOf ? 'historical' : 'live'));
+          rowTitleBtn = btn;
           c.append(btn);
         } else if (col === 'broker') {
           c = cell(tr, r.broker || (r.brokers || []).join(' / ') || '—');
@@ -2264,12 +2946,12 @@ document.addEventListener('DOMContentLoaded', function () {
           c = cell(tr, r.quantity_applicable ? fmtQuantity(r.quantity) : '—', undefined, 'num');
         } else if (col === 'price') {
           const priceStr = r.price === null || r.price === undefined ? '—' : fmtPrice(r.price, r.asset_type) + (r.currency ? ' ' + r.currency : '');
-          c = cell(tr, priceStr, r.valuation_stale ? '持仓已变动，T+1 待下次定稿估值' : undefined, 'num');
+          c = cell(tr, priceStr, r.valuation_stale ? '持仓已变动，下次定稿后更新估值' : undefined, 'num');
         } else if (col === 'avg_cost') {
           const costStr = r.avg_cost === null || r.avg_cost === undefined ? '—' : fmtPrice(r.avg_cost, r.asset_type) + (r.currency && r.currency !== 'MIXED' ? ' ' + r.currency : '');
           c = cell(tr, costStr, undefined, 'num');
         } else if (col === 'market_value') {
-          c = cell(tr, fmtDecimal(r.market_value_cny, 2), r.market_value_cny === null ? 'T+1 待估值' : undefined, 'num');
+          c = cell(tr, fmtDecimal(r.market_value_cny, 2), r.market_value_cny === null ? '下次定稿后更新估值' : undefined, 'num');
         } else if (col === 'weight') {
           c = cell(tr, fmtPercentDecimal(r.weight), r.weight === null && r.weight_pending_t1 ? WEIGHT_PENDING_T1_TITLE : undefined, 'num');
         } else if (col === 'actions') {
@@ -2280,27 +2962,36 @@ document.addEventListener('DOMContentLoaded', function () {
             const editBtn = node('button', undefined, 'row-icon-btn');
             editBtn.type = 'button';
             editBtn.dataset.action = 'edit';
-            editBtn.title = '编辑';
+            editBtn.dataset.tip = '编辑';
+            editBtn.dataset.tipPos = 'top-end';
             editBtn.setAttribute('aria-label', '编辑 ' + targetName);
             editBtn.append(icon('edit'));
             editBtn.addEventListener('click', () => openHolding(r.manual_row, editBtn));
             const delBtn = node('button', undefined, 'row-icon-btn is-danger');
             delBtn.type = 'button';
             delBtn.dataset.action = 'delete';
-            delBtn.title = '删除';
+            delBtn.dataset.tip = '删除';
+            delBtn.dataset.tipPos = 'top-end';
             delBtn.setAttribute('aria-label', '删除 ' + targetName);
             delBtn.append(icon('trash'));
             delBtn.addEventListener('click', () => openHoldingDelete(r.manual_row, delBtn));
             grp.append(editBtn, delBtn);
             c.append(grp);
           } else {
-            const badge = node('span', READONLY_LABELS[r.readonly_reason] || '只读', 'readonly-badge');
+            const badgeCls = r.readonly_reason === 'INVALID_BROKER_IDENTITY' ? 'readonly-badge is-warn' : 'readonly-badge';
+            const badge = node('span', READONLY_LABELS[r.readonly_reason] || '只读', badgeCls);
             badge.prepend(icon('sync-lock'));
             c.append(badge);
           }
         }
         if (c) c.dataset.col = col;
       }
+      tr.addEventListener('click', e => {
+        if (e.target.closest('button, a, input, select, label')) return;
+        const sel = window.getSelection && String(window.getSelection());
+        if (sel) return;
+        openAssetDetail(r.asset_id, r.asset_name, rowTitleBtn, state.asOf ? 'historical' : 'live');
+      });
       body.append(tr);
     }
   }
@@ -2312,6 +3003,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const liveData = state.manualHoldings;
     if (isHistorical && !snapData) return;
     if (!isHistorical && !liveData && !snapData) return;
+    setTableSkeleton('holdings-table-skeleton', 'holdings-table-card', false);
 
     $('holdings-live-actions').hidden = isHistorical;
     if (!isHistorical && liveData) {
@@ -2320,8 +3012,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     const histBar = $('historical-notice');
     if (isHistorical && snapData && snapData.as_of) {
-      const latestNavDate = snapData.latest_nav_date || ((state.overview && state.overview.snapshot_context) || {}).nav_date || '';
-      $('historical-notice-text').textContent = '正在查看历史快照 · 快照日 ' + snapData.as_of + (latestNavDate ? ' · 最新定稿日 ' + latestNavDate : '') + ' · 只读';
+      $('historical-notice-text').textContent = '正在查看 ' + snapData.as_of + ' 历史快照，当前只读';
       histBar.hidden = false;
     } else {
       histBar.hidden = true;
@@ -2344,11 +3035,11 @@ document.addEventListener('DOMContentLoaded', function () {
       const hasStale = Boolean(unified && unified.detailRows.some(r => r.valuation_stale));
       const hasLiveCny = Boolean(unified && unified.detailRows.some(r => r.weight_pending_t1));
       if (hasStale && hasLiveCny) {
-        updateNotice = '部分持仓在最新快照后已更新；待估值行按 T+1 口径显示，人民币现金/货基按实时余额展示市值且占比待下次定稿更新。';
+        updateNotice = '部分持仓在最新快照后已更新；变动行暂标为待估值，下次定稿后更新；人民币现金/货基按实时余额展示市值，占比待下次定稿更新。';
       } else if (hasLiveCny) {
         updateNotice = '部分持仓在最新快照后已更新；人民币现金/货基按实时余额展示市值，占比待下次定稿更新。';
       } else if (hasStale || !unified) {
-        updateNotice = '部分持仓在最新快照后已更新；变动行按 T+1 口径显示为待估值。';
+        updateNotice = '部分持仓在最新快照后已更新；变动行暂标为待估值，下次定稿后更新。';
       } else {
         updateNotice = '部分持仓在最新快照后已更新；总资产与占比按最新定稿快照展示。';
       }
@@ -2369,20 +3060,14 @@ document.addEventListener('DOMContentLoaded', function () {
       return haystack.includes(query);
     });
 
-    const latestNavDate = (snapData && snapData.latest_nav_date) || (state.overview && state.overview.snapshot_context && state.overview.snapshot_context.nav_date) || '—';
-    const snapDateText = (snapData && snapData.as_of) || '暂无快照';
     const ctxParts = [];
-    if (isHistorical) {
-      ctxParts.push('快照日 ' + snapDateText);
-      ctxParts.push('最新定稿日 ' + latestNavDate);
-    } else {
-      ctxParts.push('当前实时持仓 · 共 ' + rows.length + ' 项');
-      ctxParts.push('参考快照日 ' + snapDateText);
-      if (liveData && liveData.account_status !== 'active') ctxParts.push('该账户已归档 · 只读');
+    if (!isHistorical && liveData && liveData.account_status !== 'active') {
+      ctxParts.push('该账户已归档，当前仅支持只读查看');
     }
     const mergedCrossBrokerHit = state.holdingsView === 'merged' && query && rows.some(r => (r.constituent_count || 0) > 1 || (r.brokers || []).length > 1);
     if (mergedCrossBrokerHit) ctxParts.push('合并视图含全部券商，核对单家券商请切按券商');
     $('holdings-context').textContent = ctxParts.join(' · ');
+    $('holdings-context').hidden = !ctxParts.length;
 
     const order = ['equity', 'fund', 'option', 'cash_and_mmf', 'pending_asset', 'other', 'historical_unknown'];
     const catOf = r => ['cash', 'mmf'].includes(r.normalized_category) ? 'cash_and_mmf' : r.normalized_category;
@@ -2574,6 +3259,7 @@ document.addEventListener('DOMContentLoaded', function () {
       if (state.holdings || state.manualHoldings) renderHoldings({ preserveCollapsed: true });
     }
     if (state.view === 'overview' && state.series.length) renderChart();
+    updateHistoryScrollCue();
   });
 
   async function loadManualHoldings() {
@@ -2601,11 +3287,14 @@ document.addEventListener('DOMContentLoaded', function () {
 
   $('snapshot-select').addEventListener('change', guarded(async () => {
     state.asOf = $('snapshot-select').value;
+    syncUrlState();
     await loadHoldings();
   }));
   $('latest-snapshot-btn').addEventListener('click', guarded(async () => {
     state.asOf = '';
     $('snapshot-select').value = '';
+    syncCustomSelect($('snapshot-select'));
+    syncUrlState();
     await Promise.all([loadHoldings(), loadManualHoldings()]);
   }));
   document.querySelectorAll('#holdings-view-switch button').forEach(btn => {
@@ -2613,21 +3302,27 @@ document.addEventListener('DOMContentLoaded', function () {
       state.holdingsView = btn.dataset.holdingsView;
       syncHoldingsViewSwitch();
       renderHoldings();
+      syncUrlState();
     });
   });
   $('holdings-search').addEventListener('input', () => {
     syncHoldingsSearchClear();
     renderHoldings();
+    scheduleSearchUrlSync();
   });
   if ($('holdings-search-clear')) {
     $('holdings-search-clear').addEventListener('click', () => {
       $('holdings-search').value = '';
       syncHoldingsSearchClear();
       renderHoldings();
+      syncUrlState(true);
       $('holdings-search').focus({ preventScroll: true });
     });
   }
-  $('holding-include-zero').addEventListener('change', guarded(loadManualHoldings));
+  $('holding-include-zero').addEventListener('change', guarded(async () => {
+    syncUrlState();
+    await loadManualHoldings();
+  }));
 
   /* ============================================================================
    * Manual Holding Drawer: Grouped Types, Auto Region/Currency, Option Multiplier
@@ -2766,7 +3461,12 @@ document.addEventListener('DOMContentLoaded', function () {
     holdingBrokerHint();
     syncHoldingFormFields(false);
     showNotice('holding-drawer-notice', legacyClass ? '该记录的资产区域为旧值，可保持不变或重新选择。' : '');
-    openModal($('holding-drawer'), triggerEl || document.activeElement, $('holdings-table').closest('.table-scroll'));
+    openModal(
+      $('holding-drawer'),
+      triggerEl || document.activeElement,
+      $('holdings-table').closest('.table-scroll'),
+      row ? $('holding-quantity') : $('holding-broker')
+    );
   }
 
   $('holding-add-btn').addEventListener('click', () => openHolding(null, $('holding-add-btn')));
@@ -2815,10 +3515,12 @@ document.addEventListener('DOMContentLoaded', function () {
       payload.contract_multiplier = assetType === 'option' ? $('holding-contract-multiplier').value.trim() : null;
       if (holdingEditing) payload.expected_row_version = holdingEditing.row_version;
       else payload.asset_id = assetId;
+      const wasEditing = Boolean(holdingEditing);
       await cashWrite('manual-holdings' + (holdingEditing ? '/' + encodeURIComponent(holdingEditing.record_id) : ''), holdingEditing ? 'PATCH' : 'POST', payload);
       state.formDirty = false;
       $('holding-drawer').close();
       await refreshAfterHoldingWrite();
+      showToast(wasEditing ? '已保存持仓修改' : '已新增持仓');
     });
   });
 
@@ -2836,7 +3538,7 @@ document.addEventListener('DOMContentLoaded', function () {
     $('delete-preview-card').replaceChildren();
     $('cash-delete-submit').disabled = false;
     showNotice('cash-delete-notice', '');
-    openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('holdings-table').closest('.table-scroll'));
+    openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('holdings-table').closest('.table-scroll'), $('delete-confirm-title'));
   }
 
   async function deleteManualHolding() {
@@ -2847,6 +3549,7 @@ document.addEventListener('DOMContentLoaded', function () {
     $('delete-confirm-dialog').close();
     holdingDeleting = null;
     await refreshAfterHoldingWrite();
+    showToast('已删除手工持仓');
   }
 
   /* ============================================================================
@@ -2950,7 +3653,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     showNotice('cash-drawer-notice', '');
     updateCashFormNotes();
-    openModal($('cash-drawer'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'));
+    openModal($('cash-drawer'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('cash-date'));
   }
 
   $('cash-add-deposit-btn').addEventListener('click', () => openCash('DEPOSIT', null, $('cash-add-deposit-btn')));
@@ -3041,12 +3744,16 @@ document.addEventListener('DOMContentLoaded', function () {
       await Promise.all([loadCash(), refreshOverviewStatus()]);
       if (result.fx_status === 'pending_fx' || result.discovery_status === 'pending_fx') {
         showCashResult('warn', '已保存原币流水，历史汇率暂不可得并标记为待补，后台将自动重试补齐；补齐前已暂停本账户后续正式净值写入。');
+        showToast('已保存原币流水，汇率待自动补齐', 'warn');
       } else if (status === 202 || result.discovery_status === 'pending_scan') {
         showCashResult('warn', '已保存台账，等待系统扫描，尚未完成核对，请稍后刷新查看。');
+        showToast('已保存现金流，等待系统扫描', 'warn');
       } else if (result.replayed) {
         showCashResult('info', '该笔现金流此前已保存，未重复入账。');
+        showToast('该笔现金流此前已保存');
       } else {
         showCashResult('info', '已保存现金流，请在待办区或列表操作中确认现金影响。');
+        showToast(isEdit ? '已保存现金流修改' : '已保存现金流');
       }
     });
   });
@@ -3138,7 +3845,7 @@ document.addEventListener('DOMContentLoaded', function () {
     $('delete-preview-card').replaceChildren();
     $('cash-delete-submit').disabled = true;
     showNotice('cash-delete-notice', '');
-    openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'));
+    openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('delete-confirm-title'));
     runDeletePreview(null);
   }
 
@@ -3169,10 +3876,13 @@ document.addEventListener('DOMContentLoaded', function () {
     const desc = deletedRow.flow_date + ' · ' + deletedRow.broker + ' · ' + fmtDecimal(String(deletedRow.amount).replace(/^-/, ''), 2) + ' ' + deletedRow.currency;
     if (status === 202 || result.discovery_status === 'pending_scan' || result.reversal_status === 'pending_reconcile') {
       showCashResult('warn', '已删除台账 · ' + desc + '，现金影响尚未完成闭环，已保留在上方待办核对区，请核对后继续确认。');
+      showToast('已删除现金流，待完成余额核对', 'warn');
     } else if (result.reversal_status === 'completed' && reversalAction === 'apply_delta') {
       showCashResult('info', '已删除现金流并同步冲销现金余额 · ' + desc + '。');
+      showToast('已删除现金流并冲销余额');
     } else {
       showCashResult('info', '已删除现金流 · ' + desc + '，未改动现金余额。');
+      showToast('已删除现金流');
     }
   }));
 
@@ -3298,7 +4008,7 @@ document.addEventListener('DOMContentLoaded', function () {
       $('effect-voucher-reason').textContent = '';
     }
     showNotice('effect-notice', '');
-    openModal($('effect-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'));
+    openModal($('effect-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('effect-confirm-title'));
     // If neither external_action nor futu_posting is required (e.g., pure record_only closure), auto-preview immediately!
     if (!effect.requires_external_action && !effect.requires_futu_posting) {
       triggerAutoEffectPreview();
@@ -3340,14 +4050,18 @@ document.addEventListener('DOMContentLoaded', function () {
       const eff = result.latest_effect || {};
       if (status === 202 || !eff.outcome_kind || eff.outcome_kind === 'applying' || eff.outcome_kind === 'pending') {
         showCashResult('warn', '确认请求已受理，当前处于待处理状态，尚未完成余额调整，请稍后刷新核对。');
+        showToast('确认请求已受理，处理中', 'warn');
       } else if (result.idempotent_replay === true || (result.already_applied === true && eff.outcome_kind === 'balance_adjusted')) {
         showCashResult('info', '该流水此前已完成确认，本次未重复调整现金余额。');
+        showToast('该流水此前已完成确认');
       } else if (eff.outcome_kind === 'balance_adjusted') {
         showCashResult('info', '确认完成：已按差额调整对应券商现金余额。');
+        showToast('已确认影响并调整现金余额');
       } else if (eff.outcome_kind === 'record_only') {
         if (eff.outcome_detail === 'already_reflected') showCashResult('info', '确认完成：余额已包含此变动，本次仅记录未重复调整余额。');
         else if (eff.outcome_detail === 'futu_record_only') showCashResult('info', '确认完成：已核对富途外部出入金，未改动富途现金持仓。');
         else showCashResult('info', '确认完成：仅记录核对，未调整现金余额。');
+        showToast('已完成现金影响核对');
       } else if (eff.outcome_kind === 'failed') {
         showCashResult('error', '确认未完全完成，请刷新核查该条记录状态。');
       } else {
@@ -3378,24 +4092,25 @@ document.addEventListener('DOMContentLoaded', function () {
     syncOpenQualityPopoverFooter();
   }
 
-  /* Cash Flows: Strictly 3 Summary Cards (累计入金 / 累计出金 / 净流入) */
+  /* Cash Flows: 3 Summary Cards (净出入金 primary hero anchor + 累计入金 + 累计出金, strictly neutral) */
   function renderCashSummary(summary, items) {
     const host = $('cash-summary');
+    host.removeAttribute('aria-busy');
     host.replaceChildren();
     const completed = (items || []).filter(r => !r.is_pending_reconcile);
     const depCount = completed.filter(r => r.flow_type === 'DEPOSIT').length;
     const wdCount = completed.filter(r => r.flow_type === 'WITHDRAW').length;
     const scopeLabel = $('cash-year').value ? $('cash-year').value + ' 年累计折合人民币' : '全部年份累计折合人民币';
     const specs = [
+      { label: '净出入金', hero: true, value: fmtCny(summary.net_cny, true), sub: scopeLabel },
       { label: '累计入金', value: fmtCny(summary.total_deposit_cny, true), sub: '共 ' + depCount + ' 笔入金' },
       { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + ' 笔出金' },
-      { label: '净流入', value: fmtCny(summary.net_cny, true), sub: scopeLabel },
     ];
     for (const item of specs) {
       const box = node('div', undefined, 'cash-stat');
       box.append(
         node('span', item.label, 'cash-stat-label'),
-        node('strong', item.value, 'cash-stat-value'),
+        node('strong', item.value, 'cash-stat-value' + (item.hero ? ' is-hero' : '')),
         node('span', item.sub, 'cash-stat-sub')
       );
       host.append(box);
@@ -3422,6 +4137,20 @@ document.addEventListener('DOMContentLoaded', function () {
     if (type) query.set('flow_type', type);
     const data = await api(path('cash-flows', query.size ? '?' + query.toString() : ''));
     if (!data || seq !== state.cashSeq) return;
+    if (state.pendingInitialYear) {
+      const requestedYear = state.pendingInitialYear;
+      state.pendingInitialYear = '';
+      const validYears = (data.available_years || []).map(Number);
+      if (!validYears.includes(Number(requestedYear))) {
+        const allOpt = node('option', '全部年份');
+        allOpt.value = '';
+        $('cash-year').replaceChildren(allOpt);
+        $('cash-year').value = '';
+        syncCustomSelect($('cash-year'));
+        return loadCash();
+      }
+    }
+    setTableSkeleton('cash-table-skeleton', 'cash-table-card', false);
     state.cashData = data;
     const allYears = [...new Set([...(year ? [Number(year)] : []), ...(data.available_years || [])])].sort((a, b) => b - a);
     const allOption = node('option', '全部年份');
@@ -3432,6 +4161,7 @@ document.addEventListener('DOMContentLoaded', function () {
       return o;
     }));
     $('cash-year').value = year;
+    syncCustomSelect($('cash-year'));
     renderCashSummary(data.summary, data.items);
     if (data.nav_blockers) renderNavBlockers(data.nav_blockers);
     $('cash-broker-options').replaceChildren(...(data.known_brokers || []).map(v => {
@@ -3490,8 +4220,12 @@ document.addEventListener('DOMContentLoaded', function () {
         if (reqAcct !== state.account) return;
         await Promise.all([loadCash(), refreshOverviewStatus()]);
         if (reqAcct !== state.account) return;
-        if (res.backfilled > 0) showCashResult('info', '已补齐 ' + res.backfilled + ' 笔外币汇率并触发核对。');
-        else showCashResult('warn', '历史汇率暂仍不可得，已保留待补状态并继续等待后台重试。');
+        if (res.backfilled > 0) {
+          showCashResult('info', '已补齐 ' + res.backfilled + ' 笔外币汇率并触发核对。');
+          showToast('已补齐 ' + res.backfilled + ' 笔外币汇率');
+        } else {
+          showCashResult('warn', '历史汇率暂仍不可得，已保留待补状态并继续等待后台重试。');
+        }
       }));
       bar.append(left, retryBtn);
       pendingHost.append(bar);
@@ -3539,7 +4273,8 @@ document.addEventListener('DOMContentLoaded', function () {
       editBtn.type = 'button';
       editBtn.dataset.action = 'edit';
       editBtn.disabled = !r.can_modify;
-      editBtn.title = r.can_modify ? '编辑' : blockedTip;
+      editBtn.dataset.tip = r.can_modify ? '编辑' : blockedTip;
+      editBtn.dataset.tipPos = 'top-end';
       editBtn.setAttribute('aria-label', '编辑 ' + rowDesc);
       editBtn.append(icon('edit'));
       editBtn.addEventListener('click', () => openCash('', r, editBtn));
@@ -3547,7 +4282,8 @@ document.addEventListener('DOMContentLoaded', function () {
       delBtn.type = 'button';
       delBtn.dataset.action = 'delete';
       delBtn.disabled = !r.can_modify;
-      delBtn.title = r.can_modify ? '删除' : blockedTip;
+      delBtn.dataset.tip = r.can_modify ? '删除' : blockedTip;
+      delBtn.dataset.tipPos = 'top-end';
       delBtn.setAttribute('aria-label', '删除 ' + rowDesc);
       delBtn.append(icon('trash'));
       delBtn.addEventListener('click', () => openDelete(r, delBtn));
@@ -3562,11 +4298,18 @@ document.addEventListener('DOMContentLoaded', function () {
       body.append(tr);
     }
   }
-  $('cash-year').addEventListener('change', guarded(loadCash));
-  $('cash-type').addEventListener('change', guarded(loadCash));
+  $('cash-year').addEventListener('change', guarded(async () => {
+    state.pendingInitialYear = '';
+    syncUrlState();
+    await loadCash();
+  }));
+  $('cash-type').addEventListener('change', guarded(async () => {
+    syncUrlState();
+    await loadCash();
+  }));
 
-  /* Account Switch & Bootstrap */
-  async function switchAccount() {
+  /* Account Switch & Bootstrap (Equal-Height Skeletons + P1-7 URL Hydration) */
+  async function switchAccount(initialRestore = null) {
     const generation = ++state.generation;
     deletePreviewSeq += 1;
     effectPreviewSeq += 1;
@@ -3581,14 +4324,43 @@ document.addEventListener('DOMContentLoaded', function () {
     holdingDeleting = null;
     deletePreviewMeta = null;
     state.account = $('investment-account').value;
+    syncCustomSelect($('investment-account'));
+
+    const validMetrics = new Set(['nav', 'period_return_pct']);
+    const validRanges = new Set(['1m', '3m', 'ytd', '1y', 'all', 'custom']);
+    const validHoldingsViews = new Set(['broker', 'category', 'merged']);
+    const validDirs = new Set(['DEPOSIT', 'WITHDRAW', 'PENDING']);
+
+    const initMetric = initialRestore && validMetrics.has(initialRestore.metric) ? initialRestore.metric : 'nav';
+    let initRange = initialRestore && validRanges.has(initialRestore.range) ? initialRestore.range : 'ytd';
+    let initStart = '';
+    let initEnd = '';
+    if (initRange === 'custom') {
+      if (isValidIsoDate(initialRestore.start) && isValidIsoDate(initialRestore.end) && initialRestore.start <= initialRestore.end) {
+        initStart = initialRestore.start;
+        initEnd = initialRestore.end;
+      } else {
+        initRange = 'ytd';
+      }
+    }
+    const initHoldingsView = initialRestore && validHoldingsViews.has(initialRestore.view) ? initialRestore.view : 'broker';
+    const initSearch = initialRestore ? (initialRestore.q || '') : '';
+    const initZero = Boolean(initialRestore && initialRestore.zero);
+    const initDir = initialRestore && validDirs.has(initialRestore.dir) ? initialRestore.dir : '';
+    const initYear = initialRestore && /^\d{4}$/.test(initialRestore.year || '') ? initialRestore.year : '';
+    const initAsOf = initialRestore && isValidIsoDate(initialRestore.asOf) ? initialRestore.asOf : '';
+
     state.asOf = '';
-    state.range = 'ytd';
+    state.range = initRange;
     state.historyLoaded = false;
-    state.customStart = state.customEnd = '';
-    $('chart-start-date').value = $('chart-end-date').value = '';
+    state.customStart = initStart;
+    state.customEnd = initEnd;
+    state.pendingInitialYear = initYear;
+    $('chart-start-date').value = initStart;
+    $('chart-end-date').value = initEnd;
     closeCustomPanel();
-    state.metric = 'nav';
-    state.holdingsView = 'broker';
+    state.metric = initMetric;
+    state.holdingsView = initHoldingsView;
     state.overview = null;
     state.holdings = null;
     state.latestHoldings = null;
@@ -3603,21 +4375,36 @@ document.addEventListener('DOMContentLoaded', function () {
 
     syncHoldingsViewSwitch();
     collapsedHoldingGroups.clear();
-    $('holdings-search').value = '';
+    $('holdings-search').value = initSearch;
     syncHoldingsSearchClear();
-    $('holding-include-zero').checked = false;
-    $('cash-type').value = '';
+    $('holding-include-zero').checked = initZero;
+    $('cash-type').value = initDir;
+    syncCustomSelect($('cash-type'));
     const allOpt = node('option', '全部年份');
     allOpt.value = '';
-    $('cash-year').replaceChildren(allOpt);
+    if (initYear) {
+      const yOpt = node('option', initYear);
+      yOpt.value = initYear;
+      $('cash-year').replaceChildren(allOpt, yOpt);
+      $('cash-year').value = initYear;
+    } else {
+      $('cash-year').replaceChildren(allOpt);
+      $('cash-year').value = '';
+    }
+    syncCustomSelect($('cash-year'));
 
+    closeAllCustomSelects();
     $('account-menu').hidden = true;
     $('account-menu-btn').setAttribute('aria-expanded', 'false');
     closeQualityPopover(false);
     for (const id of ['history-dialog', 'asset-detail-dialog', 'holding-drawer', 'cash-drawer', 'delete-confirm-dialog', 'effect-confirm-dialog']) {
-      if ($(id) && $(id).open) $(id).close();
+      if ($(id) && $(id).open) {
+        $(id).dataset.suppressFocusReturn = 'true';
+        $(id).close();
+      }
     }
-    for (const id of ['kpi-grid', 'category-allocation', 'holdings-allocation', 'nav-chart', 'cash-summary']) $(id).replaceChildren();
+
+    // Immediately clear old account business DOM (zero stale data / zero cross-account mis-actions)
     $('holdings-table').tBodies[0].replaceChildren();
     $('cash-table').tBodies[0].replaceChildren();
     showNotice('refresh-notice', '');
@@ -3630,53 +4417,93 @@ document.addEventListener('DOMContentLoaded', function () {
     $('historical-notice').hidden = true;
     $('holdings-update').hidden = true;
     $('cash-pending').hidden = true;
+    $('cash-pending').replaceChildren();
     $('holdings-context').textContent = '';
+    $('holdings-context').hidden = true;
     $('chart-anchor').textContent = '—';
     $('chart-readout').textContent = '—';
     $('snapshot-select').replaceChildren();
+    syncCustomSelect($('snapshot-select'));
     $('snapshot-time').textContent = '净值日期 —';
     if (!state.account) {
+      clearAllSkeletons();
       showNotice('business-notice', '暂无可查看的投资账户。');
       return;
     }
+
+    renderOverviewSkeletons();
+    renderCashSummarySkeleton();
+    setTableSkeleton('holdings-table-skeleton', 'holdings-table-card', true);
+    setTableSkeleton('cash-table-skeleton', 'cash-table-card', true);
 
     segments('chart-metrics', [['nav', '净值'], ['period_return_pct', '收益率']], 'metric');
     segments('chart-ranges', chartRanges, 'range');
 
     const initialHistorySeq = state.historySeq;
-    const data = await api(path('overview'), generation);
-    if (!data) return;
-    state.overview = data;
-    state.quality = data.quality_summary;
-    renderKpis(data);
-    renderOverviewUpdate(data.post_snapshot_holdings_update);
-    renderHeaderContext();
-    renderQualityChrome();
-    renderNavBlockers(data.nav_blockers);
-    renderRefresh(data.sync_status);
-    renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
-    renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
+    try {
+      const data = await api(path('overview'), generation);
+      if (!data) return;
+      state.overview = data;
+      state.quality = data.quality_summary;
+      renderKpis(data);
+      renderOverviewUpdate(data.post_snapshot_holdings_update);
+      renderHeaderContext();
+      renderQualityChrome();
+      renderNavBlockers(data.nav_blockers);
+      renderRefresh(data.sync_status);
+      renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
+      renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
 
-    const snapshots = await api(path('snapshots'), generation);
-    if (!snapshots) return;
-    const latestOpt = node('option', '当前持仓 · 最新');
-    latestOpt.value = '';
-    $('snapshot-select').replaceChildren(
-      latestOpt,
-      ...(snapshots.snapshots || []).map(r => {
-        const opt = node('option', r.as_of);
-        opt.value = r.as_of;
-        return opt;
-      })
-    );
-    $('snapshot-select').value = '';
-    // Initialization must also preserve drafts edited before history starts loading.
-    const historyLoad = state.historySeq === initialHistorySeq
-      ? loadHistory({range: 'ytd', preserveDraft: true}) : Promise.resolve();
-    await Promise.all([historyLoad, loadHoldings(), loadManualHoldings(), loadCash()]);
+      const snapshots = await api(path('snapshots'), generation);
+      if (!snapshots) return;
+      const snapDates = (snapshots.snapshots || []).map(r => r.as_of);
+      const latestOpt = node('option', '当前持仓 · 最新');
+      latestOpt.value = '';
+      $('snapshot-select').replaceChildren(
+        latestOpt,
+        ...snapDates.map(day => {
+          const opt = node('option', day);
+          opt.value = day;
+          return opt;
+        })
+      );
+      if (initAsOf && snapDates.includes(initAsOf)) {
+        state.asOf = initAsOf;
+        $('snapshot-select').value = initAsOf;
+        $('holding-include-zero').checked = false;
+      } else {
+        state.asOf = '';
+        $('snapshot-select').value = '';
+      }
+      syncCustomSelect($('snapshot-select'));
+
+      // Initialization must also preserve drafts edited before history starts loading.
+      const historyTarget = initRange === 'custom'
+        ? { range: 'custom', customStart: initStart, customEnd: initEnd, preserveDraft: true }
+        : { range: initRange, preserveDraft: true };
+      const historyLoad = state.historySeq === initialHistorySeq
+        ? loadHistory(historyTarget, true, { silentRecovery: Boolean(initialRestore && initRange === 'custom') })
+        : Promise.resolve();
+      await Promise.all([historyLoad, loadHoldings(), loadManualHoldings(), loadCash()]);
+      if (generation !== state.generation) return;
+      state.urlHydrated = true;
+      syncUrlState();
+    } catch (err) {
+      if (generation === state.generation) {
+        clearAllSkeletons();
+        if (initialRestore) state.urlHydrated = true;
+      }
+      throw err;
+    }
   }
 
-  $('investment-account').addEventListener('change', guarded(switchAccount));
+  initCustomSelect($('investment-account'), { variant: 'ghost', align: 'right' });
+  initCustomSelect($('snapshot-select'), { variant: 'filter', align: 'left' });
+  initCustomSelect($('cash-year'), { variant: 'filter', align: 'left' });
+  initCustomSelect($('cash-type'), { variant: 'filter', align: 'left' });
+
+  $('investment-account').addEventListener('change', guarded(() => switchAccount(null)));
+  const initialUrlState = readInitialUrlState();
   setView(viewFromHash(), false);
 
   guarded(async () => {
@@ -3685,15 +4512,21 @@ document.addEventListener('DOMContentLoaded', function () {
     state.accounts = data.accounts || [];
     // Account dropdown shows ONLY account name both collapsed and expanded
     const acctId = r => r.account_id || r.account || '';
+    const defaultAcct = state.accounts.some(r => acctId(r) === data.default_account)
+      ? data.default_account
+      : (state.accounts[0] ? acctId(state.accounts[0]) : '');
+    state.defaultAccount = defaultAcct;
     $('investment-account').replaceChildren(...state.accounts.map(r => {
       const id = acctId(r);
       const opt = node('option', r.display_name || id);
       opt.value = id;
       return opt;
     }));
-    $('investment-account').value = state.accounts.some(r => acctId(r) === data.default_account)
-      ? data.default_account
-      : (state.accounts[0] ? acctId(state.accounts[0]) : '');
-    await switchAccount();
+    const desiredAcct = initialUrlState.account && state.accounts.some(r => acctId(r) === initialUrlState.account)
+      ? initialUrlState.account
+      : defaultAcct;
+    $('investment-account').value = desiredAcct;
+    syncCustomSelect($('investment-account'));
+    await switchAccount(initialUrlState);
   })();
 });

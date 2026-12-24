@@ -65,6 +65,11 @@ def test_workspace_static_contract():
     assert '@media (hover: hover) and (pointer: fine)' in css
     ico_css = (ROOT / 'src/web/static/mino-icons-b.css').read_text()
     assert '@media (hover: hover) and (pointer: fine)' in ico_css
+    assert '.close-x' not in ico_css.split('@media (hover: hover) and (pointer: fine)')[-1]
+    assert '.plus-cross' not in ico_css.split('@media (hover: hover) and (pointer: fine)')[-1]
+    assert 'T+1' not in html
+    assert 'T+1' not in js
+    assert '请填写有效日期（年份为' not in js
     v12_css = (ROOT / 'src/web/static/mino-v12-motion.css').read_text()
     assert '@media (min-width: 900px)' in v12_css
     assert '@media (hover: hover) and (pointer: fine)' in v12_css
@@ -164,7 +169,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             # Click historical date -> Unified Holdings historical read-only mode
             await evaluate("[...document.querySelectorAll('#history-table tbody button')].find(b=>b.textContent==='2026-12-16').click()")
             await wait("!document.getElementById('holdings-view').hidden && !document.getElementById('historical-notice').hidden")
-            assert await evaluate("document.getElementById('historical-notice').textContent.includes('快照日') && document.getElementById('historical-notice').textContent.includes('最新定稿日')")
+            assert await evaluate("document.getElementById('historical-notice').textContent.includes('2026-12-16') && document.getElementById('historical-notice').textContent.includes('历史快照') && document.getElementById('historical-notice').textContent.includes('只读') && !document.getElementById('historical-notice').textContent.includes('最新定稿日')")
             assert await evaluate("document.getElementById('holdings-live-actions').hidden")
             await evaluate("document.getElementById('latest-snapshot-btn').click()")
             await wait("document.getElementById('historical-notice').hidden && !document.getElementById('holdings-live-actions').hidden")
@@ -191,7 +196,8 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             await wait("document.querySelectorAll('#cash-table tbody tr').length > 0")
             assert await evaluate("location.hash") == '#cashflows'
             assert await evaluate("document.querySelectorAll('#cash-summary .cash-stat').length") == 3
-            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['累计入金', '累计出金', '净流入']
+            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['净出入金', '累计入金', '累计出金']
+            assert await evaluate("parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[0]).fontSize) > parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[1]).fontSize)")
             assert await evaluate("document.querySelectorAll('#cash-table th').length") == 9
             assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].every(r=>r.cells[7].textContent==='—')")
             assert await evaluate("document.querySelector('#cash-year option[value=\"\"]').textContent") == '全部年份'
@@ -826,11 +832,15 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
         assert len(kpi['heights']) == 8 and max(kpi['heights']) - min(kpi['heights']) <= 1, kpi
         assert kpi['heroSize'] == 28.0 and kpi['nextSize'] == 22.0 and kpi['eighth'] == 'CAGR', kpi
 
-        # 1c. Chart 38px parity + Transparent name-only account dropdown + Dual allocation equal height & header baseline
+        # 1c. Chart 38px parity + Transparent name-only custom account dropdown + Dual allocation equal height & header baseline
         ctrl = await evaluate("""(() => {
             const acctSel = document.getElementById('investment-account');
-            const acctStyle = getComputedStyle(acctSel);
+            const acctTrig = document.getElementById('investment-account-trigger');
+            const acctStyle = getComputedStyle(acctTrig);
             const acctOpts = [...acctSel.options].map(o => o.textContent);
+            const customOpts = [...document.querySelectorAll('#investment-account-listbox [role="option"]')].map(o => o.textContent.trim());
+            const valRect = acctTrig.querySelector('.mino-select-value').getBoundingClientRect();
+            const chevRect = acctTrig.querySelector('svg[data-icon="chevron-down"]').getBoundingClientRect();
             const histBtn = Math.round(document.getElementById('history-btn').getBoundingClientRect().height);
             const chartBtns = [...document.querySelectorAll('#chart-metrics button, #chart-ranges button')].map(b => Math.round(b.getBoundingClientRect().height));
             const chartShells = [...document.querySelectorAll('#chart-metrics, #chart-ranges')].map(el => Math.round(el.getBoundingClientRect().height));
@@ -838,14 +848,16 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
             const cardHs = cards.map(c => Math.round(c.getBoundingClientRect().height));
             const thBottoms = cards.map(c => Math.round(c.querySelector('thead th').getBoundingClientRect().bottom));
             return {
-                acctBg: acctStyle.backgroundColor, acctBorder: acctStyle.borderTopWidth, acctOpts,
+                acctBg: acctStyle.backgroundColor, acctBorder: acctStyle.borderTopWidth, acctOpts, customOpts,
+                acctGap: Math.round(chevRect.left - valRect.right),
                 histBtn, chartBtns, chartShells, cardHs, thBottoms,
                 catCols: document.querySelectorAll('#category-allocation thead th').length,
                 holdCols: document.querySelectorAll('#holdings-allocation thead th').length,
             };
         })()""")
         assert ctrl['acctBg'] == 'rgba(0, 0, 0, 0)' and ctrl['acctBorder'] == '0px', ctrl
-        assert ctrl['acctOpts'] == ['主账户', '辅助账户'], ctrl
+        assert ctrl['acctOpts'] == ['主账户', '辅助账户'] and ctrl['customOpts'] == ['主账户', '辅助账户'], ctrl
+        assert 4 <= ctrl['acctGap'] <= 8, ctrl
         assert ctrl['histBtn'] == 38 and all(h == 32 for h in ctrl['chartBtns']) and all(h == 38 for h in ctrl['chartShells']), ctrl
         assert abs(ctrl['cardHs'][0] - ctrl['cardHs'][1]) <= 1, ctrl
         assert abs(ctrl['thBottoms'][0] - ctrl['thBottoms'][1]) <= 1, ctrl
@@ -1066,9 +1078,15 @@ def test_r1_deepreview_v8_edge_cases_chrome(tmp_path, monkeypatch):
         await evaluate("location.hash = '#holdings?view=category'")
         await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length > 0")
 
-        # R3 Visual QA-2: leading calendar icon select (#snapshot-select) reserves paddingLeft >= 30px
-        snap_pad_left = await evaluate("parseFloat(getComputedStyle(document.getElementById('snapshot-select')).paddingLeft)")
-        assert snap_pad_left >= 30.0, snap_pad_left
+        # R3 Visual QA-2 / P1-1: leading calendar icon in #snapshot-select-trigger does not overlap label
+        snap_icon_gap = await evaluate("""(() => {
+            const trig = document.getElementById('snapshot-select-trigger');
+            const cal = trig.querySelector('svg[data-icon="calendar"]').getBoundingClientRect();
+            const val = trig.querySelector('.mino-select-value').getBoundingClientRect();
+            const chev = trig.querySelector('svg[data-icon="chevron-down"]').getBoundingClientRect();
+            return { calGap: val.left - cal.right, chevGap: chev.left - val.right };
+        })()""")
+        assert snap_icon_gap['calGap'] >= 4.0 and snap_icon_gap['chevGap'] >= 4.0, snap_icon_gap
 
         # DR-07: Deleted snapshot-only holding '已删除标的' does NOT resurrect in live view
         assert await evaluate("!document.getElementById('holdings-table').textContent.includes('已删除标的')")
@@ -1132,12 +1150,15 @@ def test_r1_deepreview_v8_edge_cases_chrome(tmp_path, monkeypatch):
         assert not cash_check['pendHidden'] and '待补' in cash_check['pendText'], cash_check
         assert '欧洲央行历史汇率' in cash_check['rateTitle'] and 'ecb_frankfurter' not in cash_check['rateTitle'], cash_check
 
-        # R3 Visual QA-2: #cash-year (with leading calendar icon) has paddingLeft >= 30px; #cash-type (no leading icon) keeps <= 16px
-        cash_sel_pads = await evaluate("""({
-            yearPad: parseFloat(getComputedStyle(document.getElementById('cash-year')).paddingLeft),
-            typePad: parseFloat(getComputedStyle(document.getElementById('cash-type')).paddingLeft),
-        })""")
-        assert cash_sel_pads['yearPad'] >= 30.0 and cash_sel_pads['typePad'] <= 16.0, cash_sel_pads
+        # R3 Visual QA-2 / P1-1: #cash-year-trigger has non-overlapping leading calendar icon; #cash-type-trigger has none
+        cash_sel_layout = await evaluate("""(() => {
+            const yt = document.getElementById('cash-year-trigger');
+            const tt = document.getElementById('cash-type-trigger');
+            const cal = yt.querySelector('svg[data-icon="calendar"]').getBoundingClientRect();
+            const yVal = yt.querySelector('.mino-select-value').getBoundingClientRect();
+            return { yearCalGap: yVal.left - cal.right, typeHasCal: !!tt.querySelector('svg[data-icon="calendar"]') };
+        })()""")
+        assert cash_sel_layout['yearCalGap'] >= 4.0 and cash_sel_layout['typeHasCal'] is False, cash_sel_layout
 
         # DR-14 + DR-09: Mock Futu pending effect to test posted_date voucher hide/show, confirm failure stays disabled, and 390px touch >=44px
         await evaluate(r"""(() => {
@@ -1423,7 +1444,7 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
         await evaluate("document.getElementById('history-close').click()")
         await wait("!document.getElementById('history-dialog').open")
 
-        # 2. Holdings table pure-icon edit/delete buttons + Futu readonly has zero icons + click open/cancel
+        # 2. Holdings table pure-icon edit/delete buttons (resting neutral gray, red on hover/focus-visible, [data-tip]) + Futu readonly has zero icons
         await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
         await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length >= 2")
         hold_icons = await evaluate(r"""(() => {
@@ -1434,6 +1455,7 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
             const delBtn = manRow.querySelector('button[data-action=delete]');
             const es = getComputedStyle(editBtn), ds = getComputedStyle(delBtn);
             const dm = ds.color.match(/\d+/g).map(Number);
+            const em = es.color.match(/\d+/g).map(Number);
             return {
                 editText: editBtn.textContent.trim(),
                 delText: delBtn.textContent.trim(),
@@ -1441,21 +1463,29 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
                 delSvg: !!delBtn.querySelector('svg[data-icon=trash]'),
                 editAria: editBtn.getAttribute('aria-label'),
                 delAria: delBtn.getAttribute('aria-label'),
+                editTip: editBtn.dataset.tip || '',
+                delTip: delBtn.dataset.tip || '',
                 editTitle: editBtn.title,
                 delTitle: delBtn.title,
                 editBg: es.backgroundColor,
                 delBg: ds.backgroundColor,
                 editBorder: es.borderTopWidth,
-                delRed: dm[0] > dm[1] + 40,
+                delRedAtRest: dm[0] > dm[1] + 40,
+                sameNeutralColor: dm[0] === em[0] && dm[1] === em[1] && dm[2] === em[2],
                 futuIcons: futuRow.querySelectorAll('.row-icon-btn').length,
             };
         })()""")
         assert hold_icons['editText'] == '' and hold_icons['delText'] == '', hold_icons
         assert hold_icons['editSvg'] and hold_icons['delSvg'], hold_icons
         assert hold_icons['editAria'] == '编辑 沪深300ETF' and hold_icons['delAria'] == '删除 沪深300ETF', hold_icons
-        assert hold_icons['editTitle'] == '编辑' and hold_icons['delTitle'] == '删除', hold_icons
+        assert hold_icons['editTip'] == '编辑' and hold_icons['delTip'] == '删除', hold_icons
+        assert hold_icons['editTitle'] == '' and hold_icons['delTitle'] == '', hold_icons
         assert hold_icons['editBg'] == 'rgba(0, 0, 0, 0)' and hold_icons['delBg'] == 'rgba(0, 0, 0, 0)' and hold_icons['editBorder'] == '0px', hold_icons
-        assert hold_icons['delRed'] and hold_icons['futuIcons'] == 0, hold_icons
+        assert not hold_icons['delRedAtRest'] and hold_icons['sameNeutralColor'] and hold_icons['futuIcons'] == 0, hold_icons
+        # Hover delete icon -> turns danger red after 140ms color transition
+        del_center = await evaluate("(() => { const r = document.querySelector('#holdings-table button[data-action=delete]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
+        await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': del_center['x'], 'y': del_center['y']})
+        await wait(r"(() => { const dm = getComputedStyle(document.querySelector('#holdings-table button[data-action=delete]')).color.match(/\d+/g).map(Number); return dm[0] > dm[1] + 40; })()")
 
         # Click edit icon -> opens holding drawer -> cancel closes without mutating
         await evaluate("document.querySelector('#holdings-table button[data-action=edit]').click()")
@@ -1468,14 +1498,16 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('holdings-table').textContent.includes('沪深300ETF')")
 
-        # 3. Cash-flow table pure-icon edit/delete buttons + neutral cash-flow cards + click open/cancel
+        # 3. Cash-flow table pure-icon edit/delete buttons (neutral at rest, red on hover, [data-tip]) + neutral cash-flow cards
         await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
         await wait("!document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length === 1")
+        await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 10, 'y': 10})
         cash_icons = await evaluate(r"""(() => {
             const row = document.querySelector('#cash-table tbody tr');
             const editBtn = row.querySelector('button[data-action=edit]');
             const delBtn = row.querySelector('button[data-action=delete]');
             const dm = getComputedStyle(delBtn).color.match(/\d+/g).map(Number);
+            const em = getComputedStyle(editBtn).color.match(/\d+/g).map(Number);
             const sumHasPnlCls = [...document.querySelectorAll('#cash-summary *')].some(el => el.classList.contains('is-pos') || el.classList.contains('is-neg'));
             const cnyCellCls = row.cells[5].className;
             return {
@@ -1485,16 +1517,25 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
                 delSvg: !!delBtn.querySelector('svg[data-icon=trash]'),
                 editAria: editBtn.getAttribute('aria-label'),
                 delAria: delBtn.getAttribute('aria-label'),
-                delRed: dm[0] > dm[1] + 40,
+                editTip: editBtn.dataset.tip || '',
+                delTip: delBtn.dataset.tip || '',
+                editTitle: editBtn.title,
+                delTitle: delBtn.title,
+                delRedAtRest: dm[0] > dm[1] + 40,
+                sameNeutralColor: dm[0] === em[0] && dm[1] === em[1] && dm[2] === em[2],
                 sumHasPnlCls,
                 cnyCellCls,
             };
         })()""")
         assert cash_icons['editText'] == '' and cash_icons['delText'] == '', cash_icons
-        assert cash_icons['editSvg'] and cash_icons['delSvg'] and cash_icons['delRed'], cash_icons
+        assert cash_icons['editSvg'] and cash_icons['delSvg'] and not cash_icons['delRedAtRest'] and cash_icons['sameNeutralColor'], cash_icons
+        assert cash_icons['editTip'] == '编辑' and cash_icons['delTip'] == '删除' and cash_icons['editTitle'] == '' and cash_icons['delTitle'] == '', cash_icons
         assert cash_icons['editAria'] == '编辑 2026-12-18 中金财富 入金 50,000.00 CNY', cash_icons
         assert cash_icons['delAria'] == '删除 2026-12-18 中金财富 入金 50,000.00 CNY', cash_icons
         assert not cash_icons['sumHasPnlCls'] and 'is-pos' not in cash_icons['cnyCellCls'] and 'is-neg' not in cash_icons['cnyCellCls'], cash_icons
+        cash_del_center = await evaluate("(() => { const r = document.querySelector('#cash-table button[data-action=delete]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
+        await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': cash_del_center['x'], 'y': cash_del_center['y']})
+        await wait(r"(() => { const dm = getComputedStyle(document.querySelector('#cash-table button[data-action=delete]')).color.match(/\d+/g).map(Number); return dm[0] > dm[1] + 40; })()")
 
         # Click edit icon -> opens cash drawer -> cancel closes
         await evaluate("document.querySelector('#cash-table button[data-action=edit]').click()")
@@ -1697,7 +1738,10 @@ def test_custom_nav_draft_lifecycle_and_initial_failure(tmp_path):
         await evaluate(submit)
         await wait("document.getElementById('chart-custom-panel').hidden && document.getElementById('chart-anchor').textContent.includes('2026-12-14 ~ 2026-12-18')")
         assert await evaluate("document.getElementById('business-notice').hidden")
+        assert await evaluate("location.search.includes('range=custom') && location.search.includes('start=2026-12-14') && location.search.includes('end=2026-12-18')")
 
+        # Reset URL to default '/' before testing early custom failure recovery from default ytd.
+        await evaluate("history.replaceState(null, '', '/#overview')")
         # Failed early user request must still obtain the default history.
         injected = await send('Page.addScriptToEvaluateOnNewDocument', {'source': """const original=window.fetch;window.fetch=async(...args)=>{if(String(args[0]).includes('range=custom'))throw new Error('isolated early failure');const r=await original(...args);if(String(args[0]).endsWith('/overview')){window.overviewHeld=true;await new Promise(resolve=>window.releaseOverview=resolve);}return r;};"""})
         await send('Page.reload')
@@ -1826,9 +1870,9 @@ def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
         })()""")
         assert p_rows['cashChanged']['stale'] is False and p_rows['cashChanged']['mv'] == '150,000.00', p_rows
         assert p_rows['cashChanged']['price'] == '1.00 CNY' and p_rows['cashChanged']['priceTitle'] == '', p_rows
-        assert p_rows['cashChanged']['wt'] == '—' and 'T+1' in p_rows['cashChanged']['wtTitle'] and '定稿总资产' in p_rows['cashChanged']['wtTitle'], p_rows
+        assert p_rows['cashChanged']['wt'] == '—' and 'T+1' not in p_rows['cashChanged']['wtTitle'] and '定稿总资产' in p_rows['cashChanged']['wtTitle'] and '下次定稿后更新' in p_rows['cashChanged']['wtTitle'], p_rows
         assert p_rows['mmfAdded']['stale'] is False and p_rows['mmfAdded']['mv'] == '50,000.00', p_rows
-        assert p_rows['mmfAdded']['price'] == '1.00 CNY' and p_rows['mmfAdded']['wt'] == '—' and 'T+1' in p_rows['mmfAdded']['wtTitle'], p_rows
+        assert p_rows['mmfAdded']['price'] == '1.00 CNY' and p_rows['mmfAdded']['wt'] == '—' and 'T+1' not in p_rows['mmfAdded']['wtTitle'] and '定稿总资产' in p_rows['mmfAdded']['wtTitle'], p_rows
         assert p_rows['futuUnchanged']['stale'] is False and p_rows['futuUnchanged']['mv'] == '200,000.00' and p_rows['futuUnchanged']['wt'] == '20.00%' and p_rows['futuUnchanged']['wtTitle'] == '', p_rows
         assert any('中金财富' in g and '¥200,000.00' in g and '%' not in g for g in p_rows['groups']), p_rows
         assert any('富途' in g and '¥200,000.00' in g and '20.00%' in g for g in p_rows['groups']), p_rows
@@ -1854,7 +1898,7 @@ def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
                 wtTitle: tr.querySelector('[data-col=weight]').title,
             };
         })()""")
-        assert merged['stale'] is False and merged['price'] == '—' and merged['mv'] == '400,000.00' and merged['wt'] == '—' and 'T+1' in merged['wtTitle'], merged
+        assert merged['stale'] is False and merged['price'] == '—' and merged['mv'] == '400,000.00' and merged['wt'] == '—' and 'T+1' not in merged['wtTitle'] and '定稿总资产' in merged['wtTitle'], merged
 
         # 3. Zeroed CNY-CASH keeps zero semantics; historical as_of keeps frozen snapshot semantics
         await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=broker]').click()")
@@ -2715,3 +2759,214 @@ def test_v12_pc_visual_motion_isolation_and_keyboard_paths_chrome(tmp_path, monk
         )
 
     harness.run_chrome_flow(tmp_path / 'chrome-v12', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
+    """#174: Custom dropdowns, [data-tip] isolation, pointer focus suppression, anti-stacking, URL sync, whole-row click, history drawer & P2 polish."""
+    import asyncio
+    import tests.test_web_login_ui as harness
+
+    orig_make_app = harness._make_app
+
+    def make_174_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("UPDATE accounts SET display_name='lx', start_year=2025 WHERE account_id='acct_primary'")
+            db.execute("UPDATE accounts SET display_name='sy', start_year=2025 WHERE account_id='acct_secondary'")
+            # Seed Monday 2026-12-14 with null pnl (weekend bridge after 2026-12-11 Friday) and non-null nav
+            db.execute("UPDATE nav_history SET pnl='18420.50' WHERE account='acct_primary' AND date='2026-12-15'")
+            db.execute("UPDATE nav_history SET pnl=NULL WHERE account='acct_primary' AND date='2026-12-14'")
+            db.execute("UPDATE holdings SET avg_cost='1339.9638', data_source='feishu_import' WHERE account='acct_primary' AND asset_id='STOCK_A'")
+            db.execute("UPDATE holdings_snapshot SET avg_cost='1339.9638' WHERE account='acct_primary' AND asset_id='STOCK_A'")
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_174_app)
+
+    async def flow(send, evaluate, wait):
+        async def click_el(selector: str):
+            pt = await evaluate(f"""(() => {{
+                const el = document.querySelector({selector!r});
+                if (!el) return null;
+                el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                const r = el.getBoundingClientRect();
+                return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            }})()""")
+            assert pt is not None, f'element not found: {selector}'
+            await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': pt['x'], 'y': pt['y']})
+            await send('Input.dispatchMouseEvent', {'type': 'mousePressed', 'x': pt['x'], 'y': pt['y'], 'button': 'left', 'clickCount': 1})
+            await send('Input.dispatchMouseEvent', {'type': 'mouseReleased', 'x': pt['x'], 'y': pt['y'], 'button': 'left', 'clickCount': 1})
+
+        async def press_key(key: str, code: str, vk: int, modifiers: int = 0):
+            await send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk, 'nativeVirtualKeyCode': vk, 'modifiers': modifiers})
+            await send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': key, 'code': code, 'windowsVirtualKeyCode': vk, 'nativeVirtualKeyCode': vk, 'modifiers': modifiers})
+
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
+        await wait("document.querySelectorAll('#kpi-grid .kpi').length === 8 && document.querySelectorAll('#nav-chart .chart-line').length > 0")
+
+        # P1-6: Nav & segmented controls keep identical fontWeight between inactive and active states
+        weights = await evaluate("""(() => {
+            const navs = [...document.querySelectorAll('#workspace-nav .nav-item')].map(a => getComputedStyle(a).fontWeight);
+            const segs = [...document.querySelectorAll('#chart-ranges button')].map(b => getComputedStyle(b).fontWeight);
+            return { navs: [...new Set(navs)], segs: [...new Set(segs)] };
+        })()""")
+        assert len(weights['navs']) == 1 and len(weights['segs']) == 1, weights
+
+        # P1-1: Top custom account dropdown compact width, downward alignment, keyboard nav & click-outside close
+        await click_el('#investment-account-trigger')
+        await wait("!document.getElementById('investment-account-listbox').hidden")
+        acct_dd = await evaluate("""(() => {
+            const trig = document.getElementById('investment-account-trigger');
+            const menu = document.getElementById('investment-account-listbox');
+            const tr = trig.getBoundingClientRect();
+            const mr = menu.getBoundingClientRect();
+            const opts = [...menu.querySelectorAll('[role=option]')];
+            return {
+                trigW: Math.round(tr.width),
+                belowTrigger: mr.top >= tr.bottom + 4,
+                rightAligned: Math.abs(mr.right - tr.right) <= 2,
+                weights: [...new Set(opts.map(o => getComputedStyle(o).fontWeight))],
+                pointerRing: getComputedStyle(trig).boxShadow,
+            };
+        })()""")
+        assert acct_dd['trigW'] < 85 and acct_dd['belowTrigger'] and acct_dd['rightAligned'], acct_dd
+        assert len(acct_dd['weights']) == 1 and '0px 0px 0px 4px' not in acct_dd['pointerRing'], acct_dd
+        await press_key('Escape', 'Escape', 27)
+        await wait("document.getElementById('investment-account-listbox').hidden")
+
+        # P1-2: At 1440px expanded sidebar, rail nav items do NOT render tooltip (content === 'none')
+        rail_1440 = await evaluate("getComputedStyle(document.querySelector('#workspace-nav .nav-item'), '::after').content")
+        assert rail_1440 == 'none', rail_1440
+
+        # P1-2: At 1100px 64px icon rail, hovering nav item reveals right-side tooltip after 300ms
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1100, 'height': 820, 'deviceScaleFactor': 1, 'mobile': False})
+        nav_pt = await evaluate("(() => { const r = document.querySelector('#workspace-nav .nav-item').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()")
+        await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': nav_pt['x'], 'y': nav_pt['y']})
+        await asyncio.sleep(0.42)
+        rail_tip = await evaluate("(() => { const cs = getComputedStyle(document.querySelector('#workspace-nav .nav-item'), '::after'); return { content: cs.content, opacity: cs.opacity }; })()")
+        assert '总览' in rail_tip['content'] and float(rail_tip['opacity']) > 0.9, rail_tip
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+        # P1-3: Mouse-clicking #snapshot-time opens #quality-popover with NO blue outer focus ring
+        await click_el('#snapshot-time')
+        await wait("!document.getElementById('quality-popover').hidden")
+        q_shadow = await evaluate("getComputedStyle(document.getElementById('quality-popover')).boxShadow")
+        assert '0px 0px 0px 4px' not in q_shadow, q_shadow
+        await press_key('Escape', 'Escape', 27)
+        await wait("document.getElementById('quality-popover').hidden && document.activeElement === document.getElementById('snapshot-time')")
+
+        # P1-8 + P2-4 + P2-3 + P1-3: Whole-row click on Top 10 market-value cell opens asset detail (no blue ring on X, avg_cost has CNY, data source is 手工台账导入)
+        # Also verify left category allocation rows are NOT clickable & have no micro-chevron
+        assert await evaluate("document.querySelectorAll('#category-allocation tr.is-clickable-row').length === 0")
+        await evaluate("window.__cancelCounts = {}; document.querySelectorAll('dialog').forEach(d => d.addEventListener('cancel', () => { window.__cancelCounts[d.id] = (window.__cancelCounts[d.id] || 0) + 1; }));")
+        await click_el('#holdings-allocation tbody tr.is-clickable-row td:last-child')
+        await wait("document.getElementById('asset-detail-dialog').open")
+        detail_check = await evaluate("""(() => {
+            const closeBtn = document.querySelector('#asset-detail-dialog .modal-close-btn');
+            const bodyTxt = document.getElementById('asset-detail-body').textContent;
+            return {
+                activeIsTitle: document.activeElement === document.getElementById('asset-detail-title'),
+                closeShadow: getComputedStyle(closeBtn).boxShadow,
+                closeTip: closeBtn.dataset.tip || '',
+                hasCostCcy: bodyTxt.includes('1,339.9638 CNY'),
+                hasSource: bodyTxt.includes('手工台账导入') && !bodyTxt.includes('历史导入'),
+            };
+        })()""")
+        assert detail_check['activeIsTitle'] and '0px 0px 0px 4px' not in detail_check['closeShadow'], detail_check
+        assert detail_check['closeTip'] == '关闭' and detail_check['hasCostCcy'] and detail_check['hasSource'], detail_check
+        # Shift+Tab on .dialog-focus-target wraps cleanly inside dialog instead of escaping
+        await press_key('Tab', 'Tab', 9, modifiers=8)
+        assert await evaluate("document.getElementById('asset-detail-dialog').contains(document.activeElement)")
+        # Real CDP Escape triggers native cancel event and returns focus to .row-title-btn (wait for queued 'close' event)
+        await press_key('Escape', 'Escape', 27)
+        await wait("!document.getElementById('asset-detail-dialog').open && document.activeElement && document.activeElement.classList.contains('row-title-btn')")
+        cancel_res = await evaluate("({ cancelCount: window.__cancelCounts['asset-detail-dialog'] || 0, activeCls: document.activeElement ? document.activeElement.className : '' })")
+        assert cancel_res['cancelCount'] == 1 and 'row-title-btn' in cancel_res['activeCls'], cancel_res
+
+        # P2-5: #alloc-go-holdings is semantic <a href="#holdings">
+        assert await evaluate("document.getElementById('alloc-go-holdings').tagName === 'A' && document.getElementById('alloc-go-holdings').getAttribute('href').endsWith('#holdings')")
+
+        # P2-6: Clicking 自定义 prefills current series dates & highlights trigger; lightweight button stays aligned
+        await click_el('#chart-ranges button:last-child')
+        await wait("!document.getElementById('chart-custom-panel').hidden")
+        custom_ui = await evaluate("""(() => {
+            const s = document.getElementById('chart-start-date').value;
+            const e = document.getElementById('chart-end-date').value;
+            const btn = document.querySelector('#chart-ranges button:last-child');
+            const applyBtn = document.querySelector('#chart-custom-panel .btn-chart-apply');
+            return { s, e, expanded: btn.getAttribute('aria-expanded'), applyIsSecondary: applyBtn.classList.contains('btn-secondary') };
+        })()""")
+        assert custom_ui['s'] != '' and custom_ui['e'] != '' and custom_ui['s'] <= custom_ui['e'], custom_ui
+        assert custom_ui['expanded'] == 'true' and custom_ui['applyIsSecondary'], custom_ui
+        await click_el('#chart-ranges button:last-child')
+
+        # P1-5 + P2-7: History drawer expand widens drawer, freezes col 1 with opaque bg, renames bottom btn, explains Monday null pnl with Chinese [data-tip]
+        await click_el('#history-btn')
+        await wait("document.getElementById('history-dialog').open")
+        hist_default_w = await evaluate("Math.round(document.getElementById('history-dialog').getBoundingClientRect().width)")
+        assert hist_default_w == 624
+        monday_tip = await evaluate("""(() => {
+            const tr = [...document.querySelectorAll('#history-table tbody tr')].find(r => r.textContent.includes('2026-12-14'));
+            const span = tr ? tr.cells[4].querySelector('.cell-empty-reason') : null;
+            return { tip: span ? span.dataset.tip : '', note: document.querySelector('.history-method-note').textContent, expandText: document.getElementById('history-expand-label').textContent };
+        })()""")
+        assert '跨周末' in monday_tip['tip'] and 'NON_CONSECUTIVE' not in monday_tip['tip'], monday_tip
+        assert '连续日历日' in monday_tip['note'] and '条记录' in monday_tip['expandText'], monday_tip
+        await click_el('#history-cols-toggle')
+        await wait("Math.round(document.getElementById('history-dialog').getBoundingClientRect().width) > 760")
+        hist_expanded = await evaluate("""(() => {
+            const dlgW = Math.round(document.getElementById('history-dialog').getBoundingClientRect().width);
+            const th0 = document.querySelector('#history-table thead th:first-child');
+            const cs = getComputedStyle(th0);
+            return { dlgW, pos: cs.position, bg: cs.backgroundColor };
+        })()""")
+        assert hist_expanded['dlgW'] > 760 and hist_expanded['pos'] == 'sticky' and hist_expanded['bg'] != 'rgba(0, 0, 0, 0)', hist_expanded
+        # Anti-stacking: opening password dialog while history dialog is open closes history dialog cleanly
+        await evaluate("document.getElementById('open-password-btn').click()")
+        await wait("document.getElementById('password-dialog').open && !document.getElementById('history-dialog').open")
+        assert await evaluate("document.activeElement === document.getElementById('current-password')")
+        await press_key('Escape', 'Escape', 27)
+        await wait("!document.getElementById('password-dialog').open && document.activeElement === document.getElementById('account-menu-btn')")
+
+        # P1-7: URL query sync + reload restoration + invalid param silent degradation
+        await click_el('#workspace-nav [data-view=holdings]')
+        await wait("!document.getElementById('holdings-view').hidden")
+        await click_el('#holdings-view-switch [data-holdings-view=category]')
+        await evaluate("const s = document.getElementById('holdings-search'); s.value = 'STOCK'; s.dispatchEvent(new Event('input'));")
+        await wait("location.search.includes('view=category') && location.search.includes('q=STOCK') && location.hash === '#holdings'")
+        # Reload restores holdings view, category mode, and search query
+        await evaluate("window.__reloaded174 = true")
+        await send('Page.reload')
+        await wait("!window.__reloaded174 && document.readyState === 'complete' && !document.getElementById('holdings-view').hidden && document.getElementById('holdings-search').value === 'STOCK'")
+        assert await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=category]').getAttribute('aria-pressed') === 'true'")
+
+        # Invalid URL params degrade silently with zero error banner
+        await send('Page.navigate', {'url': await evaluate("location.origin + '/?account=bad_acct&range=bad&as_of=1999-01-01&year=1900#cashflows'")})
+        await wait("document.readyState === 'complete' && !document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length > 0")
+        assert await evaluate("document.getElementById('business-notice').hidden && !location.search.includes('bad_acct') && !location.search.includes('1900')")
+
+        # P2-8: Full-width select inside delete modal
+        await evaluate(r"""(() => {
+            window.__origFetch174 = window.fetch;
+            window.fetch = async (url, opts = {}) => {
+                if (String(url).includes('/delete-preview')) {
+                    return new Response(JSON.stringify({ success: true, requires_reversal_choice: true, target_rows: [], preview_hash: 'p174' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetch174(url, opts);
+            };
+        })()""")
+        await click_el('#cash-table button[data-action=delete]')
+        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('delete-reversal-wrap').hidden && !document.getElementById('delete-preview-card').hidden")
+        sel_width_check = await evaluate("""(() => {
+            const s = document.getElementById('delete-reversal-action').getBoundingClientRect().width;
+            const c = document.getElementById('delete-preview-card').getBoundingClientRect().width;
+            return { s: Math.round(s), c: Math.round(c) };
+        })()""")
+        assert abs(sel_width_check['s'] - sel_width_check['c']) <= 2, sel_width_check
+        await press_key('Escape', 'Escape', 27)
+        await wait("!document.getElementById('delete-confirm-dialog').open")
+        await evaluate("window.fetch = window.__origFetch174")
+
+    harness.run_chrome_flow(tmp_path / 'chrome-174', flow)
