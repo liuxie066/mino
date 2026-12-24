@@ -2,24 +2,37 @@
 {% import "icons.html" as icon %}
 {% block title %}Mino · 个人投资工作台{% endblock %}
 {% block theme_color %}#F7F8FA{% endblock %}
+{% block head_extra %}<link rel="stylesheet" href="/static/mino-v12-motion.css">
+{% endblock %}
 {% block page_id %}workspace{% endblock %}
 {% block body %}
   <a class="skip-link" href="#workspace-main">跳至正文</a>
   <template id="workspace-icons">
     {{ icon.overview() }}{{ icon.holdings() }}{{ icon.cashflows() }}
+    {{ icon.settings() }}{{ icon.theme() }}{{ icon.eye('mino-pw-tpl-eye') }}
+    {{ icon.search() }}{{ icon.plus() }}{{ icon.close() }}{{ icon.more() }}
     {{ icon.chevron_right() }}{{ icon.chevron_down() }}{{ icon.arrow_right() }}
     {{ icon.sync_lock() }}{{ icon.alert() }}{{ icon.calendar() }}
     {{ icon.edit() }}{{ icon.trash() }}
+  </template>
+  <template id="workspace-icons-v12">
+    {{ icon.c2_overview('v12-tpl-ov') }}{{ icon.c2_holdings('v12-tpl-ho') }}{{ icon.c2_cashflows() }}
+    {{ icon.c2_settings('v12-tpl-set') }}{{ icon.c2_search() }}{{ icon.c2_calendar() }}
+    {{ icon.c2_plus() }}{{ icon.c2_close(16) }}{{ icon.c2_close(14) }}
+    {{ icon.c2_eye('v12-tpl-eye') }}{{ icon.c2_theme('v12-tpl-th') }}
+    {{ icon.c2_chevron_down() }}{{ icon.c2_chevron_right() }}
+    {{ icon.c2_arrow_right(14) }}{{ icon.c2_arrow_right(16) }}
+    {{ icon.c2_alert(14) }}{{ icon.c2_alert(16) }}{{ icon.c2_sync_lock() }}
   </template>
   <div class="mino-workspace">
     <aside class="sidebar">
       <a class="brand-inline" href="#overview" id="brand-home-link" aria-label="Mino 总览"><span class="brand-mark" aria-hidden="true"></span><span class="brand-wordmark" translate="no">Mino</span></a>
       <nav id="workspace-nav" aria-label="页面导航"></nav>
       <div class="account-settings">
-        <button type="button" class="account-trigger" id="account-menu-btn" data-tip="账号设置" aria-label="账号设置" aria-expanded="false" aria-controls="account-menu"><span class="account-btn-label"><span id="current-username" translate="no">{{ account_user }}</span></span>{{ icon.settings() }}</button>
+        <button type="button" class="account-trigger" id="account-menu-btn" data-tip="账号设置" data-v12-mask-id="c2-set-1" aria-label="账号设置" aria-expanded="false" aria-controls="account-menu"><span class="account-btn-label"><span id="current-username" translate="no">{{ account_user }}</span></span>{{ icon.settings() }}</button>
         <div id="account-menu" class="account-menu" hidden>
           <p class="account-menu-head">登录账号 <span translate="no">{{ account_user }}</span></p>
-          <button type="button" id="workspace-theme-toggle" class="account-menu-item account-menu-theme mino-auto-theme"><span>深色模式</span>{{ icon.theme() }}</button>
+          <button type="button" id="workspace-theme-toggle" class="account-menu-item account-menu-theme mino-auto-theme" data-v12-mask-id="v12-th-1"><span>深色模式</span>{{ icon.theme() }}</button>
           <button type="button" id="open-password-btn" class="account-menu-item">修改密码</button>
           <button type="button" id="logout-btn" class="account-menu-item account-menu-danger">退出登录</button>
         </div>
@@ -33,7 +46,8 @@
               <h1 id="workspace-title">组合总览</h1>
               <div class="quality-anchor">
                 <button type="button" class="header-date-btn" id="snapshot-time" aria-expanded="false" aria-controls="quality-popover">净值日期 —</button>
-                <button type="button" class="quality-inline" id="quality-btn" aria-expanded="false" aria-controls="quality-popover" hidden>{{ icon.alert() }}<span id="quality-btn-text">全局质量提示</span></button>
+                <span id="quality-meta-sep" class="header-meta-sep" aria-hidden="true" hidden></span>
+                <button type="button" class="quality-inline" id="quality-btn" data-v12-icon-size="14" aria-expanded="false" aria-controls="quality-popover" hidden>{{ icon.alert() }}<span id="quality-btn-text">全局质量提示</span></button>
                 <section id="quality-popover" class="quality-popover" aria-label="数据状态与质量" hidden></section>
               </div>
               <span id="sync-time" class="sr-only">富途最近同步 —</span>
@@ -43,8 +57,8 @@
             </div>
           </div>
           <div id="quality-banner" class="alert-bar" role="status" hidden>
-            <div class="alert-bar-main">{{ icon.alert() }}<span id="quality-banner-text"></span></div>
-            <button type="button" class="alert-bar-action" id="quality-banner-detail">查看详情{{ icon.chevron_right() }}</button>
+            <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="quality-banner-text"></span></div>
+            <button type="button" class="alert-bar-action" id="quality-banner-detail" aria-expanded="false" aria-controls="quality-popover">查看详情{{ icon.chevron_right() }}</button>
           </div>
         </header>
 
@@ -53,7 +67,7 @@
 
         <section id="overview-view" aria-labelledby="workspace-title">
           <div id="overview-nav-blocker" class="alert-bar" role="status" hidden>
-            <div class="alert-bar-main">{{ icon.alert() }}<span id="overview-nav-blocker-text"></span></div>
+            <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="overview-nav-blocker-text"></span></div>
             <button type="button" class="alert-bar-action" id="overview-go-cash">前往处理{{ icon.chevron_right() }}</button>
           </div>
           <div id="overview-update" class="inline-update-bar" role="status" hidden><span id="overview-update-text"></span><button type="button" class="link-btn" id="overview-go-holdings">查看持仓{{ icon.arrow_right() }}</button></div>
@@ -83,9 +97,9 @@
           <div class="toolbar holdings-toolbar">
             <span class="icon-field toolbar-select-wrap">{{ icon.calendar() }}<select id="snapshot-select" aria-label="快照日期"></select>{{ icon.chevron_down() }}</span>
             <div id="holdings-view-switch" class="segmented segmented-compact" role="group" aria-label="持仓视角"><button type="button" data-holdings-view="broker" aria-pressed="true">按券商</button><button type="button" data-holdings-view="category" aria-pressed="false">按类别</button><button type="button" data-holdings-view="merged" aria-pressed="false">合并</button></div>
-            <span class="icon-field toolbar-search"><input id="holdings-search" type="search" aria-label="搜索持仓" placeholder="搜索名称、代码或券商">{{ icon.search() }}</span>
+            <span class="icon-field toolbar-search"><input id="holdings-search" type="search" aria-label="搜索持仓" placeholder="搜索名称、代码或券商">{{ icon.search() }}<button type="button" id="holdings-search-clear" class="search-clear" data-v12-icon-size="14" aria-label="清空搜索" hidden>{{ icon.close() }}</button></span>
             <div class="toolbar-right-group" id="holdings-live-actions">
-              <label class="zero-toggle" id="holding-zero-wrap"><input type="checkbox" id="holding-include-zero"><span>显示清零</span></label>
+              <label class="zero-toggle" id="holding-zero-wrap"><input type="checkbox" id="holding-include-zero"><span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span><span>显示清零</span></label>
               <button type="button" id="holding-add-btn" class="btn-primary btn-inline">{{ icon.plus() }}新增持仓</button>
             </div>
           </div>
@@ -102,7 +116,7 @@
 
         <section id="cash-view" aria-labelledby="workspace-title" hidden>
           <div id="cash-nav-blocker" class="alert-bar" role="status" hidden>
-            <div class="alert-bar-main">{{ icon.alert() }}<span id="cash-nav-blocker-text"></span></div>
+            <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="cash-nav-blocker-text"></span></div>
             <button type="button" class="alert-bar-action" id="cash-blocker-focus">查看待办{{ icon.chevron_right() }}</button>
           </div>
           <div id="cash-summary" class="cash-summary-grid" aria-label="出入金汇总"></div>
@@ -135,7 +149,7 @@
           <button type="button" class="btn-secondary btn-sm" id="history-cols-toggle" aria-pressed="false">展开全部列</button>
         </div>
         <div class="table-scroll drawer-table-wrap"><table id="history-table"><thead><tr><th>日期 · 北京时间</th><th class="num">总资产</th><th class="num">单位净值</th><th class="num">份额</th><th class="num">当日盈亏</th><th class="num">日涨跌幅</th><th class="num extra-col" hidden>现金流</th><th class="num extra-col" hidden>本月收益率</th><th class="num extra-col" hidden>本月盈亏</th><th class="num extra-col" hidden>今年以来收益率</th><th class="num extra-col" hidden>今年以来盈亏</th><th class="num extra-col" hidden>股票占比</th><th class="num extra-col" hidden>现金占比</th><th class="extra-col" hidden>确认状态</th></tr></thead><tbody></tbody></table></div>
-        <button type="button" class="btn-secondary btn-sm" id="history-expand">{{ icon.more() }}展开全部</button>
+        <button type="button" class="btn-secondary btn-sm" id="history-expand" data-v12-omit-more="true">{{ icon.more() }}展开全部</button>
       </div>
     </div>
   </dialog>
@@ -159,27 +173,27 @@
       <button type="button" class="modal-close-btn" id="pw-close-btn" aria-label="关闭修改密码对话框">{{ icon.close() }}</button>
     </div>
     <p class="modal-sub" id="pw-dialog-description">修改密码后，所有设备都需要重新登录。</p>
-    <div id="pw-notice" class="notice-box notice-error" role="alert" hidden>{{ icon.alert() }}<span id="pw-notice-text"></span></div>
+    <div id="pw-notice" class="notice-box notice-error" data-v12-icon-size="16" role="alert" hidden>{{ icon.alert() }}<span id="pw-notice-text"></span></div>
     <form id="password-form" method="post" novalidate>
       <div class="field">
         <label for="current-password">当前密码</label>
         <div class="input-wrap">
           <input class="input input-pw" id="current-password" name="current_password" type="password" autocomplete="current-password" required>
-          <button type="button" class="eye-btn" data-pw-toggle="current-password" aria-label="显示当前密码" aria-pressed="false" aria-controls="current-password">{{ icon.eye('mino-pw-eye-1') }}</button>
+          <button type="button" class="eye-btn" data-pw-toggle="current-password" data-v12-mask-id="v12-eye-1" aria-label="显示当前密码" aria-pressed="false" aria-controls="current-password">{{ icon.eye('mino-pw-eye-1') }}</button>
         </div>
       </div>
       <div class="field">
         <label for="new-password">新密码</label>
         <div class="input-wrap">
           <input class="input input-pw" id="new-password" name="new_password" type="password" autocomplete="new-password" required>
-          <button type="button" class="eye-btn" data-pw-toggle="new-password" aria-label="显示新密码" aria-pressed="false" aria-controls="new-password">{{ icon.eye('mino-pw-eye-2') }}</button>
+          <button type="button" class="eye-btn" data-pw-toggle="new-password" data-v12-mask-id="v12-eye-2" aria-label="显示新密码" aria-pressed="false" aria-controls="new-password">{{ icon.eye('mino-pw-eye-2') }}</button>
         </div>
       </div>
       <div class="field">
         <label for="confirm-password">确认新密码</label>
         <div class="input-wrap">
           <input class="input input-pw" id="confirm-password" name="confirmation" type="password" autocomplete="new-password" required>
-          <button type="button" class="eye-btn" data-pw-toggle="confirm-password" aria-label="显示确认新密码" aria-pressed="false" aria-controls="confirm-password">{{ icon.eye('mino-pw-eye-3') }}</button>
+          <button type="button" class="eye-btn" data-pw-toggle="confirm-password" data-v12-mask-id="v12-eye-3" aria-label="显示确认新密码" aria-pressed="false" aria-controls="confirm-password">{{ icon.eye('mino-pw-eye-3') }}</button>
         </div>
       </div>
       <div class="modal-actions">

@@ -91,6 +91,7 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "src/web/static/theme.css",
         "src/web/static/site.css",
         "src/web/static/mino-icons-b.css",
+        "src/web/static/mino-v12-motion.css",
         "src/web/templates/icons.html",
         "src/web/static/site.js",
         "src/web/static/favicon.svg",
