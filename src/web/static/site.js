@@ -271,11 +271,14 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     var newPwInput = document.getElementById('new-password');
     var confirmPwInput = document.getElementById('confirm-password');
 
+    var pcMedia = window.matchMedia ? window.matchMedia('(min-width: 900px)') : null;
+
     function syncThemeBtn() {
       var dark = getActiveTheme() === 'dark';
+      var isPc = Boolean(pcMedia && pcMedia.matches);
       var metaTheme = document.getElementById('meta-theme-color');
       if (metaTheme) {
-        metaTheme.setAttribute('content', dark ? '#0B1018' : '#F7F8FA');
+        metaTheme.setAttribute('content', isPc ? (dark ? '#090E17' : '#F2F5FA') : (dark ? '#0B1018' : '#F7F8FA'));
       }
       if (!themeBtn) {
         return;
@@ -286,12 +289,15 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     }
 
     document.querySelectorAll('[data-pw-toggle]').forEach(function bindPwEye(btn) {
+      var initInput = document.getElementById(btn.dataset.pwToggle);
+      btn.classList.toggle('is-eye-off', !initInput || initInput.type === 'password');
       btn.addEventListener('click', function onTogglePwField() {
         var input = document.getElementById(btn.dataset.pwToggle);
         if (!input) return;
         var visible = input.type === 'text';
         input.type = visible ? 'password' : 'text';
         btn.setAttribute('aria-pressed', visible ? 'false' : 'true');
+        btn.classList.toggle('is-eye-off', visible);
         btn.setAttribute('aria-label', (visible ? '显示' : '隐藏') + (btn.getAttribute('aria-label') || '').replace(/^(显示|隐藏)/, ''));
       });
     });
@@ -310,6 +316,13 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       syncThemeBtn();
       new MutationObserver(syncThemeBtn).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncThemeBtn);
+      if (pcMedia && typeof pcMedia.addEventListener === 'function') {
+        pcMedia.addEventListener('change', syncThemeBtn);
+      }
+      window.addEventListener('resize', syncThemeBtn);
+      if (typeof window.ResizeObserver === 'function') {
+        new window.ResizeObserver(syncThemeBtn).observe(document.documentElement);
+      }
     }
 
     function setPwNotice(message) {
@@ -332,6 +345,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           var input = document.getElementById(btn.dataset.pwToggle);
           if (input) input.type = 'password';
           btn.setAttribute('aria-pressed', 'false');
+          btn.classList.add('is-eye-off');
           var label = btn.getAttribute('aria-label') || '';
           if (label) btn.setAttribute('aria-label', '显示' + label.replace(/^(显示|隐藏)/, ''));
         });
@@ -569,6 +583,26 @@ document.addEventListener('DOMContentLoaded', function () {
     INVALID_BROKER_IDENTITY: '券商待核实',
   };
 
+  const pcMedia = window.matchMedia('(min-width: 900px)');
+  const isPcViewport = () => pcMedia.matches;
+  let lastPc = isPcViewport();
+  let maskSeq = 0;
+
+  function rewriteMaskId(svgEl, desiredId) {
+    const mask = svgEl && svgEl.querySelector('mask[id]');
+    if (!mask) return svgEl;
+    const oldId = mask.id;
+    const newId = desiredId || ('v12-m-' + (++maskSeq));
+    if (oldId === newId) return svgEl;
+    mask.id = newId;
+    svgEl.querySelectorAll('[mask]').forEach(el => {
+      if (el.getAttribute('mask') === 'url(#' + oldId + ')') {
+        el.setAttribute('mask', 'url(#' + newId + ')');
+      }
+    });
+    return svgEl;
+  }
+
   function node(tag, text, cls) {
     const el = document.createElement(tag);
     if (text !== undefined && text !== null) el.textContent = text;
@@ -580,9 +614,23 @@ document.addEventListener('DOMContentLoaded', function () {
     Object.entries(attrs || {}).forEach(([k, v]) => el.setAttribute(k, String(v)));
     return el;
   }
-  function icon(name) {
-    const src = $('workspace-icons').content.querySelector('[data-icon="' + name + '"]');
-    return src ? src.cloneNode(true) : node('span');
+  function icon(name, opts = {}) {
+    const useV12 = isPcViewport() && name !== 'edit' && name !== 'trash' && name !== 'more';
+    const tpl = $(useV12 ? 'workspace-icons-v12' : 'workspace-icons');
+    if (!tpl) return node('span');
+    let src = null;
+    if (useV12 && opts.size) {
+      src = tpl.content.querySelector('[data-icon="' + name + '"][data-v12-size="' + String(opts.size) + '"]');
+    }
+    if (!src) {
+      src = tpl.content.querySelector('[data-icon="' + name + '"]');
+    }
+    if (!src) return node('span');
+    const cloned = src.cloneNode(true);
+    if (opts.size) cloned.dataset.v12Size = String(opts.size);
+    if (opts.maskId) cloned.dataset.v12MaskId = String(opts.maskId);
+    rewriteMaskId(cloned, opts.maskId || null);
+    return cloned;
   }
 
   /* Lossless decimal formatting & arithmetic using BigInt */
@@ -742,7 +790,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const notice = $(id);
     if (!notice) return;
     notice.textContent = text || '';
-    if (text) notice.prepend(icon('alert'));
+    if (text) notice.prepend(icon('alert', { size: 16 }));
     notice.hidden = !text;
   }
 
@@ -768,7 +816,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const items = focusableIn(dialog);
         if (!items.length) return;
         const first = items[0], last = items[items.length - 1];
-        if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog || !dialog.contains(document.activeElement))) {
           e.preventDefault();
           last.focus();
         } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
@@ -824,6 +872,7 @@ document.addEventListener('DOMContentLoaded', function () {
     return 'overview';
   }
   function setView(view, updateHash = true) {
+    if (typeof handlePcBreakpointChange === 'function') handlePcBreakpointChange();
     const spec = VIEWS.find(v => v[0] === view) || VIEWS[0];
     state.view = spec[0];
     for (const name of ['overview', 'holdings', 'cash']) $(name + '-view').hidden = name !== state.view;
@@ -847,7 +896,9 @@ document.addEventListener('DOMContentLoaded', function () {
     a.dataset.view = view;
     a.dataset.tip = label;
     a.setAttribute('aria-label', label);
-    a.append(icon(view === 'cash' ? 'cashflows' : view), node('span', label, 'nav-text'));
+    const navIconName = view === 'cash' ? 'cashflows' : view;
+    const navMaskId = view === 'overview' ? 'v12-ov-1' : view === 'holdings' ? 'v12-ho-1' : undefined;
+    a.append(icon(navIconName, navMaskId ? { maskId: navMaskId } : {}), node('span', label, 'nav-text'));
     a.addEventListener('click', e => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
       e.preventDefault();
@@ -864,10 +915,14 @@ document.addEventListener('DOMContentLoaded', function () {
   $('overview-go-holdings').addEventListener('click', () => setView('holdings'));
   $('alloc-go-holdings').addEventListener('click', () => setView('holdings'));
   $('overview-go-cash').addEventListener('click', () => setView('cash'));
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  }
+
   $('cash-blocker-focus').addEventListener('click', () => {
     const target = $('cash-pending');
     if (target && !target.hidden) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      target.scrollIntoView({ behavior: (isPcViewport() && prefersReducedMotion()) ? 'auto' : 'smooth', block: 'nearest' });
       const firstBtn = target.querySelector('button:not([disabled])');
       if (firstBtn) firstBtn.focus({ preventScroll: true });
     }
@@ -876,12 +931,18 @@ document.addEventListener('DOMContentLoaded', function () {
   /* Account menu & popovers keyboard/click-outside */
   $('password-dialog').addEventListener('close', () => $('account-menu-btn').focus({ preventScroll: true }));
   $('password-dialog').addEventListener('keydown', e => {
-    if (e.key !== 'Tab' || !$('password-dialog').open) return;
-    const items = focusableIn($('password-dialog'));
+    const pwDialog = $('password-dialog');
+    if (e.key !== 'Tab' || !pwDialog.open) return;
+    const items = focusableIn(pwDialog);
     if (!items.length) return;
     const first = items[0], last = items[items.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === pwDialog || !pwDialog.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !pwDialog.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
   });
   $('account-menu-btn').addEventListener('click', () => {
     const open = $('account-menu').hidden;
@@ -908,8 +969,77 @@ document.addEventListener('DOMContentLoaded', function () {
     pop.hidden = true;
     $('snapshot-time').setAttribute('aria-expanded', 'false');
     $('quality-btn').setAttribute('aria-expanded', 'false');
+    $('quality-banner-detail').setAttribute('aria-expanded', 'false');
     if (restoreFocus && lastQualityTrigger && lastQualityTrigger.isConnected) {
       lastQualityTrigger.focus({ preventScroll: true });
+    }
+  }
+  function buildQualityPopoverFooter(status) {
+    if (!isPcViewport()) return null;
+    const pendingEffects = (state.cashData && state.cashData.pending_effects) || [];
+    const confirmableDelete = pendingEffects.find(e => e.deleted && e.can_confirm_effect);
+    const confirmableAny = pendingEffects.find(e => e.can_confirm_effect);
+    const foot = node('div', undefined, 'quality-pop-foot');
+    if (state.view === 'cash' && confirmableDelete) {
+      const link = node('button', undefined, 'quality-pop-link');
+      link.type = 'button';
+      link.append(node('span', '前往删除核对'), icon('chevron-right'));
+      link.addEventListener('click', () => {
+        closeQualityPopover(false);
+        const barBtn = [...document.querySelectorAll('#cash-pending button[data-effect-id]')]
+          .find(b => b.dataset.effectId === confirmableDelete.effect_id && !b.disabled && b.getClientRects().length > 0);
+        const visibleReturn = barBtn
+          || (!$('quality-btn').hidden && $('quality-btn').getClientRects().length > 0 ? $('quality-btn') : $('snapshot-time'));
+        openEffect(confirmableDelete, visibleReturn);
+      });
+      foot.append(link);
+      return foot;
+    }
+    if (state.view === 'cash' && confirmableAny) {
+      const link = node('button', undefined, 'quality-pop-link');
+      link.type = 'button';
+      link.append(node('span', '查看待办核对'), icon('chevron-right'));
+      link.addEventListener('click', () => {
+        closeQualityPopover(false);
+        const target = $('cash-pending');
+        if (target && !target.hidden) {
+          target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
+          const firstBtn = target.querySelector('button:not([disabled])');
+          if (firstBtn) firstBtn.focus({ preventScroll: true });
+        }
+      });
+      foot.append(link);
+      return foot;
+    }
+    if (status !== 'trusted') {
+      const link = node('button', undefined, 'quality-pop-link');
+      link.type = 'button';
+      link.append(node('span', '前往持仓核对'), icon('chevron-right'));
+      link.addEventListener('click', () => {
+        closeQualityPopover(false);
+        setView('holdings');
+      });
+      foot.append(link);
+      return foot;
+    }
+    return null;
+  }
+  function syncOpenQualityPopoverFooter() {
+    const pop = $('quality-popover');
+    if (!pop || pop.hidden) return;
+    const existingFoot = pop.querySelector('.quality-pop-foot');
+    const focusWasInFoot = Boolean(existingFoot && existingFoot.contains(document.activeElement));
+    if (existingFoot) existingFoot.remove();
+    const status = (state.quality && state.quality.overall_status) || 'unavailable';
+    const foot = buildQualityPopoverFooter(status);
+    if (foot) {
+      pop.append(foot);
+      if (focusWasInFoot) {
+        const nextBtn = foot.querySelector('button');
+        if (nextBtn) nextBtn.focus({ preventScroll: true });
+      }
+    } else if (focusWasInFoot) {
+      pop.focus({ preventScroll: true });
     }
   }
   function openQualityPopover(trigger) {
@@ -924,7 +1054,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const head = node('div', undefined, 'quality-pop-head');
     const q = state.quality || {};
     const status = q.overall_status || 'unavailable';
-    if (status !== 'trusted') head.append(icon('alert'));
+    if (status !== 'trusted') head.append(icon('alert', { size: 16 }));
     head.append(node('span', '数据状态与质量'));
     pop.append(head);
 
@@ -952,13 +1082,24 @@ document.addEventListener('DOMContentLoaded', function () {
       addKv('检查明细', '全部 ' + q.datasets.length + ' 项检查正常');
     }
     pop.append(list);
+    const foot = buildQualityPopoverFooter(status);
+    if (foot) pop.append(foot);
     pop.hidden = false;
-    $('snapshot-time').setAttribute('aria-expanded', 'true');
-    $('quality-btn').setAttribute('aria-expanded', 'true');
+    $('snapshot-time').setAttribute('aria-expanded', String(trigger === $('snapshot-time')));
+    $('quality-btn').setAttribute('aria-expanded', String(trigger === $('quality-btn')));
+    $('quality-banner-detail').setAttribute('aria-expanded', String(trigger === $('quality-banner-detail')));
+    if (isPcViewport()) {
+      pop.setAttribute('tabindex', '-1');
+      pop.focus({ preventScroll: true });
+    }
   }
   $('snapshot-time').addEventListener('click', () => openQualityPopover($('snapshot-time')));
   $('quality-btn').addEventListener('click', () => openQualityPopover($('quality-btn')));
   $('quality-banner-detail').addEventListener('click', () => openQualityPopover($('quality-banner-detail')));
+  $('quality-banner').addEventListener('click', e => {
+    if (!isPcViewport() || e.target.closest('button, a')) return;
+    openQualityPopover($('quality-banner-detail'));
+  });
 
   document.addEventListener('keydown', e => {
     if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
@@ -995,21 +1136,26 @@ document.addEventListener('DOMContentLoaded', function () {
     const q = state.quality;
     const banner = $('quality-banner');
     const inlineBtn = $('quality-btn');
+    const sep = $('quality-meta-sep');
+    banner.classList.toggle('is-clickable', isPcViewport());
     if (!q || q.overall_status === 'trusted') {
       banner.hidden = true;
       inlineBtn.hidden = true;
+      if (sep) sep.hidden = true;
       return;
     }
     const nonTrusted = (q.datasets || []).filter(d => d.status !== 'trusted');
     const detailNames = nonTrusted.slice(0, 3).map(d => DATASET_LABELS[d.dataset_id] || '数据检查').join('、');
     const summaryText = (QUALITY_LABELS[q.overall_status] || '数据质量待核实') + (detailNames ? ' · 涉及 ' + detailNames : '');
     if (state.view === 'cash') {
-      // V8 Cash Flows: place global quality indicator on header left, keeping delete-reconcile banner prominent
+      // Cash Flows: place global quality indicator on header left, keeping delete-reconcile banner prominent
       banner.hidden = true;
       $('quality-btn-text').textContent = '全局质量提示';
       inlineBtn.hidden = false;
+      if (sep) sep.hidden = !isPcViewport();
     } else {
       inlineBtn.hidden = true;
+      if (sep) sep.hidden = true;
       $('quality-banner-text').textContent = summaryText;
       banner.hidden = false;
     }
@@ -1086,20 +1232,24 @@ document.addEventListener('DOMContentLoaded', function () {
   /* Overview KPIs (8 equal-height cells) */
   function renderKpis(data) {
     const nav = data.latest_nav || {}, reasons = data.metric_null_reasons || {}, acct = data.account || {};
-    const dailyPctText = nav.daily_nav_change != null
-      ? '单位净值日涨跌幅 ' + fmtSignedPercent(nav.daily_nav_change, true, 2)
+    const dailyPctVal = nav.daily_nav_change != null ? fmtSignedPercent(nav.daily_nav_change, true, 2) : null;
+    const dailyPctText = dailyPctVal !== null
+      ? '单位净值日涨跌幅 ' + dailyPctVal
       : ((reasons.daily_nav_change || reasons.pnl || {}).label || '暂无可靠数据');
     const pendingVal = nav.pending_asset_value;
     const hasPendingAsset = pendingVal != null && decimalSign(pendingVal) > 0;
     const pnlVal = fmtCny(nav.pnl, true);
     const mtdVal = fmtSignedPercent(nav.mtd_nav_change, true, 2);
+    const mtdPnlVal = fmtCny(nav.mtd_pnl, true);
     const ytdVal = fmtSignedPercent(nav.ytd_nav_change, true, 2);
+    const ytdPnlVal = fmtCny(nav.ytd_pnl, true);
     const cumVal = fmtSignedPercent(nav.cumulative_nav_change, true, 2);
+    const cumAppVal = nav.cumulative_appreciation != null ? fmtCny(nav.cumulative_appreciation, true) : null;
     const cagrVal = nav.cagr_pct != null ? fmtSignedPercent(nav.cagr_pct, false, 2) : '—';
     const specs = [
       { label: '总资产', hero: true, raw: nav.total_value, val: fmtCny(nav.total_value, false), cls: '', sub: '按最新快照估值' },
       { label: '单位净值', val: fmtDecimal(nav.nav, 6), cls: '', sub: nav.shares != null ? '份额 ' + fmtDecimal(nav.shares, 2) : '—' },
-      { label: '当日盈亏', val: pnlVal, cls: signClassForText(pnlVal), sub: dailyPctText },
+      { label: '当日盈亏', isPnl: true, val: pnlVal, cls: signClassForText(pnlVal), sub: dailyPctText, subPrefix: dailyPctVal !== null ? '单位净值日涨跌幅 ' : '', subVal: dailyPctVal },
       {
         label: '现金占比',
         val: fmtPercentDecimal(nav.cash_weight, true, 2),
@@ -1107,11 +1257,36 @@ document.addEventListener('DOMContentLoaded', function () {
         sub: '现金及货基 ' + fmtCny(nav.cash_value, false),
         sub2: hasPendingAsset ? '另有在途 ' + fmtCny(pendingVal, false) + ' · 不计入现金' : '',
       },
-      { label: '本月收益率', val: mtdVal, cls: signClassForText(mtdVal), sub: nav.mtd_nav_change == null ? ((reasons.mtd_nav_change || {}).label || '暂无可靠数据') : ('本月盈亏 ' + fmtCny(nav.mtd_pnl, true)) },
-      { label: '今年以来收益率', val: ytdVal, cls: signClassForText(ytdVal), sub: nav.ytd_nav_change == null ? ((reasons.ytd_nav_change || {}).label || '暂无可靠数据') : ('今年以来盈亏 ' + fmtCny(nav.ytd_pnl, true)) },
-      { label: '累计收益率', val: cumVal, cls: signClassForText(cumVal), sub: nav.cumulative_nav_change == null ? ((reasons.cumulative_nav_change || {}).label || '暂无可靠数据') : (nav.cumulative_appreciation != null ? '累计增值 ' + fmtCny(nav.cumulative_appreciation, true) : ((reasons.cumulative_appreciation || {}).label || '暂无可靠数据')) },
-      { label: 'CAGR', noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + ' 年起' : '按历史净值起算') },
+      {
+        label: '本月收益率',
+        isPnl: true,
+        val: mtdVal,
+        cls: signClassForText(mtdVal),
+        sub: nav.mtd_nav_change == null ? ((reasons.mtd_nav_change || {}).label || '暂无可靠数据') : ('本月盈亏 ' + mtdPnlVal),
+        subPrefix: nav.mtd_nav_change != null ? '本月盈亏 ' : '',
+        subVal: nav.mtd_nav_change != null ? mtdPnlVal : null,
+      },
+      {
+        label: '今年以来收益率',
+        isPnl: true,
+        val: ytdVal,
+        cls: signClassForText(ytdVal),
+        sub: nav.ytd_nav_change == null ? ((reasons.ytd_nav_change || {}).label || '暂无可靠数据') : ('今年以来盈亏 ' + ytdPnlVal),
+        subPrefix: nav.ytd_nav_change != null ? '今年以来盈亏 ' : '',
+        subVal: nav.ytd_nav_change != null ? ytdPnlVal : null,
+      },
+      {
+        label: '累计收益率',
+        isPnl: true,
+        val: cumVal,
+        cls: signClassForText(cumVal),
+        sub: nav.cumulative_nav_change == null ? ((reasons.cumulative_nav_change || {}).label || '暂无可靠数据') : (cumAppVal !== null ? '累计增值 ' + cumAppVal : ((reasons.cumulative_appreciation || {}).label || '暂无可靠数据')),
+        subPrefix: nav.cumulative_nav_change != null && cumAppVal !== null ? '累计增值 ' : '',
+        subVal: nav.cumulative_nav_change != null && cumAppVal !== null ? cumAppVal : null,
+      },
+      { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + ' 年起' : '按历史净值起算') },
     ];
+    const pc = isPcViewport();
     $('kpi-grid').replaceChildren(...specs.map(item => {
       const card = node('article', undefined, 'kpi');
       const lbl = node('p', item.label, 'kpi-label');
@@ -1122,10 +1297,17 @@ document.addEventListener('DOMContentLoaded', function () {
       } else {
         valEl.textContent = item.val;
         if (item.val === '—') valEl.classList.add('is-empty');
+        else if (item.isPnl && !item.cls) valEl.classList.add('is-pnl-flat');
       }
       const subWrap = node('div');
       const sub = node('p', undefined, 'kpi-sub');
-      appendPhrasedText(sub, item.sub);
+      if (pc && item.subPrefix && item.subVal !== null && item.subVal !== undefined) {
+        const subSign = signClassForText(item.subVal);
+        const subCls = 'kpi-sub-pnl' + (subSign || (item.subVal === '—' ? ' is-empty' : ' is-pnl-flat'));
+        sub.append(document.createTextNode(item.subPrefix), node('span', item.subVal, subCls));
+      } else {
+        appendPhrasedText(sub, item.sub);
+      }
       subWrap.append(sub);
       if (item.sub2) subWrap.append(node('p', item.sub2, 'kpi-sub-note'));
       card.append(lbl, valEl, subWrap);
@@ -1425,12 +1607,28 @@ document.addEventListener('DOMContentLoaded', function () {
     const retCls = retText.startsWith('+') ? 'chart-readout-pos' : retText.startsWith('-') ? 'chart-readout-neg' : undefined;
     const pnlText = fmtCny(r.pnl, true);
     const pnlCls = pnlText.startsWith('+') ? 'chart-readout-pos' : pnlText.startsWith('-') ? 'chart-readout-neg' : undefined;
-    out.append(
-      node('strong', r.date),
-      node('span', '单位净值 ' + fmtDecimal(r.nav, 6)),
-      node('span', '较基准收益 ' + retText, retCls),
-      node('span', '当日盈亏 ' + pnlText, pnlCls)
-    );
+    if (isPcViewport()) {
+      const metricEl = (label, val, cls) => {
+        const wrap = node('span', undefined, 'readout-metric');
+        wrap.append(document.createTextNode(label + ' '));
+        const valCls = cls || (val === '—' ? 'is-empty' : (label === '单位净值' ? undefined : 'chart-readout-flat'));
+        wrap.append(node('b', val, valCls));
+        return wrap;
+      };
+      out.append(
+        node('strong', r.date, 'readout-date'),
+        metricEl('单位净值', fmtDecimal(r.nav, 6), undefined),
+        metricEl('较基准收益', retText, retCls),
+        metricEl('当日盈亏', pnlText, pnlCls)
+      );
+    } else {
+      out.append(
+        node('strong', r.date),
+        node('span', '单位净值 ' + fmtDecimal(r.nav, 6)),
+        node('span', '较基准收益 ' + retText, retCls),
+        node('span', '当日盈亏 ' + pnlText, pnlCls)
+      );
+    }
     const noteEl = node('span', undefined, 'chart-readout-note');
     appendPhrasedText(noteEl, r.is_anomalous_gap ? '缺口区间 · 可能休市或缺少记录' : '连续交易日记录完整');
     out.append(noteEl);
@@ -1779,7 +1977,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const latestGap = state.history.find(r => r.gap_meta && r.gap_meta.is_anomalous_gap && (r.gap_meta.gap_dates || []).length);
     if (latestGap) {
       gapBanner.replaceChildren(
-        icon('alert'),
+        icon('alert', { size: 16 }),
         node('span', latestGap.gap_meta.gap_dates.join('、') + ' 缺失记录 · 当日是否休市尚未核实')
       );
       gapBanner.hidden = false;
@@ -1787,6 +1985,12 @@ document.addEventListener('DOMContentLoaded', function () {
       gapBanner.hidden = true;
       gapBanner.replaceChildren();
     }
+    const pc = isPcViewport();
+    const pnlCellCls = text => {
+      const s = signClassForText(text);
+      if (s) return s;
+      return text === '—' ? ' is-empty' : ' is-pnl-flat';
+    };
     for (const r of state.history.slice(0, state.expanded ? undefined : 30)) {
       const tr = node('tr');
       const tdDate = cell(tr, '');
@@ -1794,6 +1998,7 @@ document.addEventListener('DOMContentLoaded', function () {
         const b = node('button', r.date, 'date-link-btn');
         b.type = 'button';
         b.title = '查看该日持仓快照';
+        if (pc) b.append(icon('arrow-right', { size: 14 }));
         b.addEventListener('click', guarded(async () => {
           state.asOf = r.date;
           $('snapshot-select').value = r.date;
@@ -1815,8 +2020,8 @@ document.addEventListener('DOMContentLoaded', function () {
       cell(tr, fmtDecimal(r.shares, 2), (r.metric_null_reasons.shares || {}).label, 'num');
       const pnlText = fmtCny(r.pnl, true);
       const dailyPctText = fmtSignedPercent(r.daily_nav_change, true, 2);
-      cell(tr, pnlText, (r.metric_null_reasons.pnl || {}).label, 'num' + signClassForText(pnlText));
-      cell(tr, dailyPctText, (r.metric_null_reasons.daily_nav_change || {}).label, 'num' + signClassForText(dailyPctText));
+      cell(tr, pnlText, (r.metric_null_reasons.pnl || {}).label, 'num' + pnlCellCls(pnlText));
+      cell(tr, dailyPctText, (r.metric_null_reasons.daily_nav_change || {}).label, 'num' + pnlCellCls(dailyPctText));
       const extras = [
         ['cash_flow', fmtCny(r.cash_flow, true), false],
         ['mtd_nav_change', fmtSignedPercent(r.mtd_nav_change, true, 2), true],
@@ -1827,7 +2032,7 @@ document.addEventListener('DOMContentLoaded', function () {
         ['cash_weight', fmtPercentDecimal(r.cash_weight), false],
       ];
       for (const [k, text, isPnlCol] of extras) {
-        const td = cell(tr, text, (r.metric_null_reasons[k] || {}).label, 'num extra-col' + (isPnlCol ? signClassForText(text) : ''));
+        const td = cell(tr, text, (r.metric_null_reasons[k] || {}).label, 'num extra-col' + (isPnlCol ? pnlCellCls(text) : ''));
         td.hidden = !state.historyAllCols;
       }
       const tdFin = cell(tr, r.finality_status === 'final' ? '已定稿' : '待核实', undefined, 'extra-col');
@@ -2004,7 +2209,9 @@ document.addEventListener('DOMContentLoaded', function () {
     return cols;
   }
 
-  function appendHoldingRows(body, groupRows, headingSpec, colOrder) {
+  const collapsedHoldingGroups = new Set();
+
+  function appendHoldingRows(body, groupRows, headingSpec, colOrder, applyCollapsed = false) {
     const heading = node('tr', undefined, headingSpec.cls);
     const td = cell(heading, '');
     td.colSpan = colOrder.length;
@@ -2013,12 +2220,17 @@ document.addEventListener('DOMContentLoaded', function () {
     fold.type = 'button';
     fold.append(icon('chevron-down'), node('span', headingSpec.title));
     if (headingSpec.badge) fold.append(node('span', headingSpec.badge, 'pill-neutral'));
-    fold.setAttribute('aria-expanded', 'true');
+    const groupKey = state.holdingsView + ':' + (headingSpec.groupKey || headingSpec.title);
+    const initialCollapsed = applyCollapsed && collapsedHoldingGroups.has(groupKey);
+    fold.dataset.collapsed = String(initialCollapsed);
+    fold.setAttribute('aria-expanded', String(!initialCollapsed));
     const members = [];
     fold.addEventListener('click', () => {
       const collapsed = fold.getAttribute('aria-expanded') === 'true';
       fold.dataset.collapsed = String(collapsed);
       fold.setAttribute('aria-expanded', String(!collapsed));
+      if (collapsed) collapsedHoldingGroups.add(groupKey);
+      else collapsedHoldingGroups.delete(groupKey);
       for (const member of members) member.hidden = collapsed;
     });
     const subtotalWrap = node('span', undefined, 'group-subtotal');
@@ -2030,6 +2242,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     for (const r of groupRows) {
       const tr = node('tr');
+      tr.hidden = initialCollapsed;
       members.push(tr);
       for (const col of colOrder) {
         let c;
@@ -2092,7 +2305,8 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
-  function renderHoldings() {
+  function renderHoldings(options = {}) {
+    const preserveCollapsed = Boolean(options.preserveCollapsed);
     const isHistorical = Boolean(state.asOf);
     const snapData = state.holdings;
     const liveData = state.manualHoldings;
@@ -2145,6 +2359,10 @@ document.addEventListener('DOMContentLoaded', function () {
       : (unified ? (state.holdingsView === 'merged' ? unified.mergedRows : unified.detailRows) : (snapData ? (state.holdingsView === 'merged' ? snapData.merged_rows : snapData.detail_rows) : []));
 
     const query = $('holdings-search').value.trim().toLowerCase();
+    if (!isPcViewport() && !preserveCollapsed) {
+      collapsedHoldingGroups.clear();
+    }
+    const applyCollapsed = (isPcViewport() || preserveCollapsed) && !query;
     const rows = sourceRows.filter(r => {
       if (!query) return true;
       const haystack = [r.asset_name || '', r.asset_id || '', r.broker || '', (r.brokers || []).join(' '), r.asset_class || ''].join(' ').toLowerCase();
@@ -2211,11 +2429,12 @@ document.addEventListener('DOMContentLoaded', function () {
       for (const entry of brokerEntries) {
         appendHoldingRows(body, entry.rows, {
           cls: 'group-total group-broker',
+          groupKey: entry.broker,
           title: entry.broker + ' · ' + entry.rows.length + ' 项',
           badge: entry.badge,
           subtotalText: entry.total === null ? '— · 含未估值资产' : fmtCny(entry.total, false),
           weightText: entry.weight !== null ? fmtPercentDecimal(entry.weight) : '',
-        }, colOrder);
+        }, colOrder, applyCollapsed);
       }
     } else {
       for (const cat of order) {
@@ -2234,11 +2453,12 @@ document.addEventListener('DOMContentLoaded', function () {
         const weight = decimalSum(group.map(r => r.weight));
         appendHoldingRows(body, group, {
           cls: 'group-total',
+          groupKey: cat,
           title: (CATEGORY_LABELS[cat] || cat) + ' · ' + group.length + ' 项',
           badge: '',
           subtotalText: total === null ? '— · 含未估值资产' : fmtCny(total, false),
           weightText: weight !== null ? fmtPercentDecimal(weight) : '',
-        }, colOrder);
+        }, colOrder, applyCollapsed);
       }
     }
     if (!rows.length) {
@@ -2249,12 +2469,109 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  function syncHoldingsSearchClear() {
+    const clearBtn = $('holdings-search-clear');
+    if (!clearBtn) return;
+    clearBtn.hidden = !isPcViewport() || !$('holdings-search').value.trim();
+  }
+
+  function orderPendingBarsInPlace() {
+    const pendingHost = $('cash-pending');
+    if (!pendingHost) return;
+    const bars = [...pendingHost.querySelectorAll('.cash-pending-bar')];
+    if (!bars.length) return;
+    const pc = isPcViewport();
+    bars.forEach(bar => {
+      bar.classList.toggle('is-clickable', pc && bar.dataset.confirmable === 'true');
+    });
+    const sorted = [...bars].sort((a, b) => {
+      if (pc) {
+        const pa = a.dataset.priority === '1' ? 0 : 1;
+        const pb = b.dataset.priority === '1' ? 0 : 1;
+        if (pa !== pb) return pa - pb;
+      }
+      return Number(a.dataset.origIdx || 0) - Number(b.dataset.origIdx || 0);
+    });
+    const orderChanged = sorted.some((el, i) => el !== bars[i]);
+    if (orderChanged) pendingHost.append(...sorted);
+  }
+
+  function swapIconInPlace(oldSvg) {
+    const name = oldSvg && oldSvg.dataset ? oldSvg.dataset.icon : '';
+    if (!name || name === 'edit' || name === 'trash' || name === 'more') return;
+    const parent = oldSvg.parentElement;
+    const size = oldSvg.dataset.v12Size || (parent && parent.dataset.v12IconSize) || '';
+    const maskId = oldSvg.dataset.v12MaskId || (parent && parent.dataset.v12MaskId) || '';
+    const fresh = icon(name, { size: size || undefined, maskId: maskId || undefined });
+    oldSvg.replaceWith(fresh);
+  }
+
+  function syncWorkspaceThemeMeta() {
+    const meta = $('meta-theme-color');
+    if (!meta) return;
+    const explicit = document.documentElement.dataset.theme;
+    const dark = explicit === 'dark' || (explicit !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    meta.setAttribute('content', isPcViewport() ? (dark ? '#090E17' : '#F2F5FA') : (dark ? '#0B1018' : '#F7F8FA'));
+  }
+
+  function syncViewportMode(initial = false) {
+    const pc = isPcViewport();
+    syncWorkspaceThemeMeta();
+    const roots = [document.querySelector('.mino-workspace'), ...document.querySelectorAll('body[data-page="workspace"] > dialog')].filter(Boolean);
+    for (const root of roots) {
+      root.querySelectorAll('svg[data-icon]').forEach(swapIconInPlace);
+    }
+    const histExpand = $('history-expand');
+    if (histExpand) {
+      const existingMore = histExpand.querySelector('svg[data-icon="more"]');
+      if (pc && existingMore) existingMore.remove();
+      else if (!pc && !existingMore) histExpand.prepend(icon('more'));
+    }
+    document.querySelectorAll('#history-table tbody button.date-link-btn').forEach(btn => {
+      const existingArrow = btn.querySelector('svg[data-icon="arrow-right"]');
+      if (pc && !existingArrow) btn.append(icon('arrow-right', { size: 14 }));
+      else if (!pc && existingArrow) existingArrow.remove();
+    });
+    syncHoldingsSearchClear();
+    renderQualityChrome();
+    orderPendingBarsInPlace();
+    syncOpenQualityPopoverFooter();
+    if (!initial) {
+      if (state.overview) renderKpis(state.overview);
+      if (state.view === 'overview' && state.series.length) {
+        const valid = state.series.filter(r => r[state.metric] !== null && r[state.metric] !== undefined);
+        if (valid.length) {
+          const idx = state.chartHoverIdx !== null && state.chartHoverIdx >= 0 && state.chartHoverIdx < valid.length
+            ? state.chartHoverIdx
+            : valid.length - 1;
+          paintChartReadout(valid[idx]);
+        }
+      }
+    }
+  }
+
+  function handlePcBreakpointChange() {
+    const pc = isPcViewport();
+    if (pc !== lastPc) {
+      lastPc = pc;
+      syncViewportMode(false);
+    }
+  }
+  if (typeof pcMedia.addEventListener === 'function') {
+    pcMedia.addEventListener('change', handlePcBreakpointChange);
+  }
+  if (typeof window.ResizeObserver === 'function') {
+    new window.ResizeObserver(handlePcBreakpointChange).observe(document.documentElement);
+  }
+  syncViewportMode(true);
+
   let lastNarrow = window.innerWidth <= 700;
   window.addEventListener('resize', () => {
+    handlePcBreakpointChange();
     const narrow = window.innerWidth <= 700;
     if (narrow !== lastNarrow) {
       lastNarrow = narrow;
-      if (state.holdings || state.manualHoldings) renderHoldings();
+      if (state.holdings || state.manualHoldings) renderHoldings({ preserveCollapsed: true });
     }
     if (state.view === 'overview' && state.series.length) renderChart();
   });
@@ -2298,7 +2615,18 @@ document.addEventListener('DOMContentLoaded', function () {
       renderHoldings();
     });
   });
-  $('holdings-search').addEventListener('input', renderHoldings);
+  $('holdings-search').addEventListener('input', () => {
+    syncHoldingsSearchClear();
+    renderHoldings();
+  });
+  if ($('holdings-search-clear')) {
+    $('holdings-search-clear').addEventListener('click', () => {
+      $('holdings-search').value = '';
+      syncHoldingsSearchClear();
+      renderHoldings();
+      $('holdings-search').focus({ preventScroll: true });
+    });
+  }
   $('holding-include-zero').addEventListener('change', guarded(loadManualHoldings));
 
   /* ============================================================================
@@ -2729,7 +3057,9 @@ document.addEventListener('DOMContentLoaded', function () {
     if (headline) container.append(node('p', headline));
     for (const row of targetRows || []) {
       const line = node('p', (row.target?.broker || '') + ' · ' + (row.target?.currency || '') + ' · 当前 ' + fmtDecimal(row.before?.quantity || '0', 2));
-      line.append(icon('arrow-right'), document.createTextNode('确认后 ' + fmtDecimal(row.target_quantity, 2) + ' · 差额 ' + fmtDecimal(row.delta, 2)));
+      const arrowWrap = node('span', undefined, 'impact-arrow');
+      arrowWrap.append(icon('arrow-right', { size: 16 }));
+      line.append(arrowWrap, document.createTextNode('确认后 ' + fmtDecimal(row.target_quantity, 2) + ' · 差额 ' + fmtDecimal(row.delta, 2)));
       container.append(line);
     }
     container.hidden = false;
@@ -3045,6 +3375,7 @@ document.addEventListener('DOMContentLoaded', function () {
     renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
     renderHeaderContext();
     renderQualityChrome();
+    syncOpenQualityPopoverFooter();
   }
 
   /* Cash Flows: Strictly 3 Summary Cards (累计入金 / 累计出金 / 净流入) */
@@ -3121,22 +3452,35 @@ document.addEventListener('DOMContentLoaded', function () {
     pendingHost.replaceChildren();
     pendingHost.hidden = !pendingList.length && !pendingFxCount;
 
-    for (const e of pendingList) {
+    pendingList.forEach((e, idx) => {
       const bar = node('div', undefined, 'cash-pending-bar');
+      bar.dataset.confirmable = String(Boolean(e.can_confirm_effect));
+      bar.dataset.priority = (e.deleted && e.can_confirm_effect) ? '1' : '0';
+      bar.dataset.origIdx = String(idx);
       const left = node('div', undefined, 'cash-pending-text');
-      left.append(icon('alert'), node('span', effectContextLabel(e, pendingDuplicateKeys)));
+      left.append(icon('alert', { size: 16 }), node('span', effectContextLabel(e, pendingDuplicateKeys)));
       const actBtn = node('button', e.can_confirm_effect ? '确认影响' : '等待处理', 'alert-bar-action');
       actBtn.type = 'button';
+      actBtn.dataset.effectId = e.effect_id;
       actBtn.disabled = !e.can_confirm_effect;
-      if (e.can_confirm_effect) actBtn.append(icon('chevron-right'));
+      if (e.can_confirm_effect) {
+        actBtn.append(icon('chevron-right'));
+        bar.addEventListener('click', ev => {
+          if (!isPcViewport() || ev.target.closest('button, a') || actBtn.disabled) return;
+          openEffect(e, actBtn);
+        });
+      }
       actBtn.addEventListener('click', () => openEffect(e, actBtn));
       bar.append(left, actBtn);
       pendingHost.append(bar);
-    }
+    });
     if (pendingFxCount > 0) {
       const bar = node('div', undefined, 'cash-pending-bar');
+      bar.dataset.confirmable = 'false';
+      bar.dataset.priority = '0';
+      bar.dataset.origIdx = String(pendingList.length);
       const left = node('div', undefined, 'cash-pending-text');
-      left.append(icon('alert'), node('span', '汇率待补 · 共 ' + pendingFxCount + ' 笔外币流水等待历史报价补齐'));
+      left.append(icon('alert', { size: 16 }), node('span', '汇率待补 · 共 ' + pendingFxCount + ' 笔外币流水等待历史报价补齐'));
       const retryBtn = node('button', '重试补齐汇率', 'alert-bar-action');
       retryBtn.type = 'button';
       retryBtn.addEventListener('click', () => cashBusy(retryBtn, 'business-notice', async () => {
@@ -3152,6 +3496,8 @@ document.addEventListener('DOMContentLoaded', function () {
       bar.append(left, retryBtn);
       pendingHost.append(bar);
     }
+    orderPendingBarsInPlace();
+    syncOpenQualityPopoverFooter();
 
     const body = $('cash-table').tBodies[0];
     body.replaceChildren();
@@ -3172,7 +3518,7 @@ document.addEventListener('DOMContentLoaded', function () {
       const badgeSpec = formatOutcomeBadge(r, data.effects_available);
       if (badgeSpec) {
         const badge = node('span', badgeSpec.text, badgeSpec.cls);
-        if (badgeSpec.warnIcon) badge.prepend(icon('alert'));
+        if (badgeSpec.warnIcon) badge.prepend(icon('alert', { size: 14 }));
         outcomeCell.append(badge);
       } else {
         outcomeCell.textContent = '—';
@@ -3256,7 +3602,9 @@ document.addEventListener('DOMContentLoaded', function () {
     pendingDuplicateKeys = new Set();
 
     syncHoldingsViewSwitch();
+    collapsedHoldingGroups.clear();
     $('holdings-search').value = '';
+    syncHoldingsSearchClear();
     $('holding-include-zero').checked = false;
     $('cash-type').value = '';
     const allOpt = node('option', '全部年份');

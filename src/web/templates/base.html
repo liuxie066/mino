@@ -14,7 +14,7 @@
 <link rel="stylesheet" href="/static/theme.css">
 <link rel="stylesheet" href="/static/mino-icons-b.css">
 <link rel="stylesheet" href="/static/site.css">
-<script src="/static/site.js"></script>
+{% block head_extra %}{% endblock %}<script src="/static/site.js"></script>
 </head>
 <body data-page="{% block page_id %}{% endblock %}"{% if include_workspace_context and account_user %} data-username="{{ account_user }}"{% endif %}>
 {% block body %}{% endblock %}
