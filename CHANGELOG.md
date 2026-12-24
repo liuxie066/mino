@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.47 - 2026-12-24
+
+- Add the read-only incremental incidents interface (`./mino incidents list --since <cursor> --json` and loopback `GET /incidents`) returning redacted `mino.incidents.v1` events with fail-closed cursor validation and zero disk writes (#175).
+- Fix Safari/WebKit dynamic dark-theme switching so account bar and theme SVG icons repaint immediately (#176).
+
 ## 0.2.46 - 2026-12-24
 
 - Polish desktop web workspace interactions and visuals, including custom dropdown menus, unified tooltips, keyboard focus management, URL query-state sync, whole-row asset detail navigation, expanded history drawer ergonomics, and responsive login icon parity (#174).
