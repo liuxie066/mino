@@ -1,7 +1,17 @@
 """Pinned Futu private hooks, isolated from normal manual/scheduled queries."""
 from contextvars import ContextVar
 
+from src.config import _parse_strict_positive_int
+
 LISTENER_QUERY = ContextVar('futu_listener_query', default=False)
+SESSION_ERROR_CODES = frozenset({
+    'connection_failed',
+    'handler_registration_failed',
+    'trade_login_unavailable',
+    'account_verification_failed',
+    'account_identity_mismatch',
+    'subscription_failed',
+})
 
 
 def bounded_context_class(sdk, base_cls=None):
@@ -79,13 +89,32 @@ class DealSession:
 
     def check(self):
         ret, state = self.context.get_global_state()
-        if ret != self.sdk.RET_OK or state.get('trd_logined') not in (True, 1, '1'):
+        if ret != self.sdk.RET_OK or not isinstance(state, dict) or state.get('trd_logined') not in (True, 1, '1'):
             raise RuntimeError('trade_login_unavailable')
         ret, accounts = self.context.get_acc_list()
-        if ret != self.sdk.RET_OK:
+        if ret != self.sdk.RET_OK or not callable(getattr(accounts, 'to_dict', None)):
             raise RuntimeError('account_verification_failed')
-        real = [r for r in accounts.to_dict('records') if r.get('trd_env') == 'REAL']
-        if len(real) != 1 or int(real[0]['acc_id']) != self.profile['acc_id']:
+        rows = accounts.to_dict('records')
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError('account_verification_failed')
+        matches = []
+        seen = set()
+        for row in rows:
+            acc_id = _parse_strict_positive_int(row.get('acc_id'))
+            if acc_id is None:
+                raise RuntimeError('account_verification_failed')
+            if acc_id in seen:
+                raise RuntimeError('account_identity_mismatch')
+            seen.add(acc_id)
+            if acc_id == self.profile['acc_id']:
+                matches.append(row)
+        if len(matches) != 1:
+            raise RuntimeError('account_identity_mismatch')
+        row = matches[0]
+        trd_env = row.get('trd_env')
+        status = row.get('acc_status')
+        if (not isinstance(trd_env, str) or trd_env != 'REAL'
+                or not isinstance(status, str) or status.strip().upper() != 'ACTIVE'):
             raise RuntimeError('account_identity_mismatch')
 
     def close(self):
