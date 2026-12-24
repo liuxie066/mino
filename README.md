@@ -6,7 +6,7 @@
 
 ## 核心能力与命令树
 
-10 个面向日常投资与 AI/Agent 调用的业务资源（支持 `--format table|json|csv`、`--json`、`--schema` 自描述、精确十进制字符串；写操作默认预览，通常使用 `--apply --confirm`，以目标命令帮助为准）：
+11 个面向日常投资与 AI/Agent 调用的业务资源（支持 `--format table|json|csv`、`--json`、`--schema` 自描述、精确十进制字符串；写操作默认预览，通常使用 `--apply --confirm`，以目标命令帮助为准）：
 
 - `mino account {list,get,create,update,archive}`：账户与能力管理
 - `mino group {list,get,create,update,delete}`：账户组管理
@@ -18,6 +18,7 @@
 - `mino snapshot {list,get,compare}`：历史估值快照检索与前后差异对比
 - `mino sync {run,status}`：已配置直连券商同步预览、受理与状态查询
 - `mino quality {status,check}`：纯本地只读质量状态与自检（零外连）
+- `mino incidents list`：纯只读、脱敏的后台运行故障增量拉取接口（支持 `--since <cursor>` 游标分页与去重指纹）
 
 独立运维命令组（`admin_only: true`）：
 
@@ -147,6 +148,7 @@ broker `acc_id`。
 ./mino performance nav --account demo --period ytd --json
 ./mino snapshot list --account demo --json
 ./mino quality status --json
+./mino incidents list --json
 # 首次配置显式 Futu 账户映射；输出包含敏感 acc_id，不得记录或提交
 ./mino admin audit futu accounts --market US --json
 ```
@@ -436,7 +438,7 @@ sudo scripts/install.sh --apply --enable-quality-timer
 
 ```text
 src/
-├── cli/                  # 唯一产品 CLI（10 个投资业务资源 + admin 运维命令组 + --schema 自描述）
+├── cli/                  # 唯一产品 CLI（11 个投资业务资源 + admin 运维命令组 + --schema 自描述）
 ├── service/              # HTTP (OM V1 + Lynx V1)、鉴权/隔离与 PortfolioService 应用边界
 ├── app/                  # 账户、合并账簿、现金、手工持仓、估值、NAV、绩效/快照查询、日报 payload 等编排服务
 ├── domain/               # NAV 公式、区间指标、快照对比、80 位 Decimal 组聚合、券商策略、收益/风险等纯计算

@@ -193,6 +193,7 @@ taking same-point SQLite online backups and evidence copies.
 ## Read Endpoints
 
 - `GET /health`
+- `GET /incidents?since=<cursor>&limit=100` (loopback-only, `Cache-Control: no-store`, strictly read-only & redacted incremental background fault feed; zero writes and excluded from OM/Lynx OpenAPI contracts; `nav_receipt_outbox` records `daily-nav-job` outcomes only when Feishu notifications are enabled)
 - `GET /accounts?include_default=true`
 - `GET /accounts/overview?accounts=alice,bob&price_timeout=30`
 - `GET /holdings?account=alice&include_cash=true&include_price=false`
@@ -446,6 +447,7 @@ publisher remains artifact-writing by default while sending `dry_run=true`,
 - `PortfolioService.generate_report()` -> `ReportGenerationService.generate_report()`
 - `PortfolioService.daily_report_bundle()` -> `DailyAccountNavService.run()`
 - `PortfolioService.daily_nav_job()` -> `DailyNavJobService.run()`
+- `PortfolioService.list_incidents()` -> `IncidentService.list_incidents()`
 
 The read-only daily report and the daily NAV bundle use the same daily report
 projection. Each supplies its own NAV and valuation facts. The bundle keeps its

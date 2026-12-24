@@ -29,7 +29,6 @@
     stroke: unset;
     fill: unset;
     stroke-width: unset;
-    color: var(--mino-ico-color);
   }
   .mino-c2-ico.mino-ico-20 { width: 20px; height: 20px; stroke-width: unset; }
   .mino-c2-ico.mino-ico-18 { width: 18px; height: 18px; stroke-width: unset; }
