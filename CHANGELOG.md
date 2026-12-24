@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.46 - 2026-12-24
+
+- Polish desktop web workspace interactions and visuals, including custom dropdown menus, unified tooltips, keyboard focus management, URL query-state sync, whole-row asset detail navigation, expanded history drawer ergonomics, and responsive login icon parity (#174).
+
 ## 0.2.45 - 2026-12-24
 
 - Update the desktop workspace with V12 icons, themes and motion that highlights changes and respects reduced-motion preferences (#155).
