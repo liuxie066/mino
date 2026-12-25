@@ -105,7 +105,7 @@ def extracted_release_runtime(tmp_path_factory) -> Path:
     assert runtime.is_dir()
     assert not (runtime / "tests").exists()
     assert not (runtime / "scripts" / "export_lynx_openapi.py").exists()
-    assert (runtime / "scripts" / "migrate_feishu_to_sqlite.py").is_file()
+    assert not (runtime / "scripts" / "migrate_feishu_to_sqlite.py").exists()
     return runtime
 
 
@@ -960,11 +960,7 @@ def test_pr6_docs_and_openapi_contracts_stay_aligned():
     service_doc = (ROOT / "docs" / "service.md").read_text(encoding="utf-8")
     schema_doc = (ROOT / "docs" / "schema.md").read_text(encoding="utf-8")
 
-    assert "no automatic write-back\n  sync to Feishu" in migrations_doc
-    assert "mino admin storage cutover-baseline" in migrations_doc
-    assert "mino admin storage verify-t0" in migrations_doc
-    assert "mino admin storage diff-baseline" in migrations_doc
-    assert "mino admin audit cash-flow effects resolve-legacy-applying" in migrations_doc
+    assert "mino admin migrate-legacy" in migrations_doc
     assert "mino admin audit cash-flow effects recover" in runbook_doc
     assert "no automatic write-back to Feishu" in runbook_doc
     assert "mino-sqlite-backup.timer" in deploy_linux_doc
@@ -978,88 +974,9 @@ def test_pr6_docs_and_openapi_contracts_stay_aligned():
     assert "effect_apply_receipts" in schema_doc
     assert "MINO_CONFIG_FILE" in deploy_mac_doc
     assert "MINO_DATA_DIR" in deploy_mac_doc
-    assert "MINO_CONFIG_FILE" in migrations_doc
-    assert "--data-dir \"${MINO_DATA_DIR}\"" in migrations_doc
     assert "MINO_CONFIG_FILE" in runbook_doc
-    assert "service.backup_quiesce.enabled: true" in migrations_doc
-    assert "MINO_BACKUP_ONLINE_QUIESCE_ENABLED=true" in migrations_doc
-    assert "ONLINE_QUIESCE_NOT_ENABLED" in migrations_doc
-    assert "manifest.json" in migrations_doc
     quality_workflow = (ROOT / ".github" / "workflows" / "quality-contract.yml").read_text(encoding="utf-8")
     assert "httpx" in quality_workflow
-
-
-def test_migrations_doc_shadow_and_staging_paths_pass_real_isolation_validator(
-    tmp_path: Path,
-    monkeypatch,
-):
-    """Documented Phase 1/2/3 shadow & staging paths must stay outside PM_DATA_DIR and never collide."""
-    import re
-
-    from src import config as app_config
-    from src.maintenance.sqlite_migration import (
-        MigrationError,
-        _validate_isolated_shadow_output_path,
-    )
-
-    migrations_doc = (ROOT / "docs" / "migrations.md").read_text(encoding="utf-8")
-    assert "${MINO_DATA_DIR}/migration/shadow-effects" not in migrations_doc
-
-    normalized_doc = migrations_doc.replace("\\\n", " ")
-    shadow_outs = re.findall(r'--shadow-effects-out\s+"([^"]+)"', normalized_doc)
-    shadow_dbs = re.findall(r'--shadow-effects-db\s+"([^"]+)"', normalized_doc)
-    staging_targets = re.findall(r'import-feishu\s+[^\n]*--target\s+"([^"]+)"', normalized_doc)
-
-    assert len(shadow_outs) == 2, f"expected initial and final --shadow-effects-out, got {shadow_outs}"
-    assert shadow_outs[0] != shadow_outs[1], "Phase 2 and Phase 3 shadow outputs must use distinct files"
-    assert shadow_dbs == [shadow_outs[1]], "cutover-baseline must reference the final post-freeze shadow DB"
-    assert len(set(staging_targets)) == 2, f"expected distinct initial and final staging DBs, got {staging_targets}"
-
-    live_data = tmp_path / "live-data"
-    migration_dir = tmp_path / "isolated-migration"
-    live_data.mkdir()
-    migration_dir.mkdir()
-    cfg_path = tmp_path / "config.yaml"
-    cfg_path.write_text(
-        f"data:\n  dir: {live_data}\nstorage:\n  backend: sqlite\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(app_config, "_cached_config", None)
-    monkeypatch.setenv("PORTFOLIO_CONFIG_FILE", str(cfg_path))
-    monkeypatch.setenv("PM_DATA_DIR", str(live_data))
-    app_config.reload_config()
-
-    def _expand(template: str) -> Path:
-        return Path(
-            template.replace("${MINO_DATA_DIR}", str(live_data)).replace(
-                "${PM_MIGRATION_DIR}", str(migration_dir)
-            )
-        )
-
-    for raw_shadow, raw_staging in zip(shadow_outs, dict.fromkeys(staging_targets)):
-        expanded_shadow = _expand(raw_shadow)
-        expanded_staging = _expand(raw_staging)
-        validated = _validate_isolated_shadow_output_path(
-            expanded_shadow,
-            resolved_effects=live_data / "cash_flow_effects.sqlite3",
-            resolved_op=live_data / "mino_operation_state.sqlite3",
-            resolved_sqlite=expanded_staging,
-            resolved_data=live_data,
-        )
-        assert validated == expanded_shadow.resolve()
-        assert not validated.is_relative_to(live_data.resolve())
-
-    # Confirm the real validator still rejects any path inside live PM_DATA_DIR.
-    with pytest.raises(MigrationError) as conflict_exc:
-        _validate_isolated_shadow_output_path(
-            live_data / "migration" / "shadow-effects.sqlite3",
-            resolved_effects=live_data / "cash_flow_effects.sqlite3",
-            resolved_op=live_data / "mino_operation_state.sqlite3",
-            resolved_sqlite=_expand(shadow_outs[0]).with_name("staging.sqlite3"),
-            resolved_data=live_data,
-        )
-    assert conflict_exc.value.code == "SHADOW_OUTPUT_PATH_CONFLICT"
-    app_config._cached_config = None
 
 
 def test_online_backup_default_disabled_fails_closed_and_enabled_produces_manifest(
@@ -1121,127 +1038,14 @@ def test_online_backup_default_disabled_fails_closed_and_enabled_produces_manife
         app_config._cached_config = None
 
 
-def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_delivery(
+def test_secure_linux_agent_credential_delivery_and_config_doctor_parity(
     tmp_path: Path,
     monkeypatch,
-    nav_scope_config,
 ):
-    """Verify docs/migrations.md parity-check dates, cutover rehearsal date, nested YAML, and Linux Agent credential delivery."""
-    nav_scope_config(["lx", "sy"])
-    import re
-    import shlex
-
-    import yaml
-
-    from scripts import install_linux, install_macos
-    from src.cli.main import build_parser_and_registry as mino_build_parser
+    """Verify FeishuClient fails closed without CREDENTIALS_DIRECTORY and config doctor respects notification settings."""
     from src import config as app_config
     from src.feishu_client import FeishuClient
-    from src.maintenance.sqlite_migration import (
-        MigrationError,
-        _validate_iso_date_arg,
-        verify_l2_parity,
-    )
 
-    migrations_doc = (ROOT / "docs" / "migrations.md").read_text(encoding="utf-8")
-    normalized_doc = migrations_doc.replace("\\\n", " ")
-
-    # 1. Both parity-check commands include --existing-nav-date and --nav-date and parse cleanly via real CLI parser.
-    parity_lines = [
-        line.strip()
-        for line in normalized_doc.splitlines()
-        if "storage parity-check" in line
-    ]
-    assert len(parity_lines) == 2, f"expected 2 parity-check commands, got {parity_lines}"
-    parser, _ = mino_build_parser()
-
-    data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    init_sqlite_storage(cutover_date="2026-01-01", data_dir=data_dir, confirm=True)
-    staged = tmp_path / "staged.sqlite3"
-    shutil.copy2(data_dir / "portfolio.sqlite3", staged)
-
-    for line in parity_lines:
-        cmd_tail = line[line.index("storage parity-check"):]
-        rendered = (
-            "admin " + cmd_tail
-            .replace("${PM_MIGRATION_DIR}", str(tmp_path))
-            .replace("${MINO_DATA_DIR}", str(data_dir))
-            .replace("<EXISTING_YYYY-MM-DD>", "2026-01-05")
-            .replace("<CALCULABLE_YYYY-MM-DD>", "2026-01-06")
-            .replace("YYYY-MM", "2026-01")
-        )
-        parsed = parser.parse_args(shlex.split(rendered))
-        assert parsed.existing_nav_date == "2026-01-05"
-        assert parsed.nav_date == "2026-01-06"
-        assert _validate_iso_date_arg(parsed.existing_nav_date, label="existing_nav_date") == "2026-01-05"
-        assert _validate_iso_date_arg(parsed.nav_date, label="calculable_nav_date") == "2026-01-06"
-
-    # Confirm omitting dates still fails closed with MISSING_NAV_SCENARIO_DATES.
-    with pytest.raises(MigrationError) as missing_exc:
-        verify_l2_parity(
-            feishu_storage=object(),
-            sqlite_path=staged,
-            accounts=["lx"],
-            as_of_month="2026-01",
-            data_dir=data_dir,
-            existing_nav_date=None,
-            calculable_nav_date=None,
-        )
-    assert missing_exc.value.code == "MISSING_NAV_SCENARIO_DATES"
-
-    # 2. cutover-baseline command includes --rehearsal-nav-date and parses cleanly via real CLI parser.
-    cutover_lines = [
-        line.strip()
-        for line in normalized_doc.splitlines()
-        if "storage cutover-baseline" in line
-    ]
-    assert len(cutover_lines) == 1
-    cutover_tail = cutover_lines[0][cutover_lines[0].index("storage cutover-baseline"):]
-    cutover_rendered = (
-        "admin " + cutover_tail
-        .replace("${MINO_DATA_DIR}", str(data_dir))
-        .replace("${PM_MIGRATION_DIR}", str(tmp_path))
-        .replace("<CALCULABLE_YYYY-MM-DD>", "2026-01-06")
-    )
-    cutover_parsed = parser.parse_args(shlex.split(cutover_rendered))
-    assert cutover_parsed.rehearsal_nav_date == "2026-01-06"
-    assert cutover_parsed.quiesce_mode == "maintenance"
-
-    # 3. Documented nested YAML snippet is valid and read identically by runtime and both installers.
-    yaml_blocks = re.findall(r"```yaml\n(.*?)```", migrations_doc, flags=re.DOTALL)
-    assert yaml_blocks, "expected copy-pasteable nested YAML block in docs/migrations.md"
-    snippet_cfg = tmp_path / "snippet-config.yaml"
-    snippet_cfg.write_text(yaml_blocks[0], encoding="utf-8")
-    snippet_payload = yaml.safe_load(yaml_blocks[0])
-    assert isinstance(snippet_payload, dict)
-
-    linux_profile = install_linux._read_config_deployment_profile(snippet_cfg)
-    mac_profile = install_macos._deployment_profile(snippet_payload)
-    monkeypatch.setattr(app_config, "_cached_config", None)
-    monkeypatch.setenv("PORTFOLIO_CONFIG_FILE", str(snippet_cfg))
-    for env_k in (
-        "PM_STORAGE_BACKEND",
-        "PM_FEISHU_NOTIFICATIONS_ENABLED",
-        "PM_BACKUP_ONLINE_QUIESCE_ENABLED",
-    ):
-        monkeypatch.delenv(env_k, raising=False)
-    app_config.reload_config()
-    assert linux_profile["storage_backend"] == mac_profile["storage_backend"] == app_config.get_storage_backend() == "sqlite"
-    assert linux_profile["backup_quiesce_enabled"] is app_config.get_backup_online_quiesce_enabled() is True
-    assert linux_profile["feishu_notifications_enabled"] is mac_profile["feishu_notifications_enabled"] is True
-
-    # 4. Linux migration helper uses least-privilege systemd-run Agent credential (never Listener or plaintext).
-    assert "linux_agent_mino()" in migrations_doc
-    assert "systemd-run --wait --pipe --collect" in migrations_doc
-    assert "LoadCredentialEncrypted=mino-feishu-agent-app-secret" in migrations_doc
-    assert "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS=1" in migrations_doc
-    assert 'CREDENTIALS_DIRECTORY="/run/credentials/${unit_name}.service"' in migrations_doc
-    assert "LoadCredentialEncrypted=mino-feishu-listener-app-secret" not in migrations_doc
-    assert "FEISHU_AGENT_APP_SECRET=" not in migrations_doc
-
-    # Verify real FeishuClient fails closed in plain shell without CREDENTIALS_DIRECTORY,
-    # and resolves cleanly when CREDENTIALS_DIRECTORY provides pm-feishu-agent-app-secret.
     feishu_cfg = tmp_path / "feishu-agent-only.yaml"
     feishu_cfg.write_text(
         "storage:\n  backend: feishu\n"
@@ -1276,65 +1080,7 @@ def test_migrations_doc_parity_cutover_dates_nested_yaml_and_secure_linux_agent_
     assert client.app_secret == "ephemeral-agent-secret-fixture"
     app_config._cached_config = None
 
-
-def test_migrations_doc_t0_verify_t1_diff_and_recovery_doctor_identity_and_credentials(
-    tmp_path: Path,
-    monkeypatch,
-):
-    """Verify docs/migrations.md keeps 0700 migration dir, runs local checks as PM_RUN_USER, and injects Agent cred for doctor when notifications stay enabled."""
-    import shlex
-
-    from src.cli.main import build_parser_and_registry as mino_build_parser
-    from src import config as app_config
-
-    migrations_doc = (ROOT / "docs" / "migrations.md").read_text(encoding="utf-8")
-    normalized_doc = migrations_doc.replace("\\\n", " ")
-
-    # 1. Migration dir stays 0700 owned by PM_RUN_USER; both linux_agent_mino and linux_service_mino run as PM_RUN_USER.
-    assert 'sudo install -d -o "${PM_RUN_USER}" -m 0700 "${PM_MIGRATION_DIR}"' in migrations_doc
-    assert "linux_service_mino()" in migrations_doc
-    service_fn_start = migrations_doc.index("linux_service_mino()")
-    service_fn_end = migrations_doc.index("\n}", service_fn_start)
-    service_fn_body = migrations_doc[service_fn_start : service_fn_end + 2]
-    assert '--property=User="${PM_RUN_USER}"' in service_fn_body
-    assert '--property=WorkingDirectory="${PM_APP_DIR}"' in service_fn_body
-    assert 'MINO_CONFIG_FILE="${MINO_CONFIG_FILE}"' in service_fn_body
-    assert 'MINO_DATA_DIR="${MINO_DATA_DIR}"' in service_fn_body
-    assert 'PM_MIGRATION_DIR="${PM_MIGRATION_DIR}"' in service_fn_body
-    assert "LoadCredentialEncrypted" not in service_fn_body
-
-    # 2. verify-t0, diff-baseline, and restore run through linux_service_mino (never bare ./mino from a different login user).
-    assert "./mino admin storage verify-t0" not in normalized_doc
-    assert "./mino admin storage diff-baseline" not in normalized_doc
-    assert "./mino admin storage restore" not in normalized_doc
-    assert "./mino admin config doctor" not in normalized_doc
-    assert "./mino admin job quality-refresh" not in normalized_doc
-    assert "linux_service_mino admin storage verify-t0" in normalized_doc
-    assert "linux_service_mino admin storage diff-baseline" in normalized_doc
-    assert "linux_service_mino admin storage restore" in normalized_doc
-    assert "linux_agent_mino admin config doctor --require-secure-feishu --json" in normalized_doc
-    assert "linux_service_mino admin config doctor --json" in normalized_doc
-    assert "linux_agent_mino admin job quality-refresh --json" in normalized_doc
-    assert "linux_service_mino admin job quality-refresh --json" in normalized_doc
-
-    # Parse extracted verify-t0, diff-baseline, and config doctor commands via real CLI parser.
-    parser, _ = mino_build_parser()
-    for prefix in (
-        "storage verify-t0",
-        "storage diff-baseline",
-    ):
-        matches = [line.strip() for line in normalized_doc.splitlines() if "linux_service_mino" in line and prefix in line]
-        assert matches, f"missing command {prefix}"
-        tail = "admin " + matches[0][matches[0].index("storage "):].replace("${PM_MIGRATION_DIR}", str(tmp_path))
-        parsed = parser.parse_args(shlex.split(tail))
-        assert parsed.baseline.endswith("cutover_baseline.json")
-
-    parsed_secure_doctor = parser.parse_args(shlex.split("admin config doctor --require-secure-feishu --json"))
-    assert parsed_secure_doctor.require_secure_feishu is True
-    parsed_local_doctor = parser.parse_args(shlex.split("admin config doctor --json"))
-    assert parsed_local_doctor.require_secure_feishu is False
-
-    # 3. Runtime config doctor parity for both notification states after T1 SQLite restore.
+    # Runtime config doctor parity for both notification states on SQLite.
     data_dir = tmp_path / "restored-data"
     data_dir.mkdir(mode=0o750)
     init_sqlite_storage(cutover_date="2026-01-01", data_dir=data_dir, confirm=True)

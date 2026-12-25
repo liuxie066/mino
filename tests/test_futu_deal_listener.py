@@ -219,8 +219,7 @@ def test_legacy_migration_schema_and_backup_table_lists(env):
     with store._connect() as c:
         verify_operation_state_schema_readonly(c)
     from src.storage.sqlite.backup import REQUIRED_OPERATION_TABLES, OPERATION_DATA_TABLES
-    from src.maintenance.sqlite_migration import OPERATION_SUMMARY_TABLES
-    assert {'futu_deal_listener', 'futu_deal_seen'} <= set(REQUIRED_OPERATION_TABLES) & set(OPERATION_DATA_TABLES) & set(OPERATION_SUMMARY_TABLES)
+    assert {'futu_deal_listener', 'futu_deal_seen'} <= set(REQUIRED_OPERATION_TABLES) & set(OPERATION_DATA_TABLES)
 
 
 class FakeContext:

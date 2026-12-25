@@ -325,66 +325,6 @@ def _add_nav_write_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--account", default=None, help="Account ID.")
 
 
-def _add_migration_subcommands(
-    target_sub: Any,
-    shared_parent: argparse.ArgumentParser,
-    *,
-    label_prefix: str,
-) -> None:
-    p_audit = target_sub.add_parser("audit-feishu", parents=[shared_parent], help="Audit Feishu tables before SQLite migration.")
-    p_audit.add_argument("--export-dir", default=None)
-    p_audit.add_argument("--from-export-dir", default=None)
-    p_audit.add_argument("--effects-db", default=None)
-    p_audit.add_argument("--no-transactions", action="store_true")
-    p_audit.add_argument("--skip-workflow-audit", action="store_true")
-    p_audit.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_audit_feishu, command_label=f"{label_prefix} audit-feishu"), needs_service=False)
-
-    p_import = target_sub.add_parser("import-feishu", parents=[shared_parent], help="Lossless single-tx Feishu -> SQLite import.")
-    p_import.add_argument("--target", required=True)
-    p_import.add_argument("--from-export-dir", default=None)
-    p_import.add_argument("--effects-db", default=None)
-    p_import.add_argument("--no-transactions", action="store_true")
-    p_import.add_argument("--skip-workflow-audit", action="store_true")
-    imp_mode = p_import.add_mutually_exclusive_group()
-    imp_mode.add_argument("--dry-run", action="store_true", default=True)
-    imp_mode.add_argument("--apply", action="store_true")
-    p_import.add_argument("--confirm", action="store_true")
-    p_import.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_import_feishu, command_label=f"{label_prefix} import-feishu"), needs_service=False)
-
-    p_parity = target_sub.add_parser("parity-check", parents=[shared_parent], help="L1 static + shadow + L2 parity check.")
-    p_parity.add_argument("--sqlite", required=True)
-    p_parity.add_argument("--accounts", default=None)
-    p_parity.add_argument("--as-of-month", default=None)
-    p_parity.add_argument("--from-export-dir", default=None)
-    p_parity.add_argument("--effects-db", default=None)
-    p_parity.add_argument("--operation-db", default=None)
-    p_parity.add_argument("--existing-nav-date", default=None)
-    p_parity.add_argument("--nav-date", default=None)
-    p_parity.add_argument("--shadow-effects-out", default=None)
-    p_parity.add_argument("--skip-l2", action="store_true")
-    p_parity.add_argument("--skip-shadow", action="store_true")
-    p_parity.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_parity_check, command_label=f"{label_prefix} parity-check"), needs_service=False)
-
-    p_cutover = target_sub.add_parser("cutover-baseline", parents=[shared_parent], help="Capture dual-baseline under LOCK_EX.")
-    p_cutover.add_argument("--recovery-dir", required=True)
-    p_cutover.add_argument("--out", required=True)
-    p_cutover.add_argument("--quiesce-mode", default="maintenance", choices=["maintenance", "online"])
-    p_cutover.add_argument("--timeout", type=admin_ops._parse_finite_non_negative_float, default=30.0)
-    p_cutover.add_argument("--shadow-effects-db", default=None)
-    p_cutover.add_argument("--rehearsal-accounts", default=None)
-    p_cutover.add_argument("--rehearsal-nav-date", default=None)
-    p_cutover.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_cutover_baseline, command_label=f"{label_prefix} cutover-baseline"), needs_service=False)
-
-    p_verify = target_sub.add_parser("verify-t0", parents=[shared_parent], help="Verify T0 pre-unfreeze baseline.")
-    p_verify.add_argument("--baseline", required=True)
-    p_verify.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_verify_t0, command_label=f"{label_prefix} verify-t0"), needs_service=False)
-
-    p_diff = target_sub.add_parser("diff-baseline", parents=[shared_parent], help="Three-DB row-level diff against baseline.")
-    p_diff.add_argument("--baseline", required=True)
-    p_diff.add_argument("--timeout", type=admin_ops._parse_finite_non_negative_float, default=30.0)
-    p_diff.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_diff_baseline, command_label=f"{label_prefix} diff-baseline"), needs_service=False)
-
-
 # ========== Schema Registration ==========
 
 
@@ -449,10 +389,6 @@ def _register_schemas(registry: SchemaRegistry) -> None:
     _reg("storage export-readonly", "Export a verified read-only SQLite snapshot.", mutating=True)
     _reg("storage backup", "Create a host-quiesced consistent recovery set.", mutating=True)
     _reg("storage restore", "Verify or restore a consistent recovery set into an empty directory.", mutating=True, confirm=True)
-    for op in ("audit-feishu", "import-feishu", "parity-check", "cutover-baseline", "verify-t0", "diff-baseline"):
-        mut = op in {"import-feishu", "cutover-baseline"}
-        _reg(f"storage {op}", f"Feishu -> SQLite migration step: {op}.", mutating=mut, confirm=(op == "import-feishu"))
-        _reg(f"migration {op}", f"Feishu -> SQLite migration step: {op}.", mutating=mut, confirm=(op == "import-feishu"))
 
     _reg("backup", "Create a host-quiesced consistent recovery set (shortcut for `admin storage backup --mode consistent-recovery`).", mutating=True)
     _reg("restore", "Verify or restore a consistent recovery set (shortcut for `admin storage restore`).", mutating=True, confirm=True)
@@ -571,8 +507,8 @@ def register_admin_resource(
     p_cfg_s.add_argument("--shell-kv", action="store_true", default=False, help="Output strict KEY=VALUE lines for shell consumption.")
     p_cfg_s.set_defaults(handler=_cmd_admin_config_scheduled_scope, needs_service=False)
 
-    # 3. storage {init, export-readonly, backup, restore, audit-feishu, import-feishu, parity-check, cutover-baseline, verify-t0, diff-baseline}
-    p_st = admin_sub.add_parser("storage", parents=[shared_parent], help="SQLite storage initialization, export, backup, restore, and migration.")
+    # 3. storage {init, export-readonly, backup, restore}
+    p_st = admin_sub.add_parser("storage", parents=[shared_parent], help="SQLite storage initialization, export, backup, and restore.")
     st_sub = p_st.add_subparsers(dest="subaction", metavar="<storage-action>")
 
     p_st_init = st_sub.add_parser("init", parents=[shared_parent], help="Initialize empty SQLite primary and workflow DBs.")
@@ -602,8 +538,6 @@ def register_admin_resource(
     p_st_res.add_argument("--expected-manifest-sha256", default=None)
     p_st_res.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_storage_restore, command_label="mino admin storage restore"), needs_service=False)
 
-    _add_migration_subcommands(st_sub, shared_parent, label_prefix="mino admin storage")
-
     # 4. backup & restore shortcuts
     p_bak = admin_sub.add_parser("backup", parents=[shared_parent], help="Create a consistent recovery set backup.")
     p_bak.add_argument("--out", required=True)
@@ -621,12 +555,7 @@ def register_admin_resource(
     p_res.add_argument("--expected-manifest-sha256", default=None)
     p_res.set_defaults(handler=_cmd_admin_restore_shortcut, needs_service=False)
 
-    # 5. migration {audit-feishu, import-feishu, parity-check, cutover-baseline, verify-t0, diff-baseline}
-    p_mig = admin_sub.add_parser("migration", parents=[shared_parent], help="Feishu -> SQLite migration phases.")
-    mig_sub = p_mig.add_subparsers(dest="subaction", metavar="<migration-action>")
-    _add_migration_subcommands(mig_sub, shared_parent, label_prefix="mino admin migration")
-
-    # 6. migrate-legacy
+    # 5. migrate-legacy
     p_leg = admin_sub.add_parser("migrate-legacy", parents=[shared_parent], help="Preview, migrate, or roll back legacy PM data into Mino.")
     p_leg.add_argument("--source-home", default=None, help="Legacy installation home directory.")
     p_leg.add_argument("--source-config", default=None, help="Legacy config.yaml path.")

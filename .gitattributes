@@ -11,7 +11,6 @@
 /scripts/install_linux.py -export-ignore
 /scripts/install_macos.py -export-ignore
 /scripts/macos_preflight.sh -export-ignore
-/scripts/migrate_feishu_to_sqlite.py -export-ignore
 /scripts/migrate_schema.py -export-ignore
 /scripts/nav_history_repair.py -export-ignore
 /scripts/mino.py -export-ignore
@@ -20,7 +19,6 @@
 /scripts/serve.py -export-ignore
 /scripts/serve_web.py -export-ignore
 /scripts/service.py -export-ignore
-/scripts/start_public_server.sh -export-ignore
 
 /contracts -export-ignore
 /contracts/quality-monitoring -export-ignore
@@ -51,6 +49,7 @@
 /docs/quality-monitoring/pm-operator.md -export-ignore
 
 /CHANGELOG.md -export-ignore
+/LICENSE -export-ignore
 /README.md -export-ignore
 /SKILL.md -export-ignore
 /VERSION -export-ignore
@@ -58,3 +57,12 @@
 /mino -export-ignore
 /requirements.txt -export-ignore
 /skill_api.py -export-ignore
+
+# Defense-in-depth: never ship local databases, logs, or temporary artifacts.
+*.sqlite3 export-ignore
+*.sqlite3-* export-ignore
+*.db export-ignore
+*.jsonl export-ignore
+*.log export-ignore
+*.bak export-ignore
+*.tmp export-ignore

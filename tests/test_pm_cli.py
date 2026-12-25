@@ -114,62 +114,6 @@ def test_mino_report_preview_marks_noncanonical_output():
     assert out["canonical_entrypoint"] == "scripts/publish_daily_report.py"
 
 
-def test_admin_ops_cash_passes_account():
-    class FakePortfolioService:
-        def get_cash(self, **kwargs):
-            return {
-                "success": True,
-                "account": kwargs["account"],
-            }
-
-    args = SimpleNamespace(
-        account="bob",
-        no_service=True,
-        require_service=False,
-        service_url=None,
-        service_timeout=0.5,
-        json=True,
-    )
-    stdout = io.StringIO()
-    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        out = admin_ops.cmd_cash(args)
-
-    assert out["success"] is True
-    assert out["account"] == "bob"
-    assert json.loads(stdout.getvalue())["account"] == "bob"
-
-
-def test_admin_ops_holdings_without_subcommand_keeps_list_behavior():
-    class FakePortfolioService:
-        def get_holdings(self, **kwargs):
-            return {
-                "success": True,
-                "account": kwargs["account"],
-                "include_price": kwargs["include_price"],
-                "mode": "list",
-            }
-
-    args = SimpleNamespace(
-        account="alice",
-        include_price=False,
-        no_service=True,
-        require_service=False,
-        service_url=None,
-        service_timeout=0.5,
-        json=True,
-    )
-    stdout = io.StringIO()
-    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        out = admin_ops.cmd_holdings(args)
-
-    assert out == {
-        "success": True,
-        "account": "alice",
-        "include_price": False,
-        "mode": "list",
-    }
-
-
 def test_mino_holdings_reconcile_uses_fresh_read_only_service():
     import src.app.holdings_reconciliation_service as reconciliation_module
 
@@ -772,32 +716,6 @@ def test_mino_receipts_dispatch_attempts_typed_branch_when_nav_branch_raises(tmp
     assert result["branches"]["cash_flow_effects"]["status"] == "not_activated"
 
 
-def test_admin_ops_quality_status_uses_same_published_application_payload():
-    expected = {
-        "schema_version": "investment.quality_status.v1",
-        "producer": {"service": "portfolio-management"},
-        "datasets": [],
-    }
-
-    class FakePortfolioService:
-        def quality_status(self):
-            return expected
-
-    args = SimpleNamespace(
-        no_service=True,
-        require_service=False,
-        service_url=None,
-        service_timeout=0.5,
-        json=True,
-    )
-    stdout = io.StringIO()
-    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        res = admin_ops.cmd_quality_status(args)
-
-    assert res == expected
-    assert json.loads(stdout.getvalue()) == expected
-
-
 @pytest.mark.parametrize("dispatch_raises", [False, True])
 def test_failed_cash_scan_attempts_receipt_without_masking_scan_error(tmp_path, monkeypatch, dispatch_raises):
     from src import config
@@ -977,62 +895,6 @@ def test_mino_failure_payload_returns_nonzero_exit_code():
     assert env["error"]["message"] == "missing holdings table"
 
 
-def test_admin_ops_accounts_lists_discovered_accounts():
-    class FakePortfolioService:
-        def list_accounts(self, **kwargs):
-            return {
-                "success": True,
-                "include_default": kwargs["include_default"],
-                "accounts": ["alice"],
-            }
-
-    args = SimpleNamespace(
-        exclude_default=True,
-        no_service=True,
-        require_service=False,
-        service_url=None,
-        service_timeout=0.5,
-        json=True,
-    )
-    stdout = io.StringIO()
-    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        out = admin_ops.cmd_accounts(args)
-
-    assert out["success"] is True
-    assert out["include_default"] is False
-    assert out["accounts"] == ["alice"]
-
-
-def test_admin_ops_overview_passes_accounts_and_timeout():
-    class FakePortfolioService:
-        def multi_account_overview(self, **kwargs):
-            return {
-                "success": True,
-                "accounts": kwargs["accounts"],
-                "price_timeout": kwargs["price_timeout"],
-                "include_details": kwargs["include_details"],
-            }
-
-    args = SimpleNamespace(
-        accounts="alice,bob",
-        timeout=7,
-        details=True,
-        no_service=True,
-        require_service=False,
-        service_url=None,
-        service_timeout=0.5,
-        json=True,
-    )
-    stdout = io.StringIO()
-    with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-        out = admin_ops.cmd_overview(args)
-
-    assert out["success"] is True
-    assert out["accounts"] == "alice,bob"
-    assert out["price_timeout"] == 7
-    assert out["include_details"] is True
-
-
 def test_admin_ops_prefers_service_when_available():
     import src.service.client as client_module
 
@@ -1042,8 +904,8 @@ def test_admin_ops_prefers_service_when_available():
         def __init__(self, base_url=None, timeout=0.5):
             calls.append(("init", base_url, timeout))
 
-        def get_cash(self, *, account):
-            calls.append(("get_cash", account))
+        def audit_nav_history_duplicates(self, *, account):
+            calls.append(("audit_nav_history_duplicates", account))
             return {"success": True, "account": account, "source": "service"}
 
     args = SimpleNamespace(
@@ -1059,13 +921,13 @@ def test_admin_ops_prefers_service_when_available():
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with redirect_stdout(stdout):
-            out = admin_ops.cmd_cash(args)
+            out = admin_ops.cmd_nav_duplicates(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
     assert out["source"] == "service"
     assert out["account"] == "bob"
-    assert calls == [("init", "http://local", 1.0), ("get_cash", "bob")]
+    assert calls == [("init", "http://local", 1.0), ("audit_nav_history_duplicates", "bob")]
 
 
 def test_admin_ops_service_response_error_does_not_fallback():
@@ -1078,8 +940,8 @@ def test_admin_ops_service_response_error_does_not_fallback():
         def __init__(self, base_url=None, timeout=0.5):
             calls.append(("init", base_url, timeout))
 
-        def get_cash(self, *, account):
-            calls.append(("get_cash", account))
+        def audit_nav_history_duplicates(self, *, account):
+            calls.append(("audit_nav_history_duplicates", account))
             raise PortfolioServiceResponseError("bad service payload")
 
     args = SimpleNamespace(
@@ -1094,11 +956,11 @@ def test_admin_ops_service_response_error_does_not_fallback():
     try:
         client_module.PortfolioServiceClient = FakeClient
         with pytest.raises(PortfolioServiceResponseError, match="bad service payload"):
-            admin_ops.cmd_cash(args)
+            admin_ops.cmd_nav_duplicates(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    assert calls == [("init", "http://local", 0.5), ("get_cash", "bob")]
+    assert calls == [("init", "http://local", 0.5), ("audit_nav_history_duplicates", "bob")]
 
 
 def test_admin_ops_require_service_fails_instead_of_fallback():
@@ -1111,8 +973,8 @@ def test_admin_ops_require_service_fails_instead_of_fallback():
         def __init__(self, base_url=None, timeout=0.5):
             calls.append(("init", base_url, timeout))
 
-        def get_cash(self, *, account):
-            calls.append(("get_cash", account))
+        def audit_nav_history_duplicates(self, *, account):
+            calls.append(("audit_nav_history_duplicates", account))
             raise PortfolioServiceUnavailable("down")
 
     args = SimpleNamespace(
@@ -1127,12 +989,12 @@ def test_admin_ops_require_service_fails_instead_of_fallback():
     try:
         client_module.PortfolioServiceClient = FakeClient
         with pytest.raises(SystemExit) as exc:
-            admin_ops.cmd_cash(args)
+            admin_ops.cmd_nav_duplicates(args)
         assert "--require-service" in str(exc.value)
     finally:
         client_module.PortfolioServiceClient = old_client
 
-    assert calls == [("init", "http://local", 0.5), ("get_cash", "bob")]
+    assert calls == [("init", "http://local", 0.5), ("audit_nav_history_duplicates", "bob")]
 
 
 def test_admin_ops_read_unavailable_falls_back_once():
@@ -1145,12 +1007,12 @@ def test_admin_ops_read_unavailable_falls_back_once():
         def __init__(self, base_url=None, timeout=0.5):
             calls.append(("client", base_url, timeout))
 
-        def get_cash(self, *, account):
+        def audit_nav_history_duplicates(self, *, account):
             calls.append(("service", account))
             raise PortfolioServiceUnavailable("down")
 
     class FakePortfolioService:
-        def get_cash(self, *, account):
+        def audit_nav_history_duplicates(self, *, account):
             calls.append(("direct", account))
             return {"success": True, "account": account, "source": "direct"}
 
@@ -1167,7 +1029,7 @@ def test_admin_ops_read_unavailable_falls_back_once():
         client_module.PortfolioServiceClient = FakeClient
         stdout = io.StringIO()
         with _PortfolioServicePatch(FakePortfolioService), redirect_stdout(stdout):
-            out = admin_ops.cmd_cash(args)
+            out = admin_ops.cmd_nav_duplicates(args)
     finally:
         client_module.PortfolioServiceClient = old_client
 
@@ -1392,50 +1254,6 @@ def test_mino_daily_failure_payload_returns_nonzero_exit_code():
     assert env["success"] is False
     assert out["status"] == "failed"
     assert out["nav"]["error"] == "nav failed"
-
-
-def test_admin_ops_positions_distribution_flags_and_group_cash():
-    import src.service.client as client_module
-
-    calls = []
-
-    class FakeClient:
-        def __init__(self, base_url=None, timeout=0.5):
-            calls.append(("init", base_url, timeout))
-
-        def get_distribution(
-            self,
-            *,
-            account=None,
-            accounts=None,
-            by_asset=False,
-            include_value=True,
-            group_cash=False,
-        ):
-            calls.append(("get_distribution", account, accounts, by_asset, include_value, group_cash))
-            return {"success": True, "by_asset": [], "source": "service"}
-
-    old_client = client_module.PortfolioServiceClient
-    try:
-        client_module.PortfolioServiceClient = FakeClient
-        for ns in (
-            SimpleNamespace(account="bob", accounts=None, by_asset=False, no_value=False, group_cash=False, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
-            SimpleNamespace(account=None, accounts="alice,bob", by_asset=True, no_value=True, group_cash=False, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
-            SimpleNamespace(account=None, accounts="lx,sy", by_asset=False, no_value=False, group_cash=True, no_service=False, require_service=False, service_url="http://local", service_timeout=0.5, json=True),
-        ):
-            with redirect_stdout(io.StringIO()):
-                assert admin_ops.cmd_positions_distribution(ns)["success"] is True
-    finally:
-        client_module.PortfolioServiceClient = old_client
-
-    assert calls == [
-        ("init", "http://local", 0.5),
-        ("get_distribution", "bob", None, False, True, False),
-        ("init", "http://local", 0.5),
-        ("get_distribution", None, "alice,bob", True, False, False),
-        ("init", "http://local", 0.5),
-        ("get_distribution", None, "lx,sy", True, True, True),
-    ]
 
 
 def test_mino_nav_record_prefers_service_when_available():

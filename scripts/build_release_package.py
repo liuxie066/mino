@@ -27,11 +27,10 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
     with tarfile.open(archive) as source:
         paths = {member.name.removeprefix(prefix) for member in source if member.isfile()}
     required = {
-        "mino", "VERSION", "requirements.txt", "config.example.yaml", "SKILL.md",
+        "mino", "VERSION", "LICENSE", "requirements.txt", "config.example.yaml", "SKILL.md",
         "scripts/install.sh", "scripts/mino.py", "scripts/serve.py",
         "scripts/serve_web.py",
         "scripts/install_linux.py", "scripts/install_macos.py",
-        "scripts/migrate_feishu_to_sqlite.py",
         "scripts/mino_scheduled_job.sh", "scripts/macos_preflight.sh",
         "scripts/publish_daily_report.py", "scripts/generate_daily_report_html.py",
         "src/cli/main.py", "src/maintenance/legacy_migration.py",
@@ -57,6 +56,9 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         "AGENTS.md", "LESSONS.md", "scripts/publish_release.py",
         "scripts/build_release_package.py", "scripts/export_om_openapi.py",
         "scripts/export_lynx_openapi.py",
+        "scripts/migrate_feishu_to_sqlite.py",
+        "src/maintenance/sqlite_migration.py",
+        "src/maintenance/parity_nav_nulls.py",
         "scripts/om_api_contract_release.py", "scripts/generate_feishu_schema_docs.py",
     }
     development_prefixes = ("tests/", "docs/gateflow/", "docs/reviews/", "decisions/", ".")

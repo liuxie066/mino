@@ -5,8 +5,10 @@ Edges point from caller or adapter to the component it depends on.
 ```mermaid
 flowchart LR
     subgraph Entrypoints["Entrypoints"]
-        PM["./pm"]
-        CLI["scripts/pm.py"]
+        Mino["./mino"]
+        Launcher["scripts/mino.py"]
+        CLI["src/cli/main.py"]
+        Admin["src/cli/admin_ops.py"]
         ServiceRunner["scripts/service.py"]
         Publisher["scripts/publish_daily_report.py"]
         SkillAPI["skill_api.py<br/>compat adapter"]
@@ -26,7 +28,6 @@ flowchart LR
     subgraph Domain["Domain"]
         DomainServices["src/domain/*"]
         Models["src/models.py<br/>src/snapshot_models.py"]
-        Guards["src/write_guard.py"]
         Utils["asset / time / reporting utils"]
     end
 
@@ -39,6 +40,7 @@ flowchart LR
     end
 
     subgraph Storage["Storage"]
+        SQLite["src/storage/sqlite/storage.py"]
         FeishuStorage["src/feishu_storage.py"]
         FeishuRepos["src/feishu/repositories/*"]
         FeishuClient["src/feishu_client.py"]
@@ -51,9 +53,12 @@ flowchart LR
         Reports["reports / publish_root"]
     end
 
-    PM --> CLI
-    CLI --> ServiceClient
-    CLI -.direct fallback.-> PortfolioService
+    Mino --> Launcher
+    Launcher --> CLI
+    CLI --> PortfolioService
+    CLI --> Admin
+    Admin --> ServiceClient
+    Admin -.read fallback.-> PortfolioService
     Publisher --> ServiceClient
     Publisher -.direct fallback.-> PortfolioService
     ServiceRunner --> HTTP
@@ -63,6 +68,7 @@ flowchart LR
     RepairCLI --> FeishuStorage
 
     PortfolioService --> AppServices
+    PortfolioService --> SQLite
     PortfolioService --> FeishuStorage
     AppServices --> DomainServices
     AppServices --> Models
@@ -71,7 +77,6 @@ flowchart LR
 
     DomainServices --> Models
     DomainServices --> Utils
-    Guards --> Models
 
     PriceFetcher --> PriceService
     PriceService --> PriceProviders
@@ -89,8 +94,9 @@ flowchart LR
 
 ## Important Directions
 
-- CLI uses `src/service/client.py` first and falls back directly to
-  `PortfolioService`; it no longer falls back through `skill_api.py`.
+- Business commands use a local `PortfolioService` with SQLite or Feishu storage.
+  Selected admin jobs use the HTTP client. Only eligible reads fall back
+  automatically when the service is unavailable.
 - `scripts/publish_daily_report.py` also follows service-first behavior and
   falls back to `PortfolioService` for local recovery.
 - `skill_api.py` delegates inward to `PortfolioService` / app services and

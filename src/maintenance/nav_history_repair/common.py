@@ -134,10 +134,6 @@ def state_from_value(value: Any, *, preserve_missing: Optional[FieldState] = Non
     return FieldState.valued(value)
 
 
-def states_equal(left: Mapping[str, FieldState], right: Mapping[str, FieldState]) -> bool:
-    return dict(left) == dict(right)
-
-
 def state_subset(
     row: FreshNavRow,
     fields: Iterable[str],

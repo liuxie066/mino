@@ -226,52 +226,6 @@ def read_mmf_funding(account):
     }
 
 
-def mmf_valuation_holdings(holdings, funding, *, account, capture=None):
-    """Value one derived CNY row against the verified PM holdings baseline."""
-    from src.models import CASH_ASSET_ID, MMF_ASSET_ID, AssetType, Holding
-
-    if funding.get("status") not in {"none", "verified"} or funding.get("account") != account:
-        raise ValueError("Money-fund transfer amounts need confirmation for the current balance")
-    if funding["status"] == "none":
-        if capture is not None and capture.get("snapshot_id") != funding["snapshot_id"]:
-            if datetime.fromisoformat(capture["observed_at_utc"]) < datetime.fromisoformat(funding["observed_at"]):
-                raise ValueError("Shared zero adjustment is newer than formal NAV capture")
-        return list(holdings), {"snapshot_id": funding["snapshot_id"], "amounts": {}, "value_cny": "0"}
-    if capture is not None and capture.get("snapshot_id") != funding["snapshot_id"]:
-        raise ValueError("Money-fund transfer balance does not match formal NAV capture")
-    baseline = list(holdings)
-    for asset_id, expected in (
-        (CASH_ASSET_ID, funding.get("cash_target_cny")),
-        (MMF_ASSET_ID, funding.get("fund_assets_cny")),
-    ):
-        matches = [
-            item for item in baseline
-            if item.account == account and item.broker == "富途" and item.asset_id == asset_id
-        ]
-        if len(matches) != 1 or matches[0].currency != "CNY" or matches[0].quantity != expected:
-            raise ValueError("Money-fund transfer balance does not match PM holdings")
-    adjustments = funding["adjustments"]
-    total = Decimal(0)
-    for currency, amount in adjustments.items():
-        rate = Decimal(1) if currency == "CNY" else Decimal(
-            str((funding.get("fx") or {}).get(f"{currency}CNY", "NaN"))
-        )
-        if not rate.is_finite() or rate <= 0:
-            raise ValueError("Money-fund transfer valuation requires verified FX")
-        total += Decimal(amount) * rate
-    if total:
-        baseline.append(Holding(
-            account=account, broker="富途", asset_id="CNY-MMF-TRANSIT",
-            asset_name="货基互转在途", asset_type=AssetType.MMF,
-            currency="CNY", quantity=float(total),
-        ))
-    return baseline, {
-        "snapshot_id": funding["snapshot_id"],
-        "amounts": adjustments,
-        "value_cny": str(total),
-    }
-
-
 def read_mmf_valuation_funding(account):
     """Read the shared file independently and bind its evidence to this PM account."""
     from .futu_mmf_shared import mmf_shared_configured, read_mmf_shared

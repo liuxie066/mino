@@ -101,7 +101,7 @@ python scripts/migrate_schema.py check-live
 
 Futu dry-run 应检查股票/ETF数量和 `average_cost` 差异；不得使用
 `diluted_cost`。真实写入必须 `--write --confirm`。
-真实写入后检查 JSON 中的 `receipt.status=sent`，确认飞书“mino”回执已送达；
+真实写入后检查 JSON 中的 `receipt.status=sent`，确认飞书回执已送达；
 dry-run 的状态为 `skipped`。通知失败不会改写同步本身的 `success`。
 
 ## 5) 常见故障

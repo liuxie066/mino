@@ -475,10 +475,6 @@ class CompensationService:
             resolved = self.get_task(task_id) or {}
             return {"success": True, **resolved}
 
-    def apply_target(self, target: Dict[str, Any]) -> Dict[str, Any]:
-        """Apply one target during the original write under its account lock."""
-        return self._apply_target(target)
-
     def _append_status(self, task_id: str, status: str, **metadata: Any) -> None:
         current = self.get_task(task_id)
         if current is None:

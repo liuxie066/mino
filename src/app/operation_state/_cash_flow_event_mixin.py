@@ -308,6 +308,3 @@ class CashFlowEventMixin:
         finally:
             if "conn" in locals():
                 conn.close()
-
-    def cash_flow_event_status(self) -> Dict[str, Any]:
-        return self.inspect_cash_flow_event_status(self.db_path)

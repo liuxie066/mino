@@ -24,7 +24,6 @@ from src.app.nav_finality import NavWriteContext
 from src.app.operation_state_store import OperationStateStore
 from src.domain.broker_policy import BrokerPolicyError
 from src.domain.cash_flow_contracts import ManualCashFlowFacts, RawCashFlowRecord
-from src.maintenance.sqlite_migration import _parse_and_audit_tables
 from src.models import AssetClass, AssetType, CashFlow, Holding, NAVHistory
 from src.storage.sqlite import SqliteStorage
 
@@ -1164,7 +1163,7 @@ def test_legacy_feishu_resolve_single_and_multi_target_with_phase0_gate(tmp_path
             )
         assert err.value.code == "LEGACY_DECISION_EVIDENCE_MISMATCH"
 
-    # Transfer to compensation_pending -> Phase 0 STILL BLOCKS!
+    # Transfer to compensation_pending
     comp_res = svc.resolve_legacy_applying(
         e1["effect_id"],
         decision="mark_compensation_pending",
@@ -1174,21 +1173,6 @@ def test_legacy_feishu_resolve_single_and_multi_target_with_phase0_gate(tmp_path
         confirm=True,
     )
     assert comp_res["effect"]["state"] == "compensation_pending"
-
-    phase0_blocked = _parse_and_audit_tables(
-        {
-            "holdings": [],
-            "cash_flow": [],
-            "nav_history": [],
-            "holdings_snapshot": [],
-            "transactions": [],
-        },
-        effects_db_path=eff_db,
-        compensation_log_paths=(comp_log,),
-        data_dir=data_dir,
-    )
-    assert phase0_blocked["ok"] is False
-    assert any(b["code"] == "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" for b in phase0_blocked["blockers"])
 
     # Finish e1 via retry (115 -> 100) so e1 becomes cleanly applied
     svc.retry(e1["effect_id"], confirm=True)
@@ -1264,22 +1248,6 @@ def test_legacy_feishu_resolve_single_and_multi_target_with_phase0_gate(tmp_path
     assert legacy_storage.write_calls == [("sy", "华泰", "CNY-CASH", 70.0)]
     assert legacy_storage.get_holding_fresh("CNY-CASH", "lx", "华泰").quantity == 100.0
     assert legacy_storage.get_holding_fresh("CNY-CASH", "sy", "华泰").quantity == 70.0
-
-    # Re-running Phase 0 now PASSES cleanly!
-    phase0_pass = _parse_and_audit_tables(
-        {
-            "holdings": [],
-            "cash_flow": [],
-            "nav_history": [],
-            "holdings_snapshot": [],
-            "transactions": [],
-        },
-        effects_db_path=eff_db,
-        compensation_log_paths=(comp_log,),
-        data_dir=data_dir,
-    )
-    assert phase0_pass["ok"] is True
-    assert phase0_pass["blockers"] == []
 
     # --- Part 3: Full-before (120, 50) allows mark_stale; full-after (100, 70) allows mark_applied ---
     e3 = eff_store.create_version(
@@ -3538,9 +3506,7 @@ def test_r06_historical_cross_cutover_futu_correction_preserves_posting_replay_a
 def test_r02_legacy_feishu_normal_confirm_interrupted_handoff_resume_and_isolation(
     tmp_path, monkeypatch
 ):
-    """Finding 02 / R02: Normal legacy Feishu cross-account confirm failure interrupted after compensation.record resumes cleanly (both pending and pre-resolved), skips already-reached targets, clears Phase 0, and rejects mismatched/multi/SQLite tasks."""
-    from src.maintenance.sqlite_migration import _audit_local_workflow_state
-
+    """Finding 02 / R02: Normal legacy Feishu cross-account confirm failure interrupted after compensation.record resumes cleanly (both pending and pre-resolved), skips already-reached targets, and rejects mismatched/multi/SQLite tasks."""
     data_dir = tmp_path / "r02_normal_feishu"
     data_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(config, "get_data_dir", lambda: data_dir)
@@ -3655,14 +3621,6 @@ def test_r02_legacy_feishu_normal_confirm_interrupted_handoff_resume_and_isolati
     assert tasks_v2[0]["payload"]["handoff_source"] == "confirm_apply_failed"
     t1_id = tasks_v2[0]["task_id"]
 
-    # Phase 0 audit currently blocks on applying effect & pending compensation task
-    phase0_before, _ = _audit_local_workflow_state(
-        data_dir=data_dir,
-        effects_db_path=eff_db,
-        compensation_log_paths=[comp_log],
-    )
-    assert any(b["code"] == "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" for b in phase0_before)
-
     # Dry-run at (100, 50) recognizes interrupted normal confirm task & only allows mark_compensation_pending
     dry_pending = svc1.resolve_legacy_applying(
         e1_v2,
@@ -3709,14 +3667,6 @@ def test_r02_legacy_feishu_normal_confirm_interrupted_handoff_resume_and_isolati
     assert finalized1["effect"]["compensation_task_id"] == t1_id
     assert storage1.write_calls == []
     assert len([t for t in comp1.list_tasks(include_resolved=True) if t.get("related_record_id") == e1_v2]) == 1
-
-    # Phase 0 audit now passes with zero blockers!
-    phase0_after, _ = _audit_local_workflow_state(
-        data_dir=data_dir,
-        effects_db_path=eff_db,
-        compensation_log_paths=[comp_log],
-    )
-    assert phase0_after == []
 
     # --- Case 2: Pending old-format normal confirm task (payload={"targets": ...} only, NO handoff_source/legacy_audit)
     # linked first via resolve_legacy_applying -> mark_compensation_pending, then svc.retry skips lx=100 & writes sy=70 ---
@@ -4090,12 +4040,6 @@ def test_r02_legacy_feishu_normal_confirm_interrupted_handoff_resume_and_isolati
     e4_after = eff_store4.get_effect(e4_id)
     assert e4_after["state"] == "applying"
     assert e4_after["compensation_task_id"] is None
-    phase0_blockers, _phase0_summary = _audit_local_workflow_state(
-        data_dir=data_dir4,
-        effects_db_path=data_dir4 / "cash_flow_effects.sqlite3",
-        compensation_log_paths=[data_dir4 / "compensation_tasks.jsonl"],
-    )
-    assert len(phase0_blockers) >= 1
 
     # Non-cash-flow versioned mutations (e.g. BUY_TARGETS_INCOMPLETE / HOLDING_TARGET_SET) remain supported
     other_biz_task = comp4.record(
@@ -4120,9 +4064,8 @@ def test_r02_legacy_feishu_normal_confirm_interrupted_handoff_resume_and_isolati
 def test_r02_legacy_bare_first_insert_provenance_isolation_and_feishu_first_insert_resume(
     tmp_path, monkeypatch
 ):
-    """Review #4 Finding 01: Legacy bare first-insert cash-flow task (no storage_backend, no legacy_audit, empty base_record_id) is blocked on BOTH comp.retry and resolve_legacy_applying with zero writes/state changes and Phase 0 blocked, while current Feishu first-insert (storage_backend='feishu'), legacy_audit first-insert, existing Feishu row updates, and non-cash-flow first-insert tasks continue to work."""
+    """Review #4 Finding 01: Legacy bare first-insert cash-flow task (no storage_backend, no legacy_audit, empty base_record_id) is blocked on BOTH comp.retry and resolve_legacy_applying with zero writes/state changes, while current Feishu first-insert (storage_backend='feishu'), legacy_audit first-insert, existing Feishu row updates, and non-cash-flow first-insert tasks continue to work."""
     from src.domain.holding_mutations import HOLDING_REQUIRED_VALUE_FIELDS, HoldingTarget
-    from src.maintenance.sqlite_migration import _audit_local_workflow_state
 
     monkeypatch.setattr(
         config,
@@ -4278,14 +4221,6 @@ def test_r02_legacy_bare_first_insert_provenance_isolation_and_feishu_first_inse
     assert e_bare_after["compensation_task_id"] is None
     assert eff_store_bare.list_events(e_bare) == events_before
 
-    # Phase 0 local workflow audit MUST remain blocked
-    phase0_bare, _ = _audit_local_workflow_state(
-        data_dir=dir_bare,
-        effects_db_path=eff_db_bare,
-        compensation_log_paths=[comp_log_bare],
-    )
-    assert any(b["code"] == "UNRESOLVED_APPLYING_OR_COMPENSATION_EFFECT" for b in phase0_bare)
-
     # Mixed multi-target legacy bare task (one existing row update + one first-insert, NO storage_backend/legacy_audit)
     # MUST also be refused (any first-insert target without provenance blocks auto execution)
     lx_before = _cash_h("lx", 120.0)
@@ -4413,12 +4348,6 @@ def test_r02_legacy_bare_first_insert_provenance_isolation_and_feishu_first_inse
     assert retried_cur1["effect"]["state"] == "applied"
     assert storage_cur1.write_calls == [("sy", "华泰", "CNY-CASH", 20.0)]
     assert storage_cur1.get_holding_fresh("CNY-CASH", "sy", "华泰").quantity == 20.0
-    phase0_cur1, _ = _audit_local_workflow_state(
-        data_dir=dir_cur1,
-        effects_db_path=eff_db_cur1,
-        compensation_log_paths=[comp_log_cur1],
-    )
-    assert phase0_cur1 == []
 
     # 2b: Direct comp.retry FIRST on current Feishu first-insert task -> mark_applied finalizes cleanly
     dir_cur2 = tmp_path / "r04_feishu_first_insert_direct_retry"
@@ -4489,12 +4418,6 @@ def test_r02_legacy_bare_first_insert_provenance_isolation_and_feishu_first_inse
     assert fin_cur2["applied"] is True
     assert fin_cur2["effect"]["state"] == "applied"
     assert fin_cur2["effect"]["compensation_task_id"] == t_cur2_id
-    phase0_cur2, _ = _audit_local_workflow_state(
-        data_dir=dir_cur2,
-        effects_db_path=eff_db_cur2,
-        compensation_log_paths=[comp_log_cur2],
-    )
-    assert phase0_cur2 == []
 
     # --- Case 3: Existing Feishu update bare task (with base_record_id), legacy_audit first-insert task,
     # and non-cash-flow BUY_TARGETS_INCOMPLETE first-insert task remain 100% supported ---

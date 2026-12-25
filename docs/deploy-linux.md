@@ -473,8 +473,7 @@ Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时�
 发布包。测试、开发流程/评审记录、历史决策、CI 和发布脚本不在用户包内。
 
 必须保留 `VERSION`、`config.example.yaml`、运行入口与调度脚本（含
-`scripts/migrate_feishu_to_sqlite.py`、`src/storage/sqlite/*`、
-`src/service/{auth,lynx_http}.py`）、质量刷新读取的
+`src/storage/sqlite/*`、`src/service/{auth,lynx_http}.py`）、质量刷新读取的
 `contracts/quality-monitoring/quality_status.v1.schema.json`，以及 `check-live` 仍检查
 存在性的 `docs/schema.md`；开发/导出工具（含 `scripts/export_om_openapi.py` 与
 `scripts/export_lynx_openapi.py`）排除在运行包之外。变更资源路径时同步调整白名单和归档/离线安装回归测试。
@@ -499,8 +498,8 @@ publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创
 
 ```bash
 ./mino admin service upgrade \
-  --current-link /opt/mino/apps/portfolio-management \
-  --release-dir /opt/mino/apps/portfolio-management-releases/0.2.28 \
+  --current-link /opt/mino/current \
+  --release-dir /opt/mino/releases/0.2.28 \
   --config-dir /etc/mino \
   --runtime-dir /var/lib/mino \
   --json
@@ -627,5 +626,3 @@ Web 内存软/硬限制为 `MemoryHigh=96M`、`MemoryMax=160M`。
 
 受控 `release_upgrade` 会将升级前 active 的 Web 与必选服务一起停服、切换、启动及验收，
 失败时一同回滚；未安装或 inactive 的 Web 不会被自动启动。
-T0 切库必须将 Web 纳入停服清单，在 `cutover-baseline` 至 `verify-t0` 之间保持停止，
-进入 T1 并验证完成后再启动，详见 [迁移步骤](migrations.md#phase-3-short-maintenance-window-cutover-t0)。

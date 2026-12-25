@@ -29,14 +29,6 @@ def _call_backend(args, call):
         return call()
 
 
-def _exit_code(payload) -> int:
-    if isinstance(payload, int):
-        return payload
-    if isinstance(payload, dict) and payload.get("success") is False:
-        return 1
-    return 0
-
-
 def _dump(obj, as_json: bool):
     if as_json:
         print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
@@ -189,13 +181,6 @@ def _print_cash_flow_reconcile(payload):
         print(f"  - {label}: fill {fields}")
 
 
-def _emit_distribution(payload, as_json: bool):
-    if as_json:
-        _dump(payload, True)
-    else:
-        _print_distribution(payload)
-
-
 def _emit_daily(payload, as_json: bool):
     if as_json:
         _dump(payload, True)
@@ -296,23 +281,6 @@ def _daily_parts_from_bundle(bundle):
             distribution = {"success": False, "error": "daily bundle missing distribution"}
 
     return nav, distribution
-
-
-def cmd_holdings(args):
-    def via_service(client):
-        return client.get_holdings(
-            account=_default_account(args.account),
-            include_price=bool(args.include_price),
-        )
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        return PortfolioService().get_holdings(include_price=bool(args.include_price), account=args.account)
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _dump(res, args.json)
-    return res
 
 
 def cmd_holdings_reconcile(args):
@@ -813,20 +781,6 @@ def cmd_events_listen(args):
     result = {"success": True, "status": "stopped"}
     _dump(result, bool(getattr(args, "json", False)))
     return result
-
-
-def cmd_cash(args):
-    def via_service(client):
-        return client.get_cash(account=_default_account(args.account))
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        return PortfolioService().get_cash(account=args.account)
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _dump(res, args.json)
-    return res
 
 
 def cmd_futu_sync(args):
@@ -1495,56 +1449,6 @@ def cmd_compensation_retry(args):
     return result
 
 
-def cmd_accounts(args):
-    def via_service(client):
-        return client.list_accounts(include_default=not bool(args.exclude_default))
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        return PortfolioService().list_accounts(include_default=not bool(args.exclude_default))
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _dump(res, args.json)
-    return res
-
-
-def cmd_overview(args):
-    def via_service(client):
-        return client.multi_account_overview(
-            accounts=args.accounts,
-            price_timeout=args.timeout,
-            include_details=bool(args.details),
-        )
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        return PortfolioService().multi_account_overview(
-            accounts=args.accounts,
-            price_timeout=args.timeout,
-            include_details=bool(args.details),
-        )
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _dump(res, args.json)
-    return res
-
-
-def cmd_nav(args):
-    def via_service(client):
-        return client.get_nav(account=_default_account(args.account), days=int(getattr(args, "days", 30)))
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        return PortfolioService().get_nav(account=args.account, days=int(getattr(args, "days", 30)))
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _dump(res, args.json)
-    return res
-
-
 def cmd_nav_record(args):
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("nav record write requires --confirm. Re-run without --write for dry-run.")
@@ -1583,45 +1487,6 @@ def cmd_nav_record(args):
 
     res = _service_or_fallback(args, via_service, direct, allow_fallback=False)
     _dump(res, args.json)
-    return res
-
-
-def cmd_positions_distribution(args):
-    accounts = getattr(args, "accounts", None)
-    group_cash = bool(getattr(args, "group_cash", False))
-    by_asset = bool(getattr(args, "by_asset", False) or group_cash)
-    include_value = not bool(getattr(args, "no_value", False))
-
-    def via_service(client):
-        kwargs = {
-            "by_asset": by_asset,
-            "include_value": include_value,
-        }
-        if group_cash:
-            kwargs["group_cash"] = True
-        if accounts is not None:
-            kwargs["accounts"] = accounts
-        else:
-            kwargs["account"] = _default_account(args.account)
-        return client.get_distribution(**kwargs)
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        kwargs = {
-            "by_asset": by_asset,
-            "include_value": include_value,
-        }
-        if group_cash:
-            kwargs["group_cash"] = True
-        if accounts is not None:
-            kwargs["accounts"] = accounts
-        else:
-            kwargs["account"] = args.account
-        return PortfolioService().get_distribution(**kwargs)
-
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
-    _emit_distribution(res, args.json)
     return res
 
 
@@ -2064,12 +1929,6 @@ def resolve_scheduled_scope() -> dict[str, Any]:
     }
 
 
-def cmd_config_scheduled_scope(args):
-    result = resolve_scheduled_scope()
-    _dump(result, bool(getattr(args, "json", False)))
-    return result
-
-
 def cmd_config_futu_preflight(args):
     """Read-only gate for all explicitly configured Futu profiles and OpenD endpoints."""
     from src import config
@@ -2134,23 +1993,6 @@ def cmd_config_futu_preflight(args):
         "opend": opend,
         "issues": issues,
     }
-    _dump(result, args.json)
-    return result
-
-
-def cmd_quality_status(args):
-    def via_service(client):
-        return client.quality_status()
-
-    def direct():
-        from src.service.application import PortfolioService
-
-        payload = PortfolioService().quality_status()
-        if payload is None:
-            return {"success": False, "error": "quality status is unavailable"}
-        return payload
-
-    result = _service_or_fallback(args, via_service, direct, allow_fallback=True)
     _dump(result, args.json)
     return result
 
@@ -2384,187 +2226,3 @@ def cmd_storage_restore(args):
         }
     _dump(res, bool(args.json))
     return res
-
-
-def _storage_error_payload(exc: Exception) -> dict:
-    payload = {
-        "success": False,
-        "code": getattr(exc, "code", None) or type(exc).__name__,
-        "error": str(exc),
-    }
-    details = getattr(exc, "details", None)
-    if isinstance(details, dict) and details:
-        payload["details"] = details
-    return payload
-
-
-def cmd_storage_audit_feishu(args):
-    from src.maintenance.sqlite_migration import audit_feishu_for_migration
-
-    try:
-        res = audit_feishu_for_migration(
-            from_export_dir=getattr(args, "from_export_dir", None),
-            export_dir=getattr(args, "export_dir", None),
-            include_transactions=not bool(getattr(args, "no_transactions", False)),
-            data_dir=getattr(args, "data_dir", None),
-            effects_db_path=getattr(args, "effects_db", None),
-            check_local_workflow=not bool(getattr(args, "skip_workflow_audit", False)),
-        )
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-def cmd_storage_import_feishu(args):
-    from src.maintenance.sqlite_migration import import_feishu_to_sqlite
-
-    dry_run = not bool(getattr(args, "apply", False))
-    try:
-        res = import_feishu_to_sqlite(
-            target_path=args.target,
-            from_export_dir=getattr(args, "from_export_dir", None),
-            include_transactions=not bool(getattr(args, "no_transactions", False)),
-            dry_run=dry_run,
-            confirm=bool(getattr(args, "confirm", False)),
-            data_dir=getattr(args, "data_dir", None),
-            effects_db_path=getattr(args, "effects_db", None),
-            check_local_workflow=not bool(getattr(args, "skip_workflow_audit", False)),
-        )
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-def cmd_storage_parity_check(args):
-    from src.maintenance.sqlite_migration import run_parity_check
-
-    raw_accounts = getattr(args, "accounts", None)
-    parsed_accounts = (
-        [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
-        if raw_accounts is not None
-        else None
-    )
-    try:
-        res = run_parity_check(
-            sqlite_path=args.sqlite,
-            from_export_dir=getattr(args, "from_export_dir", None),
-            accounts=parsed_accounts,
-            as_of_month=getattr(args, "as_of_month", None),
-            data_dir=getattr(args, "data_dir", None),
-            effects_db_path=getattr(args, "effects_db", None),
-            operation_db_path=getattr(args, "operation_db", None),
-            existing_nav_date=getattr(args, "existing_nav_date", None),
-            calculable_nav_date=getattr(args, "nav_date", None),
-            include_l2=not bool(getattr(args, "skip_l2", False)),
-            include_shadow=not bool(getattr(args, "skip_shadow", False)),
-            out_sqlite_shadow_effects_path=getattr(args, "shadow_effects_out", None),
-        )
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-def cmd_storage_cutover_baseline(args):
-    from src.maintenance.sqlite_migration import prepare_cutover_baseline
-
-    raw_accounts = getattr(args, "rehearsal_accounts", None)
-    parsed_accounts = (
-        [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
-        if raw_accounts
-        else None
-    )
-    try:
-        timeout = float(args.timeout)
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError(f"timeout must be a finite non-negative number, got {args.timeout!r}")
-        res = prepare_cutover_baseline(
-            recovery_dir=args.recovery_dir,
-            baseline_out=args.out,
-            data_dir=getattr(args, "data_dir", None),
-            quiesce_mode=args.quiesce_mode,
-            timeout=timeout,
-            shadow_effects_db_path=getattr(args, "shadow_effects_db", None),
-            rehearsal_accounts=parsed_accounts,
-            rehearsal_nav_date=getattr(args, "rehearsal_nav_date", None),
-        )
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-def cmd_storage_verify_t0(args):
-    from src.maintenance.sqlite_migration import verify_cutover_t0_baseline
-
-    try:
-        res = verify_cutover_t0_baseline(args.baseline)
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-def cmd_storage_diff_baseline(args):
-    from src.maintenance.sqlite_migration import diff_baseline
-
-    try:
-        timeout = float(getattr(args, "timeout", 30.0))
-        if not math.isfinite(timeout) or timeout < 0:
-            raise ValueError(f"timeout must be a finite non-negative number, got {args.timeout!r}")
-        res = diff_baseline(
-            baseline_path=args.baseline,
-            data_dir=getattr(args, "data_dir", None),
-            timeout=timeout,
-        )
-    except Exception as exc:
-        res = _storage_error_payload(exc)
-    _dump(res, bool(args.json))
-    return res
-
-
-
-
-def cmd_web_auth_init(args) -> int:
-    """Interactively initialize Mino Web credentials without importing heavy PM modules."""
-    import getpass
-
-    from src.web.auth import AuthStore
-    from src.web.config import load_web_settings
-
-    as_json = bool(getattr(args, "json", False))
-    try:
-        config_arg = Path(args.config).expanduser() if getattr(args, "config", None) else None
-        env = dict(os.environ)
-        if getattr(args, "state_dir", None):
-            env["MINO_WEB_STATE_DIR"] = str(args.state_dir)
-        settings = load_web_settings(config_arg, environ=env, repo_root=REPO_ROOT)
-        auth_path = settings.auth_db_path
-
-        password = getpass.getpass("设置初始密码：")
-        confirmation = getpass.getpass("再次输入密码：")
-        if password != confirmation:
-            raise ValueError("两次输入的密码不一致")
-
-        AuthStore.initialize(auth_path, password, username=args.username)
-    except Exception as exc:
-        if as_json:
-            _dump({"success": False, "error": str(exc)}, True)
-        else:
-            print(f"初始化失败: {exc}", file=sys.stderr)
-        return 1
-
-    if as_json:
-        _dump(
-            {
-                "success": True,
-                "username": args.username,
-                "auth_db_path": str(auth_path),
-            },
-            True,
-        )
-    else:
-        print(f"账号 {args.username} 已初始化；密码以 scrypt-v1 加盐哈希保存。")
-    return 0

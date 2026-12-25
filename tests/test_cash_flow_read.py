@@ -1,14 +1,47 @@
+from typing import Any
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from src.app.business_calendar_service import BusinessCalendarService
 from src.app.cash_flow_read import read_cash_flows
 from src.domain.cash_flow_contracts import RawCashFlowRecord
+from src.feishu_client import FeishuClient
 from src.service.http import create_app
-from tests.test_om_v1_dual_backend_parity import (
-    _strict_offline_guard as _strict_offline_guard,
-)
+
+
+@pytest.fixture(autouse=True)
+def _strict_offline_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block any accidental real Feishu or Futu OpenD network access."""
+
+    def _forbid_feishu(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("offline test must never instantiate real FeishuClient")
+
+    def _forbid_opend(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("offline test must never connect to Futu OpenD")
+
+    monkeypatch.setattr(FeishuClient, "__init__", _forbid_feishu)
+    monkeypatch.setattr(
+        BusinessCalendarService,
+        "_futu_market_days",
+        classmethod(lambda cls, day: {"CN": day.weekday() < 5, "HK": day.weekday() < 5, "US": day.weekday() < 5}),
+    )
+    import requests
+    import urllib.request
+
+    def _forbid_network(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("offline test must never make outbound network requests")
+
+    monkeypatch.setattr(requests.Session, "request", _forbid_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
+    try:
+        import futu
+
+        monkeypatch.setattr(futu, "OpenQuoteContext", _forbid_opend)
+        monkeypatch.setattr(futu, "OpenSecTradeContext", _forbid_opend)
+    except ImportError:
+        pass
 
 
 FIELDS = dict(account="lx", broker="富途", currency="HKD", amount=-10000, flow_date="2026-11-26")

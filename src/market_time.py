@@ -61,12 +61,6 @@ class MarketTimeUtil:
         return dt
 
     @classmethod
-    def is_dst_in_new_york(cls, dt: datetime = None) -> bool:
-        """Return whether the supplied instant is in New York daylight time."""
-        instant = cls._as_aware(dt, cls.TZ_NEW_YORK)
-        return bool(instant.astimezone(cls.TZ_NEW_YORK).dst())
-
-    @classmethod
     def is_us_market_open(cls, dt: datetime = None) -> bool:
         """Evaluate the supplied instant in New York local market time.
 
@@ -77,11 +71,6 @@ class MarketTimeUtil:
         local = instant.astimezone(cls.TZ_NEW_YORK)
         time_value = local.hour * 100 + local.minute
         return local.weekday() < 5 and 930 <= time_value < 1600
-
-    @classmethod
-    def get_us_market_hours(cls, dt: datetime = None) -> tuple:
-        """Return regular-session hours in Beijing time for compatibility."""
-        return (2130, 400) if cls.is_dst_in_new_york(dt) else (2230, 500)
 
     @classmethod
     def _seconds_until_next_cn_open(cls, now: datetime) -> int:

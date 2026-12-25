@@ -165,7 +165,7 @@ docs/schema.md 是 registry 的生成投影；schema checker 和 migration inspe
 - 执行时重新 fetch，记录 origin/main commit。
 - 从最新 origin/main 创建隔离分支或 worktree；保留当前 main 及所有既有未跟踪 design/review artifact。
 - 重新运行当前完整测试并确认 F27、F28 已包含在基线。
-- 已取得 read-only live-schema 查询授权，并把去除 token/table identity 的 field name、type、ui_type 和 select options 写入 docs/gateflow/feishu-bitable-contract-repair/live-schema-baseline.md；未读取业务记录、未写数据。
+- 已取得 read-only live-schema 查询授权，并仅记录去除 token/table identity 的 field name、type、ui_type 和 select options；未读取业务记录、未写数据。
 - live evidence 确认核心日期、snapshot Text date 和核心 select 类型；同时确认 legacy transactions 使用 Text，compensation_tasks/schema_version 未配置，以及 holdings select option 与 domain enum 存在漂移。S1 必须把这些差异建模为显式 contract，不做 live migration。
 
 **完成门槛**

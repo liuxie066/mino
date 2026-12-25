@@ -1,6 +1,6 @@
 # 非富途持仓变动监控与回执设计
 
-- 状态：第 2 版设计已确认并完成本地实现和代码审核；生产监控尚未启用，未发送真实消息。第 2 版原始设计及审核快照保留为本地评审证据，当前实现与验证见[实施记录](gateflow/non-futu-holdings-change-monitor/implementation.md)。
+- 状态：第 2 版设计已确认并完成本地实现和代码审核；生产监控尚未启用，未发送真实消息。
 - 日期：2026-11-06。
 - 代码基线：`d8ff64747262e08211ea64b1fdfb4a566aba5ed4`（v0.2.12）。
 - 范围：设计、非富途监控实现及相应验证／运行文档；用户后续已授权提交和推送。长桥设计保持独立，不纳入本实现提交。生产访问、PR、合并、发布或部署仍需单独授权；下文“当前事实”和“拟新增”保留设计时基线口径，运行行为以[监听手册](holdings-event-listener-runbook.md#non-futu-holdings-change-monitor)为准。
@@ -29,7 +29,7 @@
 | operation outbox 有事务入队、claim 和未知发送状态 | [事务插入](../src/app/operation_state/_receipt_tx.py)、[派发](../src/app/operation_receipt_outbox_service.py#L47) | 扩展一个明确的回执类型与 renderer，保持既有状态语义 |
 | 富途后台已有独立数量回执 | [Futu 回执条件](../src/app/futu_quantity_receipt.py#L12) | 排除 Futu scope，保留原链路 |
 
-现有 [combined listener](../scripts/pm.py#L686) 启动独立 holdings／cash-flow worker；它没有本功能的周期核对。新监控循环放在这一运行入口及已有 holdings-only 入口的共同装配处，不要求启用 HTTP API 服务，也不新建常驻服务或飞书应用。
+现有 combined listener（`src/cli/admin_ops.py`）启动独立 holdings／cash-flow worker；它没有本功能的周期核对。新监控循环放在这一运行入口及已有 holdings-only 入口的共同装配处，不要求启用 HTTP API 服务，也不新建常驻服务或飞书应用。
 
 ## 3. 监控范围与回执规则
 
@@ -308,7 +308,7 @@ git diff --check
 
 ## 12. 审核修订与本轮检查
 
-[首轮审核](reviews/plan-review-20261106-091237.md)对第 1 版结论为 `fail`：NFHC-01 确认全表重复观测与现有 case owner 的数据交接缺失。该结论仍对应[第 1 版原文快照](reviews/non-futu-holdings-change-monitor-design-reviewed-20261106-091237.md)，SHA-256 为 `e752eba84e89c0ff496dba9c834a681f0f2ed5cc9c0691bda87e293cedfc8f93`，不把旧审核改写为新版已通过。
+首轮审核对第 1 版结论为 `fail`：NFHC-01 确认全表重复观测与现有 case owner 的数据交接缺失，后续修订已据此补齐。
 
 | 审核项与受影响面 | 本版修订 | 验证去向 |
 |---|---|---|

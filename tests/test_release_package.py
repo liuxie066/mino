@@ -60,6 +60,12 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "LESSONS.md",
         "pm",
         "scripts/pm.py",
+        "src/write_guard.py",
+        "scripts/ssh_selfcheck.sh",
+        "scripts/start_public_server.sh",
+        "scripts/migrate_feishu_to_sqlite.py",
+        "src/maintenance/sqlite_migration.py",
+        "src/maintenance/parity_nav_nulls.py",
         "scripts/portfolio_scheduled_job.sh",
         "future-development-file.md",
         "scripts/publish_release.py",
@@ -75,7 +81,6 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "scripts/mino_scheduled_job.sh",
         "src/cli/main.py",
         "src/maintenance/legacy_migration.py",
-        "scripts/migrate_feishu_to_sqlite.py",
         "scripts/serve_web.py",
         "src/storage/sqlite/storage.py",
         "src/storage/sqlite/backup.py",
@@ -98,7 +103,7 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "src/web/static/media/shore.mp4",
         "src/web/static/media/shore-poster.jpg",
         "src/web/static/media/LICENSE_SOURCE.md",
-        "src/maintenance/sqlite_migration.py",
+        "LICENSE",
     } <= paths
     runtime = tmp_path / f"mino-{version}"
     assert (runtime / "SKILL.md").read_bytes() == (ROOT / "SKILL.md").read_bytes()

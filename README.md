@@ -220,7 +220,7 @@ Cash Flow 管理。OpenD 的账户级在途汇总仅用于诊断。
 使用 `scripts/mino_scheduled_job.sh morning-resume` 续跑 NAV。
 此入口保留刚确认的快照，仍通过正式 NAV 的快照门禁。
 
-`mino admin audit futu sync` 真实写入完成后会通过飞书“mino”发送成功或失败回执；
+`mino admin audit futu sync` 真实写入完成后会通过配置的飞书应用（`receipt.bot="mino"`）发送成功或失败回执；
 dry-run 不发消息。回执、Agent 对话和全部 Base 读写都使用
 `feishu.agent.app_id`、Agent systemd credential 和
 `feishu.agent.open_id`。Listener 应用只接收 holdings/cash-flow 变更事件，
@@ -233,14 +233,13 @@ mode 不接受明文 Secret。通知失败会记录在返回值的 `receipt` 字
 核验。
 
 `nav.accounts` 是每日结算及业务影子对账的共享账户范围，**必须显式配置为非空账户列表**（不再隐式假设旧默认账户，未配置时 fail closed 且不扩大到全部账户）。`futu.profiles` 仅控制需要同步的富途账户范围，与 `nav.accounts` 分离配置；纯手工账户可仅配置 `nav.accounts` 而保留 `futu.profiles: {}`。
-历史非结算账户仍保留持仓、交易、现金流和历史 NAV 查询及独立历史维护入口，不参与每日结算或业务影子对账。
-历史飞书切库校验规则见 [SQLite 切库校验](docs/migrations.md#cutover-eligibility-and-replay)。
+历史非结算账户仍保留持仓、交易、现金流和历史 NAV 查询及独立历史维护入口，不参与每日结算。
 显式传入范围外账户会在结算、同步或通知前拒绝；`include_disabled_accounts` 不绕过此范围。
 省略账户时，daily-job 仅从当前持仓中发现 `nav.accounts` 范围内账户；结果的 `configured_accounts` 和
 `complete_account_scope` 区分完整范围与单户结果。自定义部署应显式设置自己的 `nav.accounts`，
 单户调用只能选择其中账户。
 
-`daily-job` 是单账户和多账户的统一入口。未显式传 `--nav-date` 时，它会取运行日前最近业务日。只有带受支持 `details.finality`、明确 `status=final` 且日期匹配的同日记录才会幂等返回 `skipped_existing_nav`；旧记录、手工记录或 finality 不匹配会阻断为 `existing_nav_not_final`，不会因“行已存在”而误判完成。真实执行完成后会通过同一“mino”应用发送一条多账户 NAV 汇总回执；dry-run 不发送，通知失败不会覆盖 NAV 写入结果。
+`daily-job` 是单账户和多账户的统一入口。未显式传 `--nav-date` 时，它会取运行日前最近业务日。只有带受支持 `details.finality`、明确 `status=final` 且日期匹配的同日记录才会幂等返回 `skipped_existing_nav`；旧记录、手工记录或 finality 不匹配会阻断为 `existing_nav_not_final`，不会因“行已存在”而误判完成。真实执行完成后会通过同一配置的飞书应用发送一条多账户 NAV 汇总回执；dry-run 不发送，通知失败不会覆盖 NAV 写入结果。
 
 如果 daily-job 在估值完成后被 cash-flow gate 阻断，可在处理 blocker 后使用其
 `valuation_ref` 重放；旧失败记录需先按两步 digest 确认生成历史证据。完整流程见
@@ -431,7 +430,6 @@ sudo scripts/install.sh --apply --enable-quality-timer
 > - **一致恢复集热备**：`./mino admin storage backup --mode consistent-recovery --out <empty_dir> --quiesce-mode <maintenance|online> --timeout 30 --json` 持有 `${MINO_DATA_DIR}/locks/host-quiesce.lock` `LOCK_EX` 同步采集三库、证据目录、补偿日志及外置 `FUTU_MMF_FUNDING_DIR` 清单并写 `manifest.json`；`maintenance` 模式用于停服务维护窗与迁移切库，`online` 模式通过 loopback `/internal/backup-quiesce/*` 协调短窗静默（需显式开启 `service.backup_quiesce.enabled: true`，未开启时显式以 `ONLINE_QUIESCE_NOT_ENABLED` 拒绝）。
 > - **空目录恢复验收**：`./mino admin storage restore --from <dir> --target-data-dir <empty_dir> [--expected-manifest-sha256 <sha>] --json` 默认 `--verify-only`，加 `--apply --confirm` 恢复到空目录并清除旧 `quality/status.v1.json`，恢复后须执行 `./mino admin job quality-refresh --json`。
 > - **旧安装安全迁入**：`./mino admin migrate-legacy --preview --json` → `--apply --confirm --json` → `--rollback --confirm --json`（绝不删改源文件，检测并发旧服务阻断）。
-> - **飞书迁移与对账**：使用 `./mino admin storage audit-feishu`、`import-feishu`、`parity-check`、`cutover-baseline`、`verify-t0`、`diff-baseline`（或独立入口 `scripts/migrate_feishu_to_sqlite.py`），完整步骤与 T0/T1 边界见 `docs/migrations.md`。
 > - **飞书专用入口**：飞书多维表专用入口（事件监听、持仓变更监控、多维表架构迁移）在 `sqlite` 模式下显式以 `FEISHU_BACKEND_REQUIRED` 拒绝。
 
 ## 代码边界

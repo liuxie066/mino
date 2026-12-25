@@ -16,25 +16,23 @@
 ## 写入成功与回读成功需要分别确认
 
 - **触发条件**：富途同步在 MMF 等阶段收到飞书 `1254607`，回执提示可能部分写入。
-- **错误原因**：2026-11-26 lx 同步的 PUT 成功，随后 GET 返回 HTTP 400 /
+- **错误原因**：2026-11-26 账户同步的 PUT 成功，随后 GET 返回 HTTP 400 /
   code 1254607，旧策略未重试该读取，导致在途阶段未执行。随后对账确认 MMF 已匹配；
   上游数据未就绪的具体原因尚未确定。
 - **下次检查方式**：按 log_id 核对失败请求方法及前序写入，再 dry-run；仅对已知
   临时读取错误有限退避，不重放写入或整轮同步。测试覆盖分页、耗尽、deadline、
   等待提示及成功 PUT 后仅重试 GET。
 - **证据**：[回归测试](tests/test_feishu_throttling.py)、
-  [工作记录](docs/gateflow/feishu-read-not-ready/work.md)、
   [运行手册](docs/runbook.md#feishu-read-throttling)。
 
 ## HTTP 成功状态不代表飞书业务请求成功
 
 - **触发条件**：修改飞书客户端重试、持仓分页读取或同步失败诊断时。
-- **错误原因**：2026-11-25 的 lx 同步收到 HTTP 200 / code 1254290；旧客户端
+- **错误原因**：2026-11-25 的账户同步收到 HTTP 200 / code 1254290；旧客户端
   仅对 HTTP 429 退避，业务限流立即中断同步。具体触发额度尚未确定。
 - **下次检查方式**：覆盖 GET 业务限流恢复、重试耗尽、分页不重放、deadline 和
   服务端等待提示；保证不把新重试扩展到写入或其它业务错误，日志不包含业务载荷。
 - **证据**：[回归测试](tests/test_feishu_throttling.py)、
-  [工作记录](docs/gateflow/feishu-read-throttling/work.md)、
   [运行手册](docs/runbook.md#feishu-read-throttling)。
 
 ## 批量持仓事件按账户复用富途快照
@@ -56,8 +54,7 @@
 - **下次检查方式**：检查共享连接入口及调用者；修改生命周期时运行
   `python -m pytest tests/test_operation_state_store.py -q`，保留正常/异常路径关闭、
   commit/rollback 和空队列反复 claim 的断言。
-- **证据**：[实施记录](docs/gateflow/feishu-event-listener-fd-leak/implementation.md)、
-  [连接实现](src/app/operation_state/_base.py)、[回归测试](tests/test_operation_state_store.py)。
+- **证据**：[连接实现](src/app/operation_state/_base.py)、[回归测试](tests/test_operation_state_store.py)。
 
 ## 权威元数据必须穿过缓存和兼容回退
 
@@ -68,8 +65,7 @@
 - **下次检查方式**：运行 `python -m pytest tests/test_nav_bulk_upsert_minimal.py -q`；
   保留远端 → 索引 → 重启往返测试，以及单笔/批量 create/update 的拒绝降级测试。
   核实缺失必需元数据时无成功缓存发布；无 finality 的历史兼容路径仍按原约定工作。
-- **证据**：[两次评审发现及修复](docs/gateflow/nav-finality-write-authority/fix-aggregate-review.md)、
-  [回归测试](tests/test_nav_bulk_upsert_minimal.py)、[存储实现](src/feishu/repositories/nav_history_repository.py)。
+- **证据**：[回归测试](tests/test_nav_bulk_upsert_minimal.py)、[存储实现](src/feishu/repositories/nav_history_repository.py)。
 
 ## 完成声明不能强于验证证据
 
@@ -78,8 +74,7 @@
   声明与详细结果矛盾；改动文件 lint 通过不能推导为全库 lint 通过。
 - **下次检查方式**：逐项对照验收条件、命令退出状态和改动范围；继承基线需给出证据，
   明确失败、未运行和剩余阻塞，不绕过门禁，也不越界修无关文件。该项仍需收口时人工核对。
-- **证据**：[发现 DR-FD-01](docs/reviews/code-review-20260818-123350.md)、
-  [修复复核](docs/reviews/code-review-20260818-123500.md)。其中历史 Ruff 数量不代表当前基线。
+- **证据**：历史监听器评审发现 DR-FD-01 及其修复复核。其中历史 Ruff 数量不代表当前基线。
 
 ## 数值规范化不能依赖 Decimal 运算精度
 
@@ -90,8 +85,7 @@
 - **下次检查方式**：以不改变数值的格式转换生成 canonical 值；运行
   `python3 -m pytest tests/test_holding_change_monitor.py tests/test_holding_change_monitor_boundaries.py -q`，
   保留不同 Decimal precision、大数／长小数、范围外 quantity／cost 及长小数变更断言。
-- **证据**：[发现及修复 NFHC-C01](docs/reviews/code-review-20261106-102504.md#findings)、
-  [共享数值规则](src/domain/holding_values.py)、
+- **证据**：[共享数值规则](src/domain/holding_values.py)、
   [观测回归](tests/test_holding_change_monitor.py)、
   [精度与 canonical payload 回归](tests/test_holding_change_monitor_boundaries.py)。
 
@@ -104,7 +98,7 @@
 - **下次检查方式**：使用 `.gitattributes` 的运行文件白名单构建实际归档，运行
   `python -m pytest tests/test_release_package.py -q`，同时检查归档内容、必要资源、
   默认安装路径和校验失败分支；完整源码安装须显式选择，不能作为下载失败的回退。
-- **证据**：[v0.2.13 发布](https://github.com/liuxie066/portfolio-management/releases/tag/v0.2.13)、
+- **证据**：v0.2.13 发布归档排查、
   [归档白名单](.gitattributes)、[归档与离线安装回归](tests/test_release_package.py)。
 
 ## 依赖读取失败不等于业务来源变更
@@ -115,5 +109,4 @@
 - **下次检查方式**：来源规范化和依赖门禁分别处理；来源未变但依赖失败时，验证
   scan 失败、preview 报错、没有新 correction 和 CASH 写入。运行
   `tests/test_cash_flow_effect_service.py::test_nav_outage_does_not_supersede_unchanged_cash_flow_or_complete_scan`。
-- **证据**：[完整审阅及修复复核](docs/gateflow/product-quality-20261118/review-complete.md)、
-  [现金流回归](tests/test_cash_flow_effect_service.py)。
+- **证据**：[现金流回归](tests/test_cash_flow_effect_service.py)。

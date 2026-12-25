@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 import uuid
-from typing import Any, Dict, Optional, Protocol, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from src import config
 from src.domain.holding_mutations import HoldingMutationConflictError, holding_state_digest
@@ -165,16 +165,6 @@ class FutuPortfolioSnapshot:
     pending_asset: Optional[float] = None
     pending_asset_currency: Optional[str] = None
     account_assets: Optional[dict[str, Any]] = None
-
-
-class FutuBalanceProvider(Protocol):
-    def fetch_balances(self) -> FutuBalanceSnapshot:
-        """Return absolute Futu cash observations and the MMF balance."""
-
-
-class FutuPortfolioProvider(Protocol):
-    def fetch_portfolio(self) -> FutuPortfolioSnapshot:
-        """Return a complete Futu portfolio snapshot."""
 
 
 @dataclass(frozen=True)

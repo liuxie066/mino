@@ -396,23 +396,6 @@ class SqliteCashFlowRepository:
             ).fetchall()
         return [_row_to_raw_cash_flow_record(row, fetched_at=fetched_at) for row in rows]
 
-    def find_by_client_request_id(self, client_request_id: str) -> Optional[dict[str, Any]]:
-        cleaned = str(client_request_id or "").strip()
-        if not cleaned:
-            return None
-        with self._conn_manager.read_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM cash_flow WHERE client_request_id = ?",
-                (cleaned,),
-            ).fetchone()
-        if row is None:
-            return None
-        return {
-            "record": _row_to_raw_cash_flow_record(row, fetched_at=datetime.now(UTC)),
-            "client_request_id": row["client_request_id"],
-            "request_digest": row["request_digest"],
-        }
-
     def get_cash_flow_aggs(self, account: str) -> Dict[str, Any]:
         """Aggregate cash flows in Python Decimal (never SQL SUM on TEXT)."""
         records = self.get_raw_cash_flows(account=account)

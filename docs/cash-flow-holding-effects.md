@@ -505,12 +505,12 @@ Futu preview/confirm 和 stock sync 共用统一 account profile 配置：
 ```yaml
 futu:
   profiles:
-    lx:
+    acct_a:
       host: 127.0.0.1
       port: 11111
       acc_id: ...
       trd_env: REAL
-    sy:
+    acct_b:
       host: 127.0.0.1
       port: 11112
       acc_id: ...
@@ -527,7 +527,7 @@ futu:
   evidence 和 `preview_hash`；profile 改变会使旧 preview 失效。
 - `currency`/`cash_currency` 不参与分币种现金含义，目标仍只来自
   `cn_cash/us_cash/hk_cash`。
-- activation 后不再回退到主配置加 `futu-sy.env` 的隐式路由。
+- activation 后不再回退到主配置加账户独立 `.env` 文件的隐式路由。
 
 ### 10.2 目标与告警
 
@@ -792,7 +792,7 @@ broker 字段当成可选能力。
 
 Cash Flow 回执复用当前 NAV/Futu 回执配置：
 
-- 飞书机器人：`mino`
+- 飞书机器人标识：`mino`（复用已配置的飞书 Agent 应用）
 - Agent App：`feishu.agent.app_id`
 - 接收人：同一个 `feishu.agent.open_id`
 - App Secret：Linux 生产环境只通过 systemd encrypted credential
@@ -886,7 +886,7 @@ effect 的精确 `effects preview --effect-id ... --json` 命令。未知
 - Futu observation 不创建 `broker_cash_reconciliation`
 - 每 15 分钟执行一次只读飞书扫描的 systemd timer
 - `pm cash-flow review` 人工工作台
-- 复用mino和当前 open_id 的 Cash Flow 发现/处理/异常回执
+- 复用已配置的飞书应用和当前 open_id 的 Cash Flow 发现/处理/异常回执
 - 显式 `effects init`、schema migration、backup/recovery runbook
 - CLI 和测试
 
@@ -929,7 +929,7 @@ effect 的精确 `effects preview --effect-id ... --json` 命令。未知
     但不会重复创建 effect 或自动写 holding。
 18. scanner 无变化时不发回执；新 digest 只发送一条汇总发现回执。
 19. 回执失败不会回退 effect，NAV 门禁也不会因回执失败而放行。
-20. Cash Flow 回执使用与 NAV/Futu 相同的mino机器人和 open_id。
+20. Cash Flow 回执使用与 NAV/Futu 相同的飞书应用（`receipt.bot="mino"`）和 open_id。
 21. 读取分页中断时不推断 deletion，也不提交成功 scan run。
 22. SQLite 缺失时普通 scan/NAV 不会静默创建新库，必须显式 init/recovery。
 23. scanner、review 和 NAV 使用同一主机、同一 `PM_DATA_DIR` 的 effect 状态。
@@ -1032,7 +1032,7 @@ cutover 激活、timer 启用和生产 canary 仍是各自独立的显式操作�
 3. **Futu 多账户路由—已确认**：使用统一 `futu.profiles` 建立
    `PM account -> OpenD profile` 显式映射。preview/confirm 与 stock sync
    共用配置，按 effect.account 自动路由并校验 acc_id；激活后不再使用
-   `futu-sy.env` 隐式切换。
+   账户独立 `.env` 文件隐式切换。
 4. **未来日期—已确认**：未来 cash_flow 进入 `scheduled`。到达北京时间
    flow_date 后，有 NAV 历史的账户需等前一业务日 NAV final 才转为 pending；
    从未有 NAV 的账户直接转为 pending。更早 nav_date 不阻断，flow_date 当日

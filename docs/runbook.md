@@ -38,7 +38,7 @@ independently before `daily-job` so the account is reconciled even when NAV
 skips an existing date.
 
 A real write sends a success/failure receipt from the configured Feishu
-“mino” app. Dry-runs do not send. Check `receipt.status` in JSON output;
+app (`receipt.bot="mino"`). Dry-runs do not send. Check `receipt.status` in JSON output;
 notification failure does not replace the holdings sync result. Required
 configuration: `feishu.agent.app_id`, `feishu.agent.open_id`, and the
 `mino-feishu-agent-app-secret` systemd credential. This same Agent identity owns
@@ -417,9 +417,7 @@ Keep the three storage operations strictly separate:
    bugs, keep the three live SQLite databases intact and roll back to a
    schema-compatible Release tag (or apply a forward hotfix). For storage
    corruption, restore the latest verified `consistent-recovery` set into an
-   empty directory and explicitly reconcile subsequent deltas. Use
-   `./mino admin storage diff-baseline --baseline <cutover_baseline.json> --json` for
-   three-DB row-level audit troubleshooting only. See `docs/migrations.md`.
+   empty directory and explicitly reconcile subsequent deltas. See `docs/migrations.md`.
 
 ## Close Account NAV Point
 

@@ -67,8 +67,7 @@ python scripts/service.py stop
 | 运行/数据质量 | [本地质量文档](docs/quality-monitoring/README.md)；跨系统契约沿其链接读取，不在本仓复制 |
 | 故障、安装、发布、升级 | [Runbook](docs/runbook.md)、目标环境的 [Linux](docs/deploy-linux.md) 或 [macOS](docs/deploy-macos-operations.md) 手册，以及下文发布约定 |
 
-涉及已有设计时再读对应 `decisions/`、`docs/gateflow/<work-unit>/` 或
-`docs/reviews/` 的相关记录。历史计划和验收是当时证据，不代表当前状态或操作授权；
+历史计划和验收是当时证据，不代表当前状态或操作授权；
 与最新要求/代码冲突时明确指出，不能默默选一套口径。
 
 ## 任务执行与经验维护
@@ -91,8 +90,7 @@ python scripts/service.py stop
 
 ## 交付授权边界
 
-提交、推送、PR、合并、发布及升级统一按
-[Delivery](/Users/operator/.agents/skills/delivery/SKILL.md) 执行，合并后核验本地主分支
+提交、推送、PR、合并、发布及升级均需按项目交付流程执行，合并后核验本地主分支
 同步；无法安全同步时明确报告阻塞。各阶段需明确授权，不因完成开发而自动推进。
 
 发布/升级语义遵循全局 Codex `AGENTS.md`：`commit and push`、

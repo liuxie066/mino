@@ -25,8 +25,7 @@ it does not make missing calendar evidence trustworthy.
   `is_business_day`, and `explain`. `DailyNavJobService` uses it to select and
   gate the NAV date; `CashFlowEffectService` uses it to find the preceding NAV.
 - The previous runtime policy was weekends plus `calendar.holidays`. That
-  single list cannot represent CN/HK/US separately. The historical decision
-  in `decisions/2026-05-25-daily-nav-business-date.md` remains historical.
+  single list cannot represent CN/HK/US separately.
 - Futu OpenD's `OpenQuoteContext.request_trading_days(market, start, end)`
   returns market-specific dates and `trade_date_type`. A read-only query on the
   existing remote OpenD on 2026-09-26 returned CN closed and HK/US open for

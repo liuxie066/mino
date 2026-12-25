@@ -56,7 +56,7 @@
 
 ## 0.2.37 - 2026-12-18
 
-- Limit scheduled daily NAV and resume jobs to LX and SY. Daily jobs and business parity use `nav.accounts` (default `lx,sy`) while HB history remains available for queries, backup and recovery.
+- Limit scheduled daily NAV and resume jobs to explicitly configured active accounts via `nav.accounts`, while archived account history remains available for queries, backup and recovery.
 - Scope shadow cash flows, FX and API comparisons to the selected accounts. Reject unresolved cross-boundary transfers, invalid NAV metrics and missing snapshot digests. Preserve full-storage integrity and cutover checks.
 
 ## 0.2.36 - 2026-12-18
@@ -460,7 +460,7 @@
 - Made Futu sync receipts record complete account mapping, source/snapshot/readback/finality evidence and fail closed on partial writes or ambiguous account selection.
 - Made PM runtime checks enforce the accepted morning/evening schedule with a 15-minute grace, reject stale receipts at both the producer and local NAV gate, and publish redacted failed-attempt evidence when OpenD query/validation fails before a business write.
 - Bound trusted OpenD snapshots to verified REAL accounts, forced refresh, complete position pagination, one full positions/cash/MMF generation, and a redacted payload digest.
-- Added a local read-only OpenD account-discovery command for explicit `lx`/`sy` mapping; it returns only the required authority fields and fails closed on empty, incomplete, or duplicate account lists.
+- Added a local read-only OpenD account-discovery command for explicit multi-account mapping; it returns only the required authority fields and fails closed on empty, incomplete, or duplicate account lists.
 - Fixed all Feishu holdings write paths to serialize datetime fields as millisecond timestamps, resolving the production cash/MMF `DatetimeFieldConvFail` while preserving unknown average cost as missing.
 
 ## 0.1.26 - 2026-07-24
@@ -569,7 +569,7 @@
 - Renamed the combined cash/MMF distribution row to `现金及等价物` while
   retaining the stable `CASH+MMF` code and per-account breakdown.
 - Added CLI, application-service, reporting, and documentation coverage for
-  the consolidated lx/sy holdings distribution workflow.
+  the consolidated multi-account holdings distribution workflow.
 
 ## 0.1.10 - 2026-07-16
 
@@ -580,7 +580,7 @@
   consolidated multi-account NAV History run, reusing only the three
   `OM_FEISHU_BOT_*` credentials from options-monitor.
 - Split production scheduling into a Monday-Saturday 08:10 Beijing morning
-  workflow (lx/sy sync, then one lx/hb/sy NAV job) and a Monday-Friday 17:10
+  workflow (configured Futu sync, then one multi-account NAV job) and a Monday-Friday 17:10
   Beijing holdings-only workflow, with a shared lock and persistent timers.
 - Updated the Linux installer, service/CLI interfaces, documentation, and
   regression coverage for the new synchronization and scheduling boundaries.
@@ -633,8 +633,8 @@
   previous Friday's NAV without failing on a short natural-day NAV read window.
 - Built recent NAV snapshots from the current NAV record plus loaded history,
   keeping dry-run and write-mode daily jobs on the same path.
-- Documented the Linux production deployment split: `lx` runs with Futu
-  cash/MMF sync, while `hb` and `sy` run normal daily NAV recording.
+- Documented the Linux production deployment split between accounts running
+  Futu cash/MMF sync and accounts running normal daily NAV recording.
 - Added deployment runbook notes for dry-run parity, explicit Asia/Shanghai
   timer scheduling, and Futu sync account scoping.
 

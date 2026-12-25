@@ -91,7 +91,7 @@ class PortfolioSkill:
         初始化 Skill
 
         Args:
-            account: 账户标识，默认 "lx"
+            account: 账户标识，默认使用配置的 DEFAULT_ACCOUNT
             feishu_client: 飞书客户端实例（可选，用于自定义配置）
             storage: 存储实例（可选，用于测试或离线注入）
             portfolio: PortfolioManager 实例（可选，用于测试或离线注入）
@@ -610,7 +610,7 @@ def init_db(
     初始化投资组合数据库（飞书多维表）
 
     Args:
-        account: 账户标识，默认 "lx"
+        account: 账户标识，默认使用配置的 DEFAULT_ACCOUNT
         initial_cash: 初始现金金额（可选），默认 0
         broker: 初始现金所属券商/平台；initial_cash > 0 时必填
 

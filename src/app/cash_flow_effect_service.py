@@ -113,28 +113,6 @@ class CashFlowEffectConflictError(ValueError):
         }
 
 
-def observe_futu_cash_result(
-    *,
-    storage: Any,
-    account: str,
-    cash_result: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Bridge an already-refreshed Futu observation into the SQLite workflow."""
-    db_path = CashFlowEffectStore.resolve_db_path()
-    configured_cutover = config.get("cash_flow.effects.cutover_date")
-    if not db_path.exists() and not configured_cutover:
-        return {"success": True, "status": "not_activated"}
-    store = CashFlowEffectStore()
-    store.assert_cutover(configured_cutover)
-    return CashFlowEffectService(storage=storage, store=store).observe_futu_cash(
-        account=account,
-        cash_by_currency=dict(cash_result.get("cash_observations") or {}),
-        account_id=cash_result.get("account_id"),
-        profile_fingerprint=cash_result.get("profile_fingerprint"),
-        source_name=str(cash_result.get("source") or "futu-openapi"),
-    )
-
-
 class CashFlowEffectService:
     """Fail-closed application boundary for every cash-flow CASH mutation."""
 

@@ -302,7 +302,7 @@ while existing Futu stocks are non-zero; the override also requires
 `confirm=true`.
 
 Manual real writes send a Feishu receipt through the
-configured “mino” app and add a `receipt` object to the response. Dry-runs
+configured Feishu app (`receipt.bot="mino"`) and add a `receipt` object to the response. Dry-runs
 return `receipt.status=skipped`. Delivery failure is reported as
 `receipt.status=failed` without changing the holdings sync `success` value.
 The canonical receipt identity is `feishu.agent.app_id` plus

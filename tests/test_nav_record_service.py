@@ -177,7 +177,6 @@ def _manager(storage):
     manager.snapshot_service._write_local_snapshot = Mock()
     manager.compensation = Mock()
     manager.compensation.new_task_id.return_value = "repair-snapshot"
-    manager._record_compensation = Mock()
     manager._print_nav_summary = Mock()
     return manager
 

@@ -301,8 +301,3 @@ class HoldingEventMixin:
         finally:
             if "conn" in locals():
                 conn.close()
-
-    def holding_event_status(self) -> Dict[str, Any]:
-        """Return local inbox evidence without asserting remote health."""
-
-        return self.inspect_holding_event_status(self.db_path)

@@ -2,8 +2,10 @@ flowchart LR
     %% Dependency direction: caller / adapter --> dependency.
 
     subgraph Entrypoints["Entrypoints"]
-        PM["./pm"]
-        CLI["scripts/pm.py"]
+        Mino["./mino"]
+        Launcher["scripts/mino.py"]
+        CLI["src/cli/main.py"]
+        Admin["src/cli/admin_ops.py"]
         ServiceRunner["scripts/service.py"]
         Publisher["scripts/publish_daily_report.py"]
         SkillAPI["skill_api.py<br/>compat adapter"]
@@ -23,7 +25,6 @@ flowchart LR
     subgraph Domain["Domain"]
         DomainServices["src/domain/*"]
         Models["src/models.py<br/>src/snapshot_models.py"]
-        Guards["src/write_guard.py"]
         Utils["asset / time / reporting utils"]
     end
 
@@ -36,6 +37,7 @@ flowchart LR
     end
 
     subgraph Storage["Storage"]
+        SQLite["src/storage/sqlite/storage.py"]
         FeishuStorage["src/feishu_storage.py"]
         FeishuRepos["src/feishu/repositories/*"]
         FeishuClient["src/feishu_client.py"]
@@ -48,9 +50,12 @@ flowchart LR
         Reports["reports / publish_root"]
     end
 
-    PM --> CLI
-    CLI --> ServiceClient
-    CLI -.direct fallback.-> PortfolioService
+    Mino --> Launcher
+    Launcher --> CLI
+    CLI --> PortfolioService
+    CLI --> Admin
+    Admin --> ServiceClient
+    Admin -.read fallback.-> PortfolioService
     Publisher --> ServiceClient
     Publisher -.direct fallback.-> PortfolioService
     ServiceRunner --> HTTP
@@ -60,6 +65,7 @@ flowchart LR
     RepairCLI --> FeishuStorage
 
     PortfolioService --> AppServices
+    PortfolioService --> SQLite
     PortfolioService --> FeishuStorage
     AppServices --> DomainServices
     AppServices --> Models
@@ -68,7 +74,6 @@ flowchart LR
 
     DomainServices --> Models
     DomainServices --> Utils
-    Guards --> Models
 
     PriceFetcher --> PriceService
     PriceService --> PriceProviders
