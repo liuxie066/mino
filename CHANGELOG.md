@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.48 - 2026-12-25
+
+- Add the project-level MIT `LICENSE` and include it in runtime release archives.
+- Remove deprecated trade-write wrappers, unused CLI/compatibility helpers, legacy Feishu-to-SQLite cutover tooling (`scripts/migrate_feishu_to_sqlite.py` and `admin storage/migration` subcommands), and internal development/review records.
+- Standardize Feishu receipt `bot` metadata to `"mino"` and sanitize remaining environment-specific paths, identifiers, and account aliases across code, tests, and documentation.
+
 ## 0.2.47 - 2026-12-24
 
 - Add the read-only incremental incidents interface (`./mino incidents list --since <cursor> --json` and loopback `GET /incidents`) returning redacted `mino.incidents.v1` events with fail-closed cursor validation and zero disk writes (#175).
