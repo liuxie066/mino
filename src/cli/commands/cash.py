@@ -2,20 +2,41 @@
 from __future__ import annotations
 
 import argparse
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+import json
+import sqlite3
 from typing import Any, Mapping, Optional
 
+from src.app.futu_balance_sync_service import FutuOpenApiBalanceProvider
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.operation_state_store import OperationStateStore
 from src.domain.holding_values import canonical_holding_number
 from src.domain.mmf_transit import adjustments_by_currency
 from src.models import AssetType, FUTU_PENDING_ASSET_ID
-from src.storage.sqlite.connection import parse_strict_decimal
+from src.storage.sqlite.connection import NumericDomainError, parse_strict_decimal
 
 from ..formatting import render_csv, render_table
 from ..schema import CommandSchema, ParameterSpec, SchemaRegistry
 from ..scope import add_read_account_scope_args, resolve_read_account_scope
 from . import CommandResult
+
+
+_DEGRADABLE_SQLITE_PRIMARY_CODES = frozenset({
+    sqlite3.SQLITE_PERM,
+    sqlite3.SQLITE_BUSY,
+    sqlite3.SQLITE_LOCKED,
+    sqlite3.SQLITE_IOERR,
+    sqlite3.SQLITE_CORRUPT,
+    sqlite3.SQLITE_CANTOPEN,
+    sqlite3.SQLITE_NOTADB,
+})
+
+
+def _is_degradable_sqlite_storage_error(exc: sqlite3.DatabaseError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if not isinstance(code, int):
+        return False
+    return (code & 0xFF) in _DEGRADABLE_SQLITE_PRIMARY_CODES
 
 
 def _fmt_opt_dec(value: Optional[Decimal]) -> Optional[str]:
@@ -24,45 +45,105 @@ def _fmt_opt_dec(value: Optional[Decimal]) -> Optional[str]:
     return canonical_holding_number(value)
 
 
-def _read_local_verified_mmf_transit(account_id: str) -> dict[str, Decimal]:
+def _read_local_verified_mmf_transit_evidence(
+    account_id: str,
+) -> tuple[dict[str, Decimal], Optional[str], Optional[str]]:
     """Read local confirmed MMF in-transit adjustments strictly read-only without creating DBs or hitting OpenD."""
     op_path = OperationStateStore.resolve_db_path_read_only()
     if not op_path.is_file():
-        return {}
-    evidence = FutuSyncEvidenceStore().latest(account_id) or {}
-    metadata = evidence.get("source_metadata") or {}
-    cash_write = evidence.get("cash_write") or {}
+        return {}, None, None
+    evidence_store = FutuSyncEvidenceStore()
+    try:
+        evidence = evidence_store.latest(account_id)
+        latest_cash_write = evidence_store.cash_write(account_id)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}, None, None
+    if not isinstance(evidence, Mapping):
+        return {}, None, None
+    metadata = evidence.get("source_metadata")
+    cash_write = evidence.get("cash_write")
     snapshot = evidence.get("source_snapshot_id")
-    fingerprint = metadata.get("account_fingerprint")
     if (
-        not evidence.get("success")
+        evidence.get("success") is not True
         or evidence.get("account") != account_id
-        or not snapshot
+        or not isinstance(snapshot, str)
+        or not snapshot.strip()
+        or not isinstance(metadata, Mapping)
+        or not isinstance(cash_write, Mapping)
         or cash_write.get("snapshot_id") != snapshot
         or cash_write.get("status") != "verified"
-        or not fingerprint
+        or cash_write.get("fund_assets") is None
+        or ("account" in cash_write and cash_write.get("account") != account_id)
+        or ("broker" in cash_write and cash_write.get("broker") != "富途")
     ):
-        return {}
+        return {}, None, None
+    if latest_cash_write is not None and (
+        not isinstance(latest_cash_write, Mapping)
+        or latest_cash_write.get("snapshot_id") != snapshot
+        or latest_cash_write.get("status") != "verified"
+        or ("account" in latest_cash_write and latest_cash_write.get("account") != account_id)
+        or ("broker" in latest_cash_write and latest_cash_write.get("broker") != "富途")
+    ):
+        return {}, None, None
+    fingerprint = metadata.get("account_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        return {}, None, None
+    if "source_snapshot_id" in metadata and metadata.get("source_snapshot_id") != snapshot:
+        return {}, None, None
+
+    try:
+        provider = FutuOpenApiBalanceProvider.from_account(account_id)
+    except ValueError:
+        return {}, None, None
+    if (
+        fingerprint != provider.account_fingerprint
+        or metadata.get("trd_env") != provider.trd_env
+        or (
+            "profile_fingerprint" in metadata
+            and metadata.get("profile_fingerprint") != provider.profile_fingerprint
+        )
+    ):
+        return {}, None, None
+
     try:
         store = OperationStateStore(db_path=op_path, read_only=True)
-        transfers = store.read_mmf_transfers(
+        has_stale_active, superseded_receipt_ids = store.classify_mmf_transfer_snapshots(
             account=account_id,
-            broker_account=str(fingerprint),
-            balance_snapshot_id=str(snapshot),
+            broker_account=fingerprint,
+            balance_snapshot_id=snapshot,
         )
-        reconciled = store.read_mmf_reconciled_totals(
+        if has_stale_active:
+            return {}, None, None
+        transfers = [
+            item
+            for item in store.read_mmf_transfers(
+                account=account_id,
+                broker_account=fingerprint,
+                balance_snapshot_id=snapshot,
+            )
+            if item.receipt_id not in superseded_receipt_ids
+        ]
+        by_ccy = adjustments_by_currency(
+            transfers,
             account=account_id,
-            broker_account=str(fingerprint),
-            balance_snapshot_id=str(snapshot),
+            broker_account=fingerprint,
+            balance_snapshot_id=snapshot,
         )
-        by_ccy = adjustments_by_currency(transfers, reconciled)
-        return {
-            str(ccy).upper(): parse_strict_decimal(adj.in_transit, field_name="in_transit")
-            for ccy, adj in by_ccy.items()
-            if adj.in_transit != 0
+        result = {
+            str(ccy).upper(): parse_strict_decimal(amt, field_name="in_transit")
+            for ccy, amt in by_ccy.items()
+            if amt != 0
         }
-    except Exception:
-        return {}
+    except sqlite3.DatabaseError as exc:
+        if not _is_degradable_sqlite_storage_error(exc):
+            raise
+        return {}, None, None
+    except (OSError, ValueError, InvalidOperation, NumericDomainError):
+        return {}, None, None
+
+    observed_at = cash_write.get("observed_at_utc") or metadata.get("observed_at_utc")
+    observed_str = str(observed_at) if observed_at else None
+    return result, snapshot, observed_str
 
 
 def _render_cash_balance_table(envelope: Mapping[str, Any]) -> str:
@@ -131,8 +212,12 @@ def _cmd_cash_balance(args: argparse.Namespace, service: Any) -> CommandResult:
             buckets[key] = bucket
         return bucket
 
+    mmf_transit_rows: list[dict[str, Any]] = []
+    mmf_totals_raw: dict[str, Decimal] = {}
+
     for account_id in scope.accounts:
         res = manual_svc.list_account_holdings(account_id, include_zero=False)
+        has_account_level_futu_pending = False
         for row in res.get("holdings") or []:
             asset_type = str(row.get("asset_type") or "").strip().lower()
             asset_id = str(row.get("asset_id") or "").strip().upper()
@@ -147,6 +232,10 @@ def _cmd_cash_balance(args: argparse.Namespace, service: Any) -> CommandResult:
 
             broker = str(row.get("broker") or "")
             ccy = str(row.get("currency") or "").strip().upper()
+            if kind == "pending" and broker.strip() == "富途":
+                pending_qty = parse_strict_decimal(row["quantity"], field_name="quantity")
+                if pending_qty != 0:
+                    has_account_level_futu_pending = True
             if broker_filter is not None and broker.strip() != broker_filter:
                 continue
             if currency_filter is not None and ccy != currency_filter:
@@ -163,17 +252,49 @@ def _cmd_cash_balance(args: argparse.Namespace, service: Any) -> CommandResult:
             if obs and (bucket["observed_at"] is None or str(obs) > str(bucket["observed_at"])):
                 bucket["observed_at"] = str(obs)
 
-        # Include verified local MMF in-transit records (strictly read-only, never hits network)
-        transit_by_ccy = _read_local_verified_mmf_transit(account_id)
+        # Include verified local MMF in-transit records (strictly read-only, never hits network).
+        # Account-level CNY-FUTU-PENDING already aggregates Futu pending assets, so never add
+        # per-transfer MMF transit on top of it in the pending bucket; always report it separately.
+        if broker_filter is None or broker_filter == "富途":
+            transit_by_ccy, transit_snapshot_id, transit_observed_at = (
+                _read_local_verified_mmf_transit_evidence(account_id)
+            )
+        else:
+            transit_by_ccy, transit_snapshot_id, transit_observed_at = {}, None, None
         for ccy, transit_amt in sorted(transit_by_ccy.items()):
             if broker_filter is not None and broker_filter != "富途":
                 continue
             if currency_filter is not None and ccy != currency_filter:
                 continue
-            bucket = _ensure_bucket(account_id, "富途", ccy)
-            bucket["pending"] = (
-                transit_amt if bucket["pending"] is None else (bucket["pending"] + transit_amt)
+            included_in_pending = not has_account_level_futu_pending
+            mmf_transit_rows.append({
+                "account_id": account_id,
+                "broker": "富途",
+                "currency": ccy,
+                "in_transit": _fmt_opt_dec(transit_amt),
+                "snapshot_id": transit_snapshot_id,
+                "observed_at": transit_observed_at,
+                "included_in_pending": included_in_pending,
+            })
+            mmf_totals_raw[ccy] = (
+                transit_amt if ccy not in mmf_totals_raw else (mmf_totals_raw[ccy] + transit_amt)
             )
+            if included_in_pending:
+                bucket = _ensure_bucket(account_id, "富途", ccy)
+                bucket["pending"] = (
+                    transit_amt if bucket["pending"] is None else (bucket["pending"] + transit_amt)
+                )
+                if transit_observed_at and (
+                    bucket["observed_at"] is None
+                    or str(transit_observed_at) > str(bucket["observed_at"])
+                ):
+                    bucket["observed_at"] = str(transit_observed_at)
+
+    mmf_transit_rows.sort(key=lambda item: (item["account_id"], item["broker"], item["currency"]))
+    mmf_transit_totals_by_currency = {
+        ccy: _fmt_opt_dec(val)
+        for ccy, val in sorted(mmf_totals_raw.items())
+    }
 
     balances: list[dict[str, Any]] = []
     totals_raw: dict[str, dict[str, Optional[Decimal]]] = {}
@@ -209,6 +330,8 @@ def _cmd_cash_balance(args: argparse.Namespace, service: Any) -> CommandResult:
             "count": len(balances),
             "balances": balances,
             "totals_by_currency": totals_by_currency,
+            "mmf_transit": mmf_transit_rows,
+            "mmf_transit_totals_by_currency": mmf_transit_totals_by_currency,
             "buying_power_note": (
                 "Cash, MMF, and pending buckets are reported separately from recorded holdings; "
                 "totals do not represent broker buying power."

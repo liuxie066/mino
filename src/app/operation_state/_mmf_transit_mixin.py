@@ -92,6 +92,47 @@ class MmfTransitMixin:
             for row in rows
         ]
 
+    def classify_mmf_transfer_snapshots(
+        self, *, account: str, broker_account: str, balance_snapshot_id: str,
+    ) -> tuple[bool, set[str]]:
+        """Inspect latest observation per receipt_id for (account, broker_account).
+
+        Returns (has_stale_active, superseded_receipt_ids):
+        - has_stale_active: True if any unclosed, non-cancelled receipt's latest
+          observation belongs to a different snapshot than balance_snapshot_id.
+        - superseded_receipt_ids: receipt_ids whose latest observation belongs to
+          another snapshot (e.g. settled or cancelled on a newer snapshot), so
+          historical rows from balance_snapshot_id are never resurrected.
+        """
+        with self._connect() as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(futu_mmf_transfer_observations)")}
+            if not columns:
+                return False, set()
+            cancelled = "o.cancelled" if "cancelled" in columns else "0 AS cancelled"
+            rows = conn.execute(
+                f"""
+                SELECT o.receipt_id, o.balance_snapshot_id, o.amount, o.target_credit, {cancelled}
+                FROM futu_mmf_transfer_observations o
+                WHERE o.account = ? AND o.broker_account = ?
+                  AND o.rowid = (
+                      SELECT MAX(p.rowid) FROM futu_mmf_transfer_observations p
+                      WHERE p.account = o.account
+                        AND p.broker_account = o.broker_account
+                        AND p.receipt_id = o.receipt_id
+                  )
+                """,
+                (account, broker_account),
+            ).fetchall()
+        has_stale_active = False
+        superseded: set[str] = set()
+        for row in rows:
+            if row["balance_snapshot_id"] == balance_snapshot_id:
+                continue
+            superseded.add(str(row["receipt_id"]))
+            if not row["cancelled"] and Decimal(row["target_credit"]) < Decimal(row["amount"]):
+                has_stale_active = True
+        return has_stale_active, superseded
+
     def reconcile_mmf_transfer(self, transfer, flows, *, confirm=False) -> Decimal:
         """Attribute broker flow IDs once and report the balance-supported amount."""
         from src.domain.mmf_transit import reconciled_amount

@@ -203,22 +203,29 @@ artifact，不会触发 OpenD 刷新、飞书写入或重新计算；它使用�
 `mino admin audit futu mmf-reconcile` 按清算日读取 OpenD 基金申购、赎回流水。
 预览查看候选流水，再用 `--flow-id` 明确选择归属于该凭证的记录并加上
 `--confirm`。已核销金额同时受已入账金额约束。外部出入金仍通过
-Cash Flow 管理。OpenD 的账户级在途汇总仅用于诊断。
+Cash Flow 管理。
 
-有已扣未到账的逐笔确认金额时，带估值的 holdings 每账户汇总显示一行
-「货基互转在途」。正式 NAV 用同一份余额快照及调整，飞书持仓无需新增行。
-款项进入目标余额后，估值停止加回，OpenD 流水匹配后关闭对账。
-启用共享目录的富途账户，历史 NAV 使用已封存的估值证据回放。
-缺少对应日期的证据时，历史重建会拒绝，以免漏掉当时的在途金额。
+账户级在途资产与逐笔货基互转属于两类不同数据：OpenD 的账户级 `pending_asset`
+并非仅用于诊断，而是在 `mino admin audit futu sync --write --confirm` 成功后自动同步为独立持仓
+`CNY-FUTU-PENDING`（富途在途资产，`asset_type=other`、归类另类资产；不计入现金或
+货基小计，但计入总资产、估值持仓、日报和正式 NAV 的 `pending_asset_value_cny`，
+历史兼容 `stock_value` 列继续表示含在途在内的全部非现金资产且不重复加总，详见
+[`docs/valuation.md`](docs/valuation.md#futu-pending-assets)）。它代表账户级在途汇总，
+不等同于单笔赎回或可用现金。旧的共享文件逐笔货基互转调整（`CNY-MMF-TRANSIT`）已不再
+注入持仓估值或正式 NAV，也不会叠加在 `CNY-FUTU-PENDING` 之上。`mino cash balance`
+只读查询时会区分账户级 `CNY-FUTU-PENDING` 与本地已确认的逐笔货基互转在途
+（按账户、券商及币种汇总的已确认货基互转在途 `mmf_transit` /
+`mmf_transit_totals_by_currency` 可通过 `--json` 查看）；
+当账户已存在非零 `CNY-FUTU-PENDING` 时，不会把逐笔货基互转重复累加进 `pending`。
 
-同机部署时，PM 和 OM 将 `FUTU_MMF_FUNDING_DIR` 配置为相同的绝对路径。
-该目录由两个服务的运行用户访问。PM 是唯一写入方。确认凭证或入账状态后，
-使用 `mino admin audit futu mmf-publish --account <账户>` 预览，加 `--confirm`
-原子发布到 `<目录>/<账户>.json` 并读回核对。确认凭证时，旧文件会先标记待核实。两边独立读取该文件。
-配置后，文件缺失或快照不匹配会使相关资金结果待核实。
-有活动互转时，早间任务的新同步快照需要重新确认。按新快照确认并发布后，
-使用 `scripts/mino_scheduled_job.sh morning-resume` 续跑 NAV。
-此入口保留刚确认的快照，仍通过正式 NAV 的快照门禁。
+如需将手工确认的逐笔货基互转证据共享给其他消费方（如同机 OM），可将
+`FUTU_MMF_FUNDING_DIR` 配置为相同的绝对路径；PM/Mino 为唯一写入方。确认凭证或入账
+状态后，使用 `mino admin audit futu mmf-publish --account <账户>` 预览，加 `--confirm`
+原子发布到 `<目录>/<账户>.json` 并读回核对；录入新凭证时会先将旧文件标记为 `unverified`。
+其他消费方读取该文件时若缺失或快照不匹配会判定待核实，但 Mino 自身持仓估值与正式 NAV
+以 `CNY-FUTU-PENDING` 为准，不再叠加或受该共享文件阻断。需基于已核验的早间同步快照续跑
+NAV 时，可使用 `scripts/mino_scheduled_job.sh morning-resume`，它直接执行 `daily-job`
+并保留正式 NAV 的快照门禁。
 
 `mino admin audit futu sync` 真实写入完成后会通过配置的飞书应用（`receipt.bot="mino"`）发送成功或失败回执；
 dry-run 不发消息。回执、Agent 对话和全部 Base 读写都使用
@@ -228,8 +235,11 @@ dry-run 不发消息。回执、Agent 对话和全部 Base 读写都使用
 `feishu.conversation.*` / `feishu.receipt.*` / `OM_FEISHU_BOT_*` 只用于迁移识别，生产 secure
 mode 不接受明文 Secret。通知失败会记录在返回值的 `receipt` 字段，不会覆盖
 已经完成的 holdings 同步结果。富途分币种现金 `cn_cash/us_cash/hk_cash` 用带来源的 FX
-折算后写回富途名下的 `CNY-CASH`。货币基金用 `fund_assets` 更新独立的 `CNY-MMF`。
-两条记录分别回读，按各自金额计入 NAV。富途外部出入金和净值份额仍由 Cash Flow 流程
+折算后写回富途名下的 `CNY-CASH`，货币基金用 `fund_assets` 更新独立的 `CNY-MMF`，
+账户级在途资产 `pending_asset`（CNH 口径按 1:1 记为 CNY）更新独立的
+`CNY-FUTU-PENDING`（`asset_type=other`）。三条记录分别回读核验，并检查同一快照下的
+券商分解恒等式 `cash + fund_assets + market_val + pending_asset ≈ total_assets`
+（容差 RMB 0.03），按各自口径计入总资产与 NAV。富途外部出入金和净值份额仍由 Cash Flow 流程
 核验。
 
 `nav.accounts` 是每日结算及业务影子对账的共享账户范围，**必须显式配置为非空账户列表**（不再隐式假设旧默认账户，未配置时 fail closed 且不扩大到全部账户）。`futu.profiles` 仅控制需要同步的富途账户范围，与 `nav.accounts` 分离配置；纯手工账户可仅配置 `nav.accounts` 而保留 `futu.profiles: {}`。
