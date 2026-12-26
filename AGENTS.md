@@ -4,7 +4,7 @@
 
 Mino 投资组合管理工具，以唯一 `mino` CLI + 本地 HTTP 服务完成多账户日净值、
 持仓/现金流管理、仓位分析和可审计快照，生成本地日报。产品范围见
-[产品约束](docs/product.md)，完整文档地图见 [文档索引](docs/INDEX.md)。
+[产品约束](docs/product.md)，完整文档地图见 [文档索引](docs/INDEX.md)，Mino Web 的唯一设计依据见 [DESIGN.md](DESIGN.md)。
 
 | 位置 | 职责 |
 |---|---|

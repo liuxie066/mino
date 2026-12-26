@@ -536,9 +536,9 @@ def test_p1a_overview_and_broker_holdings_chrome(tmp_path, monkeypatch):
         assert await evaluate("!document.querySelector('#holdings-table th[data-col=broker]')") is True
 
         broker_headers = await evaluate("[...document.querySelectorAll('#holdings-table tbody tr.group-broker')].map(r=>r.textContent)")
-        assert broker_headers[0].startswith('中金财富 · 3 项') and '¥650.00' in broker_headers[0]
-        assert broker_headers[1].startswith('富途 · 3 项') and '¥400.00' in broker_headers[1]
-        assert broker_headers[2].startswith('招商证券 · 1 项') and '含未估值资产' in broker_headers[2]
+        assert broker_headers[0].startswith('中金财富 · 3\u00a0项') and '¥650.00' in broker_headers[0]
+        assert broker_headers[1].startswith('富途 · 3\u00a0项') and '¥400.00' in broker_headers[1]
+        assert broker_headers[2].startswith('招商证券 · 1\u00a0项') and '含未估值资产' in broker_headers[2]
         assert await evaluate("document.querySelectorAll('#holdings-table tbody tr.group-total').length") == 3
 
         # Search by broker name works
@@ -616,8 +616,8 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         assert await evaluate("!document.getElementById('cash-nav-blocker').hidden && document.getElementById('cash-nav-blocker').textContent.includes('暂停')")
 
         pending_text = await evaluate("document.getElementById('cash-pending').textContent")
-        assert '中金财富 · 2026-07-26 · 入金 · 100.00 CNY · 第一笔' in pending_text
-        assert '中金财富 · 2026-07-26 · 入金 · 200.00 CNY · 第二笔' in pending_text
+        assert '中金财富 · 2026-07-26 · 入金 · 100.00\u00a0CNY · 第一笔' in pending_text
+        assert '中金财富 · 2026-07-26 · 入金 · 200.00\u00a0CNY · 第二笔' in pending_text
 
         # 1. Confirm 第一笔 with apply_delta (auto-preview!) -> 已调余额
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
@@ -813,15 +813,18 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
                 sidebarW: Math.round(sb.width),
                 brandCenterY: brand.top + brand.height / 2,
                 h1CenterY: h1.top + h1.height / 2,
-                leftEdges: [brandIcon, ...navLefts, userRect.left],
+                brandIcon,
+                navLefts,
+                userLeft: userRect.left,
                 acctBg: acctStyle.backgroundColor,
                 acctBorder: acctStyle.borderTopWidth,
                 gearRightOfUser: gearRect.left > userRect.right,
             };
         })()""")
         assert rail['sidebarW'] == 224, rail
-        assert abs(rail['brandCenterY'] - rail['h1CenterY']) <= 1.0, rail
-        assert max(rail['leftEdges']) - min(rail['leftEdges']) <= 1.5, rail
+        assert abs(rail['brandCenterY'] - 50) <= 1.0 and abs(rail['h1CenterY'] - 50) <= 1.0, rail
+        assert abs(rail['brandIcon'] - rail['userLeft']) <= 1.0, rail
+        assert all(1.0 <= (rail['brandIcon'] - x) <= 3.0 for x in rail['navLefts']), rail
         assert rail['acctBg'] == 'rgba(0, 0, 0, 0)' and rail['acctBorder'] == '0px' and rail['gearRightOfUser'], rail
 
         # 1b. 8 KPI equal-height 4+4, hero 28px > adjacent 22px, 8th strictly 'CAGR'
@@ -1625,10 +1628,12 @@ def test_custom_nav_chrome_ranges_and_stale_results(tmp_path):
             await applied('2026-12-17', '2026-12-17')
             assert await evaluate("document.getElementById('nav-chart').childElementCount") == 0
             assert await evaluate("document.getElementById('chart-note').textContent.includes('暂无净值记录')")
+            assert await evaluate("getComputedStyle(document.querySelector('#chart-note > span')).textWrap") == 'balance'
             await click('自定义')
             await apply('2025-12-31', '2025-12-31')
             await applied('2025-12-31', '2025-12-31')
             assert await evaluate("document.getElementById('chart-note').textContent.includes('切换')")
+            assert await evaluate("getComputedStyle(document.querySelector('#chart-note > span')).textWrap") == 'balance'
             await evaluate("document.querySelector('#chart-metrics button:first-child').click()")
             await wait("document.querySelectorAll('#nav-chart .chart-hit').length === 1")
             assert await evaluate("document.getElementById('chart-readout').textContent.includes('2025-12-31')")
@@ -1873,10 +1878,10 @@ def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
             };
         })()""")
         assert p_rows['cashChanged']['stale'] is False and p_rows['cashChanged']['mv'] == '150,000.00', p_rows
-        assert p_rows['cashChanged']['price'] == '1.00 CNY' and p_rows['cashChanged']['priceTitle'] == '', p_rows
+        assert p_rows['cashChanged']['price'] == '1.00\u00a0CNY' and p_rows['cashChanged']['priceTitle'] == '', p_rows
         assert p_rows['cashChanged']['wt'] == '—' and 'T+1' not in p_rows['cashChanged']['wtTitle'] and '定稿总资产' in p_rows['cashChanged']['wtTitle'] and '下次定稿后更新' in p_rows['cashChanged']['wtTitle'], p_rows
         assert p_rows['mmfAdded']['stale'] is False and p_rows['mmfAdded']['mv'] == '50,000.00', p_rows
-        assert p_rows['mmfAdded']['price'] == '1.00 CNY' and p_rows['mmfAdded']['wt'] == '—' and 'T+1' not in p_rows['mmfAdded']['wtTitle'] and '定稿总资产' in p_rows['mmfAdded']['wtTitle'], p_rows
+        assert p_rows['mmfAdded']['price'] == '1.00\u00a0CNY' and p_rows['mmfAdded']['wt'] == '—' and 'T+1' not in p_rows['mmfAdded']['wtTitle'] and '定稿总资产' in p_rows['mmfAdded']['wtTitle'], p_rows
         assert p_rows['futuUnchanged']['stale'] is False and p_rows['futuUnchanged']['mv'] == '200,000.00' and p_rows['futuUnchanged']['wt'] == '20.00%' and p_rows['futuUnchanged']['wtTitle'] == '', p_rows
         assert any('中金财富' in g and '¥200,000.00' in g and '%' not in g for g in p_rows['groups']), p_rows
         assert any('富途' in g and '¥200,000.00' in g and '20.00%' in g for g in p_rows['groups']), p_rows
@@ -1886,7 +1891,7 @@ def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
         await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r => r.textContent.includes('人民币货基')).querySelector('.row-title-btn').click()")
         await wait("document.getElementById('asset-detail-dialog').open")
         detail = await evaluate("document.getElementById('asset-detail-body').textContent")
-        assert '¥50,000.00' in detail and '1.00 CNY' in detail, detail
+        assert '¥50,000.00' in detail and '1.00\u00a0CNY' in detail, detail
         await evaluate("document.querySelector('[data-close=asset-detail-dialog]').click()")
 
         # 2. Merged view CASH+MMF sums valid members (150k + 50k + 200k = 400k), no 待估值, weight — (never partial 20.00%)
@@ -1936,7 +1941,7 @@ def test_cny_cash_mmf_live_balance_display_chrome(tmp_path, monkeypatch):
                 notice: document.getElementById('holdings-update').textContent,
             };
         })()""")
-        assert sec['cnyCash'] == {'stale': False, 'mv': '2,000.00', 'price': '1.00 CNY'}, sec
+        assert sec['cnyCash'] == {'stale': False, 'mv': '2,000.00', 'price': '1.00\u00a0CNY'}, sec
         for key in ('usdCash', 'stock', 'fund', 'opt', 'pending'):
             assert sec[key] == {'stale': True, 'mv': '—', 'price': '—'}, (key, sec)
         assert '待估值' in sec['notice'], sec
@@ -2822,6 +2827,7 @@ def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
         await click_el('#investment-account-trigger')
         await wait("!document.getElementById('investment-account-listbox').hidden")
         acct_dd = await evaluate("""(() => {
+            const wc = document.querySelector('.workspace-container').getBoundingClientRect();
             const trig = document.getElementById('investment-account-trigger');
             const menu = document.getElementById('investment-account-listbox');
             const tr = trig.getBoundingClientRect();
@@ -2830,7 +2836,7 @@ def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
             return {
                 trigW: Math.round(tr.width),
                 belowTrigger: mr.top >= tr.bottom + 4,
-                rightAligned: Math.abs(mr.right - tr.right) <= 2,
+                rightAligned: Math.abs(mr.right - wc.right) <= 2 && Math.abs((tr.right - 8) - wc.right) <= 2,
                 weights: [...new Set(opts.map(o => getComputedStyle(o).fontWeight))],
                 pointerRing: getComputedStyle(trig).boxShadow,
             };
@@ -2874,7 +2880,7 @@ def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
                 activeIsTitle: document.activeElement === document.getElementById('asset-detail-title'),
                 closeShadow: getComputedStyle(closeBtn).boxShadow,
                 closeTip: closeBtn.dataset.tip || '',
-                hasCostCcy: bodyTxt.includes('1,339.9638 CNY'),
+                hasCostCcy: bodyTxt.includes('1,339.9638\u00a0CNY'),
                 hasSource: bodyTxt.includes('手工台账导入') && !bodyTxt.includes('历史导入'),
             };
         })()""")
@@ -2974,3 +2980,779 @@ def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
         await evaluate("window.fetch = window.__origFetch174")
 
     harness.run_chrome_flow(tmp_path / 'chrome-174', flow)
+
+
+def test_design_md_and_agents_reference():
+    import hashlib
+
+    design_path = ROOT / 'DESIGN.md'
+    assert design_path.is_file(), 'DESIGN.md must exist at repository root'
+    digest = hashlib.sha256(design_path.read_bytes()).hexdigest()
+    assert digest == '6241e376ce66235f5b736ee0d45ac1dd6851316b049a3d0a8484bbe40e4f5959', digest
+    agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
+    assert '[DESIGN.md](DESIGN.md)' in agents_text and 'Mino Web' in agents_text
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
+    """Verify typography rules (NBSP, text-autospace, text-wrap: balance) and spacing audit M1-M8, S1-S7 & 7 baselines."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_audit_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        with sqlite3.connect(settings.operation_state_db_path) as oc:
+            oc.execute('DELETE FROM futu_refresh_inbox')
+            oc.commit()
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute("DELETE FROM holdings WHERE account='acct_primary'")
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_primary'")
+            db.execute("DELETE FROM cash_flow WHERE account='acct_primary'")
+            for rid, broker, aid, name, atype, qty, ccy, avg, src, aclass in (
+                ('sa-h1', '平安证券', '600519.SH', '贵州茅台', 'a_stock', '1300', 'CNY', '1339.9638', 'manual', '中国资产'),
+                ('sa-h2', '中金财富', '600519.SH', '贵州茅台', 'a_stock', '200', 'CNY', '1450.50', 'manual', '中国资产'),
+                ('sa-h3', '富途', 'AAPL.US', 'Apple Inc.', 'us_stock', '100', 'USD', '185.25', 'futu_sync', '美国资产'),
+            ):
+                db.execute(
+                    "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,avg_cost,data_source,row_version,asset_class,created_at_utc,updated_at_utc) VALUES (?,'acct_primary',?,?,?,?,?,?,?, ?,1,?,'2026-12-18T00:00:00Z','2026-12-18T00:00:00Z')",
+                    (rid, broker, aid, name, atype, qty, ccy, avg, src, aclass),
+                )
+            for rid, day, aid, name, broker, qty, ccy, price, mv in (
+                ('sa-s1', '2026-12-18', '600519.SH', '贵州茅台', '平安证券', '1300', 'CNY', '1535.84', '1996592.00'),
+                ('sa-s2', '2026-12-18', '600519.SH', '贵州茅台', '中金财富', '200', 'CNY', '1535.84', '307168.00'),
+                ('sa-s3', '2026-12-18', 'AAPL.US', 'Apple Inc.', '富途', '100', 'USD', '240.00', '174000.00'),
+                ('sa-s4', '2026-12-16', '600519.SH', '贵州茅台', '平安证券', '1300', 'CNY', '1520.00', '1976000.00'),
+            ):
+                db.execute(
+                    "INSERT INTO holdings_snapshot(record_id,as_of,account,asset_id,asset_name,broker,quantity,currency,price,cny_price,market_value_cny,dedup_key,created_at_utc) VALUES (?,?,'acct_primary',?,?,?,?,?,?,?, ?,?,'2026-12-18T08:00:00Z')",
+                    (rid, day, aid, name, broker, qty, ccy, price, price, mv, rid),
+                )
+            for rid, dt, amt, ccy, fx, cny_amt, broker, ftype, remark in (
+                ('sa-cf1', '2026-12-18', '50000.00', 'CNY', '1.0000', '50000.00', '平安证券', 'DEPOSIT', '平安入金'),
+                ('sa-cf2', '2026-11-10', '-20000.00', 'CNY', '1.0000', '-20000.00', '平安证券', 'WITHDRAW', '平安出金'),
+            ):
+                db.execute(
+                    "INSERT INTO cash_flow(record_id,account,flow_date,amount,currency,exchange_rate,cny_amount,broker,flow_type,remark,created_at_utc,updated_at_utc) VALUES (?,'acct_primary',?,?,?,?,?,?,?,?,'2026-12-18T00:00:00Z','2026-12-18T00:00:00Z')",
+                    (rid, dt, amt, ccy, fx, cny_amt, broker, ftype, remark),
+                )
+            db.commit()
+        q_file = settings.data_dir / 'quality' / 'status.v1.json'
+        q_payload = json.loads(q_file.read_text(encoding='utf-8'))
+        q_payload['datasets'][0]['status'] = 'degraded'
+        q_file.write_text(json.dumps(q_payload), encoding='utf-8')
+        with sqlite3.connect(settings.effects_db_path) as edb:
+            edb.execute('''CREATE TABLE cash_flow_effects(
+                record_id TEXT, effect_id TEXT, account TEXT, effect_kind TEXT,
+                state TEXT, mode TEXT, version INTEGER, target_source TEXT,
+                source_json TEXT, before_json TEXT, targets_json TEXT,
+                confirmation_json TEXT, last_error TEXT, updated_at TEXT)''')
+            edb.executemany('INSERT INTO cash_flow_effects VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [
+                ('sa-del', 'sa-eff-del-1', 'acct_primary', 'cash_flow', 'superseded', 'apply', 1, None,
+                 json.dumps({'account': 'acct_primary', 'broker': '平安证券', 'currency': 'CNY', 'flow_date': '2026-10-08', 'signed_amount': '35000.00', 'remark': '已删流水'}),
+                 None, None, '{}', None, '2026-12-18T08:00:00'),
+                ('sa-del', 'sa-eff-del-2', 'acct_primary', 'cash_flow', 'pending', 'record_only', 2, None,
+                 json.dumps({'account': 'acct_primary', 'broker': '平安证券', 'currency': 'CNY', 'flow_date': '2026-10-08', 'signed_amount': '0.00', 'deleted': True, 'remark': '已删流水'}),
+                 None, None, '{}', None, '2026-12-18T08:05:00'),
+                ('sa-cf1', 'sa-eff-1', 'acct_primary', 'cash_flow', 'pending', 'apply', 1, None,
+                 json.dumps({'account': 'acct_primary', 'broker': '平安证券', 'currency': 'CNY', 'flow_date': '2026-12-18', 'signed_amount': '50000.00', 'remark': '平安入金'}),
+                 None, None, '{}', None, '2026-12-18T08:10:00'),
+            ])
+            edb.commit()
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_audit_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
+        await wait("document.querySelectorAll('#kpi-grid .kpi').length === 8 && !document.getElementById('quality-banner').hidden && !document.getElementById('overview-nav-blocker').hidden")
+
+        # Typography + Desktop Overview M3, M5, S1, S2, S4 + Baselines #1, #2
+        ov = await evaluate("""(() => {
+            const rect = sel => document.querySelector(sel).getBoundingClientRect();
+            const wc = rect('.workspace-container');
+            const chev = rect('#investment-account-trigger svg');
+            const qb = rect('#quality-banner');
+            const qba = rect('#quality-banner-detail');
+            const nb = rect('#overview-nav-blocker');
+            const kpi = rect('#kpi-grid');
+            const brand = rect('.sidebar .brand-inline');
+            const h1 = rect('#workspace-title');
+            const sidebar = rect('.sidebar');
+            const userLbl = rect('#current-username');
+            const gearSvg = rect('#account-menu-btn svg');
+            const linkBtn = rect('#alloc-go-holdings');
+            const allocCard = document.getElementById('holdings-allocation').closest('.alloc-card').getBoundingClientRect();
+            return {
+                overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                textAutospace: getComputedStyle(document.body).textAutospace,
+                h1Wrap: getComputedStyle(document.getElementById('workspace-title')).textWrap,
+                brandCenterY: brand.top + brand.height / 2,
+                h1CenterY: h1.top + h1.height / 2,
+                userLeft: userLbl.left,
+                gearRightGap: sidebar.right - gearSvg.right,
+                acctChevInset: Math.abs(wc.right - chev.right),
+                alertActionRightGap: qb.right - qba.right,
+                dualAlertGap: Math.round(nb.top - qb.bottom),
+                blockerToKpiGap: Math.round(kpi.top - nb.bottom),
+                allocLinkRightInset: Math.round(allocCard.right - linkBtn.right),
+                blockerHasNbsp: document.getElementById('overview-nav-blocker-text').textContent.includes('\u00a0'),
+            };
+        })()""")
+        assert ov['overflowX'] == 0, ov
+        assert ov['textAutospace'] == 'normal' and ov['h1Wrap'] == 'balance', ov
+        assert abs(ov['brandCenterY'] - 50) <= 1.0 and abs(ov['h1CenterY'] - 50) <= 1.0, ov
+        assert abs(ov['userLeft'] - ov['gearRightGap']) <= 1.5, ov
+        assert ov['acctChevInset'] <= 1.5, ov
+        assert ov['alertActionRightGap'] <= 9.0, ov
+        assert ov['dualAlertGap'] == 8 and ov['blockerToKpiGap'] == 20, ov
+        assert ov['allocLinkRightInset'] <= 20 and ov['blockerHasNbsp'], ov
+
+        # F1: Triple alert stack (quality -> refresh -> nav-blocker) stays 8px / 8px / 20px on desktop
+        triple_desk = await evaluate("""(() => {
+            const rn = document.getElementById('refresh-notice');
+            rn.textContent = '富途最近刷新未完成，系统将自动重试。';
+            rn.hidden = false;
+            const qb = document.getElementById('quality-banner').getBoundingClientRect();
+            const rr = rn.getBoundingClientRect();
+            const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+            const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
+            const out = {
+                qbToRn: Math.round(rr.top - qb.bottom),
+                rnToNb: Math.round(nb.top - rr.bottom),
+                nbToKpi: Math.round(kpi.top - nb.bottom),
+            };
+            rn.hidden = true;
+            rn.textContent = '';
+            return out;
+        })()""")
+        assert triple_desk == {'qbToRn': 8, 'rnToNb': 8, 'nbToKpi': 20}, triple_desk
+
+        # M1 + S5: Asset Detail Drawer close alignment & multi-broker subheading spacing
+        await evaluate("document.querySelector('#holdings-allocation .row-title-btn').click()")
+        await wait("document.getElementById('asset-detail-dialog').open")
+        ad = await evaluate("""(() => {
+            const dlg = document.getElementById('asset-detail-dialog').getBoundingClientRect();
+            const title = document.getElementById('asset-detail-title').getBoundingClientRect();
+            const btn = document.querySelector('#asset-detail-dialog .modal-close-btn');
+            const br = btn.getBoundingClientRect();
+            const svg = btn.querySelector('svg').getBoundingClientRect();
+            const sec = document.querySelector('#asset-detail-body .detail-section-title').getBoundingClientRect();
+            const kv = document.querySelector('#asset-detail-body .kv-list').getBoundingClientRect();
+            const tbl = document.querySelector('#asset-detail-body .drawer-table-wrap').getBoundingClientRect();
+            return {
+                titleLeft: Math.round(title.left - dlg.left),
+                closeSvgRight: Math.round(dlg.right - svg.right),
+                btnW: Math.round(br.width),
+                btnH: Math.round(br.height),
+                secAbove: Math.round(sec.top - kv.bottom),
+                secBelow: Math.round(tbl.top - sec.bottom),
+            };
+        })()""")
+        assert abs(ad['titleLeft'] - ad['closeSvgRight']) <= 2 and ad['btnW'] == 36 and ad['btnH'] == 36, ad
+        assert ad['secAbove'] >= 20 and ad['secBelow'] <= 10, ad
+        await evaluate("document.getElementById('asset-detail-dialog').close()")
+
+        # S3: History drawer .date-link-btn aligns with header & plain date
+        await evaluate("document.getElementById('history-btn').click()")
+        await wait("document.getElementById('history-dialog').open")
+        hd = await evaluate("""(() => {
+            const rLeft = el => { const r = document.createRange(); r.selectNodeContents(el); return Math.round(r.getBoundingClientRect().left); };
+            const th0 = document.querySelector('#history-table thead th:first-child');
+            const btn0 = document.querySelector('#history-table tbody .date-link-btn');
+            const plain = [...document.querySelectorAll('#history-table tbody td:first-child')].find(td => !td.querySelector('button'));
+            return { th: rLeft(th0), btn: rLeft(btn0), plain: rLeft(plain) };
+        })()""")
+        assert hd['th'] == hd['btn'] == hd['plain'], hd
+        await evaluate("document.getElementById('history-dialog').close()")
+
+        # M4, M6, S6, S7 + M1 single-line drawer: Holdings view
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length > 0")
+        hl = await evaluate("""(() => {
+            const card = document.getElementById('holdings-table-card').getBoundingClientRect();
+            const th0 = document.querySelector('#holdings-table thead th:first-child');
+            const thLast = document.querySelector('#holdings-table thead th:last-child');
+            const grps = document.querySelectorAll('#holdings-table tr.group-total td');
+            const delBtn = document.querySelector('#holdings-table .row-icon-btn.is-danger');
+            const delSvg = delBtn.querySelector('svg').getBoundingClientRect();
+            const search = document.querySelector('.toolbar-search').getBoundingClientRect();
+            const zero = document.getElementById('holding-zero-wrap').getBoundingClientRect();
+            const addBtn = document.getElementById('holding-add-btn').getBoundingClientRect();
+            const priceText = document.querySelector('#holdings-table tbody td[data-col=price]').textContent;
+            return {
+                overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                th0PadL: getComputedStyle(th0).paddingLeft,
+                thLastPadR: getComputedStyle(thLast).paddingRight,
+                grpPadL: getComputedStyle(grps[0]).paddingLeft,
+                grp2PadTop: getComputedStyle(grps[1]).paddingTop,
+                grp2PadBot: getComputedStyle(grps[1]).paddingBottom,
+                delBtnW: Math.round(delBtn.getBoundingClientRect().width),
+                delBtnH: Math.round(delBtn.getBoundingClientRect().height),
+                delSvgRight: Math.round(card.right - delSvg.right),
+                searchToZero: Math.round(zero.left - search.right),
+                zeroToAdd: Math.round(addBtn.left - zero.right),
+                priceText,
+            };
+        })()""")
+        assert hl['overflowX'] == 0 and hl['th0PadL'] == '24px' and hl['thLastPadR'] == '24px' and hl['grpPadL'] == '24px', hl
+        assert hl['grp2PadTop'] == '10px' and hl['grp2PadBot'] == '6px', hl
+        assert hl['delBtnW'] == 32 and hl['delBtnH'] == 32 and abs(hl['delSvgRight'] - 24) <= 2, hl
+        assert hl['searchToZero'] <= 16 and hl['zeroToAdd'] >= 100, hl
+        assert hl['priceText'] == '1,535.84\u00a0CNY', hl
+
+        # F3: Live merged multi-broker asset detail displays real avg_cost with NBSP (1,339.9638\u00a0CNY)
+        await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=merged]').click()")
+        await wait("[...document.querySelectorAll('#holdings-table tbody .row-title-btn')].some(b => b.textContent.includes('贵州茅台'))")
+        await evaluate("[...document.querySelectorAll('#holdings-table tbody .row-title-btn')].find(b => b.textContent.includes('贵州茅台')).click()")
+        await wait("document.getElementById('asset-detail-dialog').open && document.querySelectorAll('#asset-detail-body tbody td:nth-child(3)').length >= 2")
+        detail_costs = await evaluate("[...document.querySelectorAll('#asset-detail-body tbody td:nth-child(3)')].map(td => td.textContent)")
+        assert any('1,339.9638\u00a0CNY' in t for t in detail_costs) and all(' CNY' not in t for t in detail_costs), detail_costs
+        await evaluate("document.getElementById('asset-detail-dialog').close(); document.querySelector('#holdings-view-switch [data-holdings-view=broker]').click()")
+        await wait("document.querySelector('#holdings-table tbody tr.group-total') !== null")
+
+        # Single-line holding drawer M1 + triggered p[role=alert] text-wrap: balance + raw input unaffected by NBSP
+        await evaluate("document.getElementById('holding-add-btn').click()")
+        await wait("document.getElementById('holding-drawer').open")
+        await evaluate("document.getElementById('holding-form').requestSubmit()")
+        await wait("!document.getElementById('holding-drawer-notice').hidden")
+        hdr = await evaluate("""(() => {
+            const head = document.querySelector('#holding-drawer .drawer-head').getBoundingClientRect();
+            const btn = document.querySelector('#holding-drawer .modal-close-btn');
+            const br = btn.getBoundingClientRect();
+            const notice = document.getElementById('holding-drawer-notice');
+            return {
+                headH: Math.round(head.height),
+                btnW: Math.round(br.width),
+                btnH: Math.round(br.height),
+                titleWrap: getComputedStyle(document.getElementById('holding-drawer-title')).textWrap,
+                alertWrap: getComputedStyle(notice).textWrap,
+            };
+        })()""")
+        assert hdr['headH'] <= 66 and hdr['btnW'] == 36 and hdr['btnH'] == 36 and hdr['titleWrap'] == 'balance' and hdr['alertWrap'] == 'balance', hdr
+        await evaluate("document.getElementById('holding-drawer').close()")
+
+        # Edit existing manual holding: verify raw numeric inputs contain zero NBSP
+        await evaluate("document.querySelector('#holdings-table .row-icon-btn[data-action=edit]').click()")
+        await wait("document.getElementById('holding-drawer').open")
+        edit_vals = await evaluate("""({
+            qty: document.getElementById('holding-quantity').value,
+            avg: document.getElementById('holding-avg-cost').value,
+        })""")
+        assert edit_vals['qty'] == '1300' and edit_vals['avg'] == '1339.9638' and '\u00a0' not in edit_vals['qty'] + edit_vals['avg'], edit_vals
+        await evaluate("document.getElementById('holding-drawer').close()")
+
+        # M2, M4, M5, M6, S7: Cashflows view & centered modals
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("!document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length > 0")
+        cf = await evaluate("""(() => {
+            const row0 = document.querySelector('#cash-table tbody tr:first-child');
+            const th0 = document.querySelector('#cash-table thead th:first-child');
+            const amtText = row0.cells[3].textContent;
+            const subText = document.querySelectorAll('#cash-summary .cash-stat-sub')[1].textContent;
+            return {
+                th0PadL: getComputedStyle(th0).paddingLeft,
+                rowH: Math.round(row0.getBoundingClientRect().height),
+                amtText,
+                subHasNbsp: subText.includes('\u00a0'),
+            };
+        })()""")
+        assert cf['th0PadL'] == '24px' and cf['rowH'] <= 50 and cf['amtText'] == '50,000.00\u00a0CNY' and cf['subHasNbsp'], cf
+
+        # Edit cash flow: raw amount input stays pure ASCII decimal
+        await evaluate("document.querySelector('#cash-table .row-icon-btn[data-action=edit]').click()")
+        await wait("document.getElementById('cash-drawer').open")
+        cash_raw_amt = await evaluate("document.getElementById('cash-amount').value")
+        assert cash_raw_amt == '50000.00' and '\u00a0' not in cash_raw_amt, cash_raw_amt
+        await evaluate("document.getElementById('cash-drawer').close()")
+
+        # M2: Delete & Effect modals carry .modal-title (16px/24px), balanced 4-side padding, NBSP summaries
+        for trigger_js, dlg_id, title_id, summary_id in (
+            ("document.querySelector('#cash-table .row-icon-btn.is-danger').click()", 'delete-confirm-dialog', 'delete-confirm-title', 'cash-delete-summary'),
+            ("document.querySelector('.cash-pending-bar .alert-bar-action:not(:disabled)').click()", 'effect-confirm-dialog', 'effect-confirm-title', 'effect-summary'),
+        ):
+            await evaluate(trigger_js)
+            await wait(f"document.getElementById('{dlg_id}').open")
+            md = await evaluate(f"""(() => {{
+                const dlg = document.getElementById('{dlg_id}');
+                const dr = dlg.getBoundingClientRect();
+                const t = document.getElementById('{title_id}');
+                const tr = t.getBoundingClientRect();
+                const btn = dlg.querySelector('.modal-close-btn');
+                const br = btn.getBoundingClientRect();
+                const acts = dlg.querySelector('.modal-actions').getBoundingClientRect();
+                const sumTxt = document.getElementById('{summary_id}').textContent;
+                return {{
+                    hasCls: t.classList.contains('modal-title'),
+                    fs: getComputedStyle(t).fontSize,
+                    lh: getComputedStyle(t).lineHeight,
+                    wrap: getComputedStyle(t).textWrap,
+                    topGap: Math.round(tr.top - dr.top),
+                    leftGap: Math.round(tr.left - dr.left),
+                    botGap: Math.round(dr.bottom - acts.bottom),
+                    closeRight: Math.round(dr.right - btn.querySelector('svg').getBoundingClientRect().right),
+                    btnW: Math.round(br.width),
+                    btnH: Math.round(br.height),
+                    sumTxt,
+                }};
+            }})()""")
+            assert md['hasCls'] and md['fs'] == '16px' and md['lh'] == '24px' and md['wrap'] == 'balance', md
+            assert abs(md['leftGap'] - md['closeRight']) <= 2 and abs(md['leftGap'] - md['botGap']) <= 2 and md['topGap'] <= 24, md
+            assert md['btnW'] == 36 and md['btnH'] == 36 and '\u00a0CNY' in md['sumTxt'], md
+            await evaluate(f"document.getElementById('{dlg_id}').close()")
+
+        # B3: Multi-leg operation_legs summary uses NBSP between currency and delta
+        await evaluate(r"""(() => {
+            window.__origFetchLeg = window.fetch;
+            window.__legReloaded = false;
+            window.fetch = async (url, opts = {}) => {
+                const resp = await window.__origFetchLeg(url, opts);
+                if (String(url).includes('/cash-flows') && (!opts || !opts.method || opts.method === 'GET')) {
+                    const data = await resp.json();
+                    for (const eff of (data.pending_effects || [])) {
+                        eff.operation_legs = [
+                            { broker: '平安证券', currency: 'CNY', delta: '-100.00' },
+                            { broker: '中金财富', currency: 'USD', delta: '+15.00' },
+                        ];
+                    }
+                    window.__legReloaded = true;
+                    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return resp;
+            };
+        })()""")
+        await evaluate("document.getElementById('cash-type').dispatchEvent(new Event('change'))")
+        await wait("window.__legReloaded && document.querySelectorAll('.cash-pending-bar .alert-bar-action:not(:disabled)').length > 0")
+        await evaluate("document.querySelector('.cash-pending-bar .alert-bar-action:not(:disabled)').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open && document.getElementById('effect-summary').textContent.includes('USD')")
+        leg_summary = await evaluate("document.getElementById('effect-summary').textContent")
+        assert 'CNY\u00a0-100.00' in leg_summary and 'USD\u00a0+15.00' in leg_summary, leg_summary
+        assert 'CNY -100.00' not in leg_summary and 'USD +15.00' not in leg_summary, leg_summary
+        await evaluate("document.getElementById('effect-confirm-dialog').close(); window.fetch = window.__origFetchLeg")
+
+        # F1/F2: All short hint spans use text-wrap: balance (without breaking nowrap on action buttons or .nowrap-phrase)
+        await evaluate("document.getElementById('history-btn').click()")
+        await wait("document.getElementById('history-dialog').open && !document.getElementById('history-gap-banner').hidden")
+        hist_gap_wrap = await evaluate("getComputedStyle(document.querySelector('#history-gap-banner > span')).textWrap")
+        await evaluate("document.getElementById('history-dialog').close()")
+        hint_wraps = await evaluate("""(() => {
+            const np = document.querySelector('.nowrap-phrase');
+            return {
+                qBanner: getComputedStyle(document.getElementById('quality-banner-text')).textWrap,
+                blocker: getComputedStyle(document.getElementById('overview-nav-blocker-text')).textWrap,
+                histHint: getComputedStyle(document.getElementById('historical-notice-text')).textWrap,
+                chartReadoutNote: getComputedStyle(document.querySelector('.chart-readout-note')).textWrap,
+                chartHint: getComputedStyle(document.querySelector('.chart-legend-hint')).textWrap,
+                holdingsContext: getComputedStyle(document.getElementById('holdings-context')).textWrap,
+                kpiSub: getComputedStyle(document.querySelector('.kpi-sub')).textWrap,
+                actionNoWrap: getComputedStyle(document.getElementById('quality-banner-detail')).whiteSpace,
+                nowrapPhraseExists: Boolean(np),
+                nowrapPhrase: np ? getComputedStyle(np).whiteSpace : null,
+            };
+        })()""")
+        assert hist_gap_wrap == 'balance', hist_gap_wrap
+        assert hint_wraps == {
+            'qBanner': 'balance',
+            'blocker': 'balance',
+            'histHint': 'balance',
+            'chartReadoutNote': 'balance',
+            'chartHint': 'balance',
+            'holdingsContext': 'balance',
+            'kpiSub': 'balance',
+            'actionNoWrap': 'nowrap',
+            'nowrapPhraseExists': True,
+            'nowrapPhrase': 'nowrap',
+        }, hint_wraps
+
+        # Baseline #3 + F4/F5: 1180px Icon Rail centered at x=32px + coarse-pointer brand target >=44x44 & dual alloc header alignment
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1180, 'height': 820, 'deviceScaleFactor': 1, 'mobile': False})
+        rail = await evaluate("""(() => {
+            const m = document.querySelector('.sidebar .brand-mark').getBoundingClientRect();
+            const g = document.querySelector('#account-menu-btn svg').getBoundingClientRect();
+            return { overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth), logoX: m.left + m.width / 2, gearX: g.left + g.width / 2 };
+        })()""")
+        assert rail['overflowX'] == 0 and abs(rail['logoX'] - 32) <= 1.0 and abs(rail['gearX'] - 32) <= 1.0, rail
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1180, 'height': 820, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        coarse_pc = await evaluate("""(() => {
+            const b = document.getElementById('brand-home-link').getBoundingClientRect();
+            const ths = [...document.querySelectorAll('.alloc-card thead')].map(t => Math.round(t.getBoundingClientRect().top));
+            return { brandW: Math.round(b.width), brandH: Math.round(b.height), allocTheadTops: ths };
+        })()""")
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        assert coarse_pc['brandW'] >= 44 and coarse_pc['brandH'] >= 44, coarse_pc
+        assert len(coarse_pc['allocTheadTops']) == 2 and abs(coarse_pc['allocTheadTops'][0] - coarse_pc['allocTheadTops'][1]) <= 1, coarse_pc
+
+        # M7 + M8: Tablet 820px (.sr-only hides sync-time + 16px symmetric topbar) & F1 legal 64-char long account name at 820px (fine & coarse) and 390px (coarse)
+        await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        tab = await evaluate("""(() => {
+            const m = document.querySelector('.sidebar .brand-mark').getBoundingClientRect();
+            const g = document.querySelector('#account-menu-btn svg').getBoundingClientRect();
+            const sync = document.getElementById('sync-time').getBoundingClientRect();
+            return { overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth), logoL: Math.round(m.left), gearR: Math.round(innerWidth - g.right), syncH: Math.round(sync.height) };
+        })()""")
+        assert tab['overflowX'] == 0 and tab['logoL'] == 16 and tab['gearR'] == 16 and tab['syncH'] <= 1, tab
+
+        # F1 + N1: Verify legal 64-char Chinese display_name (real option + trigger) never causes horizontal overflow, overlap, or clipped dropdown menu at 820px (fine/coarse) & 390px (coarse)
+        orig_acct_label = await evaluate("document.querySelector('#investment-account option:checked').textContent")
+        long_legal_name = '长期配置主力账户' * 8
+        await evaluate(f"""(() => {{
+            const opt = document.querySelector('#investment-account option:checked');
+            if (opt) opt.textContent = {long_legal_name!r};
+            const val = document.querySelector('.ws-account-wrap .mino-select-value');
+            if (val) val.textContent = {long_legal_name!r};
+            const menuOpt = document.querySelector('.ws-account-wrap .mino-select-option[aria-selected="true"] .mino-select-opt-label');
+            if (menuOpt) menuOpt.textContent = {long_legal_name!r};
+        }})()""")
+        for vw, vh, coarse in ((820, 900, False), (820, 900, True), (390, 844, True)):
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': coarse})
+            await send('Emulation.setDeviceMetricsOverride', {'width': vw, 'height': vh, 'deviceScaleFactor': 1, 'mobile': coarse})
+            await evaluate("document.getElementById('investment-account-trigger').click()")
+            await wait("!document.querySelector('.ws-account-wrap .mino-select-menu').hidden")
+            long_chk = await evaluate("""(() => {
+                const wc = document.querySelector('.workspace-container').getBoundingClientRect();
+                const tg = document.querySelector('.ws-title-group').getBoundingClientRect();
+                const aw = document.querySelector('.ws-account-wrap').getBoundingClientRect();
+                const trig = document.getElementById('investment-account-trigger').getBoundingClientRect();
+                const chev = document.querySelector('#investment-account-trigger svg').getBoundingClientRect();
+                const menuEl = document.querySelector('.ws-account-wrap .mino-select-menu');
+                const menu = menuEl.getBoundingClientRect();
+                const optRect = document.querySelector('.ws-account-wrap .mino-select-option[aria-selected="true"]').getBoundingClientRect();
+                return {
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    titleWidth: Math.round(tg.width),
+                    noOverlap: tg.right <= aw.left + 1.0,
+                    trigRightInVp: trig.right <= innerWidth + 0.5,
+                    chevRightDiff: +(wc.right - chev.right).toFixed(1),
+                    menuLeftInVp: menu.left >= 0,
+                    menuRightDiff: +(wc.right - menu.right).toFixed(1),
+                    menuNoOverflow: menuEl.scrollWidth <= menuEl.clientWidth + 1,
+                    optInsideMenu: optRect.right <= menu.right + 0.5,
+                    trigH: Math.round(trig.height),
+                };
+            })()""")
+            await evaluate("document.getElementById('investment-account-trigger').click()")
+            assert long_chk['overflowX'] == 0 and long_chk['titleWidth'] >= 100 and long_chk['noOverlap'], (vw, coarse, long_chk)
+            assert long_chk['trigRightInVp'] and abs(long_chk['chevRightDiff']) <= 1.5, (vw, coarse, long_chk)
+            assert long_chk['menuLeftInVp'] and abs(long_chk['menuRightDiff']) <= 1.5 and long_chk['menuNoOverflow'] and long_chk['optInsideMenu'], (vw, coarse, long_chk)
+            assert long_chk['trigH'] >= (44 if coarse else 36), (vw, coarse, long_chk)
+        await evaluate(f"""(() => {{
+            const opt = document.querySelector('#investment-account option:checked');
+            if (opt) opt.textContent = {orig_acct_label!r};
+            const val = document.querySelector('.ws-account-wrap .mino-select-value');
+            if (val) val.textContent = {orig_acct_label!r};
+            const menuOpt = document.querySelector('.ws-account-wrap .mino-select-option[aria-selected="true"] .mino-select-opt-label');
+            if (menuOpt) menuOpt.textContent = {orig_acct_label!r};
+        }})()""")
+
+        # M7 + M8: Mobile 390px & 320px hierarchy + symmetric 12px topbar + >=44px touch targets + zero overflow
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        for w, h in ((390, 844), (320, 568)):
+            await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': True})
+            await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+            mob_ov = await evaluate("""(() => {
+                const m = document.querySelector('.sidebar .brand-mark').getBoundingClientRect();
+                const g = document.querySelector('#account-menu-btn svg').getBoundingClientRect();
+                const sync = document.getElementById('sync-time').getBoundingClientRect();
+                const topRow = document.querySelector('.ws-top-row').getBoundingClientRect();
+                const qb = document.getElementById('quality-banner').getBoundingClientRect();
+                const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+                const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
+                const allocCards = [...document.querySelectorAll('.allocation-grid .alloc-card')].map(c => c.getBoundingClientRect());
+                const chartHead = document.querySelector('.chart-card .section-head');
+                const qAnchor = document.querySelector('.quality-anchor');
+                const badTouch = [...document.querySelectorAll('a,button,select,input')]
+                    .filter(e => e.getClientRects().length && !e.closest('dialog') && e.type !== 'checkbox')
+                    .filter(e => e.getBoundingClientRect().height < 44).length;
+                return {
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    logoL: Math.round(m.left),
+                    gearR: Math.round(innerWidth - g.right),
+                    syncH: Math.round(sync.height),
+                    topToQb: Math.round(qb.top - topRow.bottom),
+                    qbToNb: Math.round(nb.top - qb.bottom),
+                    nbToKpi: Math.round(kpi.top - nb.bottom),
+                    allocGap: allocCards.length >= 2 ? Math.round(allocCards[1].top - allocCards[0].bottom) : null,
+                    chartHeadPadTop: getComputedStyle(chartHead).paddingTop,
+                    qAnchorGap: parseInt(getComputedStyle(qAnchor).gap, 10),
+                    badTouch,
+                };
+            })()""")
+            assert mob_ov['overflowX'] == 0 and mob_ov['logoL'] == 12 and mob_ov['gearR'] == 12 and mob_ov['syncH'] <= 1 and mob_ov['badTouch'] == 0, (w, mob_ov)
+            assert mob_ov['topToQb'] == 8 and mob_ov['qbToNb'] == 6 and mob_ov['nbToKpi'] == 12, (w, mob_ov)
+            triple_mob = await evaluate("""(() => {
+                const rn = document.getElementById('refresh-notice');
+                rn.textContent = '富途最近刷新未完成，系统将自动重试。';
+                rn.hidden = false;
+                const qb = document.getElementById('quality-banner').getBoundingClientRect();
+                const rr = rn.getBoundingClientRect();
+                const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+                const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
+                const out = {
+                    qbToRn: Math.round(rr.top - qb.bottom),
+                    rnToNb: Math.round(nb.top - rr.bottom),
+                    nbToKpi: Math.round(kpi.top - nb.bottom),
+                };
+                rn.hidden = true;
+                rn.textContent = '';
+                return out;
+            })()""")
+            assert triple_mob == {'qbToRn': 6, 'rnToNb': 6, 'nbToKpi': 12}, (w, triple_mob)
+            assert mob_ov['allocGap'] == 12 and mob_ov['chartHeadPadTop'] == '12px' and mob_ov['qAnchorGap'] == 8, (w, mob_ov)
+
+            # B1 + F1: First holding market value visible above the fold at zero scroll (with degraded quality alert, AND with simultaneous #refresh-notice)
+            await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+            await wait("!document.getElementById('holdings-view').hidden && document.querySelectorAll('#holdings-table tbody tr').length > 0")
+            await evaluate("window.scrollTo(0, 0); document.getElementById('holdings-table-card').scrollLeft = 0;")
+            mob_hl = await evaluate("""(() => {
+                const card = document.getElementById('holdings-table-card');
+                const cardRect = card.getBoundingClientRect();
+                const row = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total'));
+                const frozen = row ? row.querySelector('td:first-child') : null;
+                const mv = row ? row.querySelector('[data-col=market_value]') : null;
+                const r = mv ? mv.getBoundingClientRect() : null;
+                const range = document.createRange();
+                if (mv) range.selectNodeContents(mv);
+                const tr = mv ? range.getBoundingClientRect() : null;
+                const midY = tr ? tr.top + tr.height / 2 : 0;
+                const hitsMv = x => {
+                    const hit = document.elementFromPoint(x, midY);
+                    return Boolean(mv && hit && (hit === mv || mv.contains(hit)));
+                };
+                const badTouch = [...document.querySelectorAll('a,button,select,input')]
+                    .filter(e => e.getClientRects().length && !e.closest('dialog') && e.type !== 'checkbox')
+                    .filter(e => e.getBoundingClientRect().height < 44 || e.getBoundingClientRect().width < 44).length;
+                return {
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    scrollY: window.scrollY,
+                    tableScrollL: card.scrollLeft,
+                    firstMvVisible: Boolean(
+                        tr && frozen
+                        && tr.top >= Math.max(0, cardRect.top)
+                        && tr.bottom <= Math.min(innerHeight, cardRect.bottom)
+                        && tr.left >= frozen.getBoundingClientRect().right - 0.5
+                        && tr.right <= Math.min(innerWidth, cardRect.right)
+                    ),
+                    unobscured: Boolean(tr && hitsMv(tr.left + 1) && hitsMv(tr.left + tr.width / 2) && hitsMv(tr.right - 1)),
+                    firstMvTextBottom: tr ? +tr.bottom.toFixed(1) : null,
+                    firstMvCellBottom: r ? +r.bottom.toFixed(1) : null,
+                    rightGroupGap: getComputedStyle(document.querySelector('.holdings-toolbar .toolbar-right-group')).gap,
+                    viewportH: innerHeight,
+                    badTouch,
+                };
+            })()""")
+            assert mob_hl['overflowX'] == 0 and mob_hl['scrollY'] == 0 and mob_hl['tableScrollL'] == 0, (w, h, mob_hl)
+            assert mob_hl['rightGroupGap'] == ('8px' if w == 390 else '6px'), (w, mob_hl)
+            assert mob_hl['firstMvVisible'] and mob_hl['unobscured'] and mob_hl['badTouch'] == 0, (w, h, mob_hl)
+
+            await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+            await wait("!document.getElementById('cash-view').hidden")
+            mob_cf = await evaluate("""(() => {
+                const sum = document.getElementById('cash-summary').getBoundingClientRect();
+                const tb = document.querySelector('.cash-toolbar').getBoundingClientRect();
+                const pend = document.getElementById('cash-pending').getBoundingClientRect();
+                const bars = [...document.querySelectorAll('.cash-pending-bar')];
+                return {
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    sumToTb: Math.round(tb.top - sum.bottom),
+                    tbToPend: Math.round(pend.top - tb.bottom),
+                    stackGap: Math.round(bars[1].getBoundingClientRect().top - bars[0].getBoundingClientRect().bottom),
+                    tbGap: parseInt(getComputedStyle(document.querySelector('.cash-toolbar')).gap, 10),
+                };
+            })()""")
+            assert mob_cf['overflowX'] == 0 and mob_cf['sumToTb'] == 12 and mob_cf['tbToPend'] == 12 and mob_cf['tbGap'] == 8 and mob_cf['stackGap'] == 6, (w, mob_cf)
+
+        # B2: History drawer date-link-btn touch target >= 44px under mobile / coarse pointer
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await evaluate("document.getElementById('history-btn').click()")
+        await wait("document.getElementById('history-dialog').open")
+        hist_touch = await evaluate("""(() => {
+            const btns = [...document.querySelectorAll('#history-table tbody .date-link-btn')];
+            const colsBtn = document.getElementById('history-cols-toggle');
+            return {
+                dateHeights: btns.map(b => Math.round(b.getBoundingClientRect().height)),
+                colsBtnH: Math.round(colsBtn.getBoundingClientRect().height),
+            };
+        })()""")
+        assert hist_touch['dateHeights'] and all(x >= 44 for x in hist_touch['dateHeights']) and hist_touch['colsBtnH'] >= 44, hist_touch
+        await evaluate("document.getElementById('history-dialog').close()")
+
+        # Raw API contract remains pure ASCII (HTTP 200, parsed JSON & raw text both free of U+00A0)
+        api_res = await evaluate("fetch('/api/accounts/acct_primary/cash-flows', {credentials:'same-origin'}).then(async r => ({ status: r.status, text: await r.text() }))")
+        assert api_res['status'] == 200 and '\u00a0' not in api_res['text'] and '\\u00a0' not in api_res['text'].lower(), api_res
+        parsed_api = json.loads(api_res['text'])
+        assert '\u00a0' not in json.dumps(parsed_api, ensure_ascii=False)
+
+        # Restore desktop viewport & fine pointer for run_chrome_flow post-flow checks
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome-audit', flow, expected_network_statuses=(401, 503))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_mobile_320_holdings_first_screen_real_alerts_chrome(tmp_path, monkeypatch):
+    """Real business data at 320x568: simultaneous degraded quality, real futu_refresh error, and mixed post-snapshot holding update keep first holding market value visible at zero scroll."""
+    import tests.test_web_login_ui as harness
+    orig_make_app = harness._make_app
+
+    def make_320_real_app(app_tmp, *, port=8767):
+        settings, auth, app = orig_make_app(app_tmp, port=port)
+        # Keep real futu_refresh_inbox failure row from seed_portfolio -> real #refresh-notice via showNotice() with alert icon
+        q_file = settings.data_dir / 'quality' / 'status.v1.json'
+        q_payload = json.loads(q_file.read_text(encoding='utf-8'))
+        q_payload['datasets'][0]['status'] = 'degraded'
+        q_file.write_text(json.dumps(q_payload), encoding='utf-8')
+        # Trigger real mixed post-snapshot holding update (#holdings-update 60-char notice) AND real historyFallback legend on acct_secondary
+        with sqlite3.connect(settings.sqlite_db_path) as db:
+            db.execute(
+                "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,asset_class,created_at_utc,updated_at_utc) VALUES ('m320-cash','acct_primary','平安证券','CNY-CASH','人民币现金','cash','150000','CNY','manual',1,'现金','2026-12-18T09:00:00Z','2026-12-18T09:00:00Z')"
+            )
+            db.execute(
+                "INSERT INTO holdings(record_id,account,broker,asset_id,asset_name,asset_type,quantity,currency,data_source,row_version,asset_class,created_at_utc,updated_at_utc) VALUES ('m320-stk','acct_primary','平安证券','600519.SH','贵州茅台','a_stock','100','CNY','manual',1,'中国资产','2026-12-18T09:00:00Z','2026-12-18T09:00:00Z')"
+            )
+            db.execute("DELETE FROM holdings_snapshot WHERE account='acct_secondary'")
+            db.commit()
+        return settings, auth, app
+
+    monkeypatch.setattr(harness, '_make_app', make_320_real_app)
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 320, 'height': 568, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        await evaluate("document.documentElement.dataset.theme='light';localStorage.setItem('mino_web_theme','light')")
+        await wait("!document.getElementById('quality-banner').hidden && !document.getElementById('refresh-notice').hidden")
+
+        # Verify real chart-legend-fallback balance wrap & mobile M7 inner legend/footnote/empty-card spacing on acct_secondary
+        await evaluate("(() => { const el=document.getElementById('investment-account'); el.value='acct_secondary'; el.dispatchEvent(new Event('change')); })()")
+        await wait("!!document.querySelector('.chart-legend-fallback') && !!document.querySelector('.card-empty')")
+        m7_inner = await evaluate("""(() => {
+            const fb = document.querySelector('.chart-legend-fallback');
+            const items = document.querySelector('.chart-legend-items');
+            const foot = document.getElementById('category-footnote');
+            const empty = document.querySelector('.card-empty');
+            return {
+                fbWrap: getComputedStyle(fb).textWrap,
+                legendItemsGap: getComputedStyle(items).gap,
+                footPadLeft: getComputedStyle(foot).paddingLeft,
+                footPadRight: getComputedStyle(foot).paddingRight,
+                emptyPad: empty ? getComputedStyle(empty).padding : null,
+            };
+        })()""")
+        assert m7_inner == {
+            'fbWrap': 'balance',
+            'legendItemsGap': '8px',
+            'footPadLeft': '12px',
+            'footPadRight': '12px',
+            'emptyPad': '12px',
+        }, m7_inner
+
+        # Switch back to acct_primary -> Holdings view with ALL THREE real notices active simultaneously
+        await evaluate("(() => { const el=document.getElementById('investment-account'); el.value='acct_primary'; el.dispatchEvent(new Event('change')); })()")
+        await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+        await wait("!document.getElementById('holdings-view').hidden && !document.getElementById('holdings-update').hidden && document.querySelectorAll('#holdings-table tbody tr').length > 0")
+        async def check_320_holdings():
+            await evaluate("window.scrollTo(0, 0); document.getElementById('holdings-table-card').scrollLeft = 0;")
+            return await evaluate("""(() => {
+                const card = document.getElementById('holdings-table-card');
+                const cardRect = card.getBoundingClientRect();
+                const row = [...document.querySelectorAll('#holdings-table tbody tr')].find(r => !r.classList.contains('group-total'));
+                const frozen = row ? row.querySelector('td:first-child') : null;
+                const mv = row ? row.querySelector('[data-col=market_value]') : null;
+                const range = document.createRange();
+                range.selectNodeContents(mv);
+                const tr = range.getBoundingClientRect();
+                const midY = tr.top + tr.height / 2;
+                const hitsMv = x => {
+                    const hit = document.elementFromPoint(x, midY);
+                    return Boolean(hit && (hit === mv || mv.contains(hit)));
+                };
+                const rn = document.getElementById('refresh-notice');
+                const hu = document.getElementById('holdings-update');
+                const mainCs = getComputedStyle(document.querySelector('.business-main'));
+                const topCs = getComputedStyle(document.querySelector('.ws-top-row'));
+                const tbCs = getComputedStyle(document.querySelector('.holdings-toolbar'));
+                const snapBtn = document.getElementById('snapshot-time');
+                const selWrap = document.querySelector('.holdings-toolbar .toolbar-select-wrap');
+                const wc = document.querySelector('.workspace-container').getBoundingClientRect();
+                const acctTrig = document.getElementById('investment-account-trigger');
+                const acctChev = acctTrig.querySelector('svg').getBoundingClientRect();
+                const badTouch = [...document.querySelectorAll('a,button,select,input')]
+                    .filter(e => e.getClientRects().length && !e.closest('dialog') && e.type !== 'checkbox')
+                    .filter(e => e.getBoundingClientRect().height < 44 || e.getBoundingClientRect().width < 44).length;
+                return {
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    scrollY: window.scrollY,
+                    tableScrollL: card.scrollLeft,
+                    mainPadTop: mainCs.paddingTop,
+                    topRowGap: topCs.gap,
+                    topRowH: Math.round(document.querySelector('.ws-top-row').getBoundingClientRect().height),
+                    toolbarGap: tbCs.gap,
+                    searchPadLeft: getComputedStyle(document.getElementById('holdings-search')).paddingLeft,
+                    searchPlaceholder: document.getElementById('holdings-search').placeholder,
+                    searchInnerW: Math.round(document.getElementById('holdings-search').clientWidth - 38),
+                    searchPlaceholderFits: (() => {
+                        const inp = document.getElementById('holdings-search');
+                        const canvas = document.createElement('canvas');
+                        const ctx = canvas.getContext('2d');
+                        ctx.font = getComputedStyle(inp).font;
+                        return ctx.measureText(inp.placeholder).width <= (inp.clientWidth - parseFloat(getComputedStyle(inp).paddingLeft) - parseFloat(getComputedStyle(inp).paddingRight));
+                    })(),
+                    selectWrapW: Math.round(selWrap.getBoundingClientRect().width),
+                    dateClipped: snapBtn.scrollWidth > snapBtn.clientWidth + 1,
+                    acctChevRightGap: +(wc.right - acctChev.right).toFixed(1),
+                    acctTrigW: Math.round(acctTrig.getBoundingClientRect().width),
+                    acctTrigH: Math.round(acctTrig.getBoundingClientRect().height),
+                    qbVisible: !document.getElementById('quality-banner').hidden,
+                    rnVisible: !rn.hidden && Boolean(rn.querySelector('svg')),
+                    rnText: rn.textContent,
+                    huVisible: !hu.hidden && hu.textContent.includes('待估值') && hu.textContent.includes('实时余额'),
+                    huAboveTable: hu.getBoundingClientRect().bottom <= cardRect.top,
+                    huWrap: getComputedStyle(hu).textWrap,
+                    thFontSize: parseFloat(getComputedStyle(document.querySelector('#holdings-table thead th')).fontSize),
+                    codeFontSize: parseFloat(getComputedStyle(row.querySelector('.asset-secondary')).fontSize),
+                    codeLineHeight: parseFloat(getComputedStyle(row.querySelector('.asset-secondary')).lineHeight),
+                    dateFontSize: parseFloat(getComputedStyle(snapBtn).fontSize),
+                    noticeFontSize: parseFloat(getComputedStyle(hu).fontSize),
+                    noticeLineHeight: parseFloat(getComputedStyle(hu).lineHeight),
+                    textLeft: +tr.left.toFixed(1),
+                    frozenRight: frozen ? +frozen.getBoundingClientRect().right.toFixed(1) : null,
+                    textBottom: +tr.bottom.toFixed(1),
+                    textRight: +tr.right.toFixed(1),
+                    cardRight: +cardRect.right.toFixed(1),
+                    viewportH: innerHeight,
+                    viewportW: innerWidth,
+                    unobscured: hitsMv(tr.left + 1) && hitsMv(tr.left + tr.width / 2) && hitsMv(tr.right - 1),
+                    badTouch,
+                };
+            })()""")
+
+        for label, name_override in (('default', None), ('short-account-name', 'lx'), ('long-account-name', '长期配置主力账户')):
+            if name_override is not None:
+                await evaluate(f"(() => {{ const v = document.querySelector('.ws-account-wrap .mino-select-value'); if (v) v.textContent = {name_override!r}; }})()")
+            res = await check_320_holdings()
+            assert res['overflowX'] == 0 and res['scrollY'] == 0 and res['tableScrollL'] == 0 and res['badTouch'] == 0, (label, res)
+            assert res['mainPadTop'] == '10px' and res['topRowGap'] == '8px' and res['toolbarGap'] == '6px' and res['searchPadLeft'] == '30px', (label, res)
+            assert res['searchPlaceholder'] == '搜索…' and res['searchPlaceholderFits'], (label, res)
+            assert res['topRowH'] <= 44 and res['selectWrapW'] >= 96 and not res['dateClipped'], (label, res)
+            assert abs(res['acctChevRightGap']) <= 1.0 and res['acctTrigW'] >= 44 and res['acctTrigH'] >= 44, (label, res)
+            assert res['qbVisible'] and res['rnVisible'] and res['huVisible'] and res['huAboveTable'] and res['huWrap'] == 'balance', (label, res)
+            assert res['thFontSize'] >= 12.0 and res['codeFontSize'] >= 12.0 and res['codeLineHeight'] >= 16.0 and res['dateFontSize'] >= 12.0 and res['noticeFontSize'] >= 12.0 and res['noticeLineHeight'] >= 16.0, (label, res)
+            assert res['textLeft'] >= res['frozenRight'] - 0.5 and res['textBottom'] <= res['viewportH'] and res['textRight'] <= min(res['viewportW'], res['cardRight']) and res['unobscured'], (label, res)
+            if label in ('short-account-name', 'long-account-name'):
+                await evaluate("document.getElementById('investment-account-trigger').click()")
+                await wait("!document.querySelector('.ws-account-wrap .mino-select-menu').hidden")
+                menu_align = await evaluate("""(() => {
+                    const wc = document.querySelector('.workspace-container').getBoundingClientRect();
+                    const menu = document.querySelector('.ws-account-wrap .mino-select-menu').getBoundingClientRect();
+                    return { menuRightDiff: +(wc.right - menu.right).toFixed(1), overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth) };
+                })()""")
+                assert abs(menu_align['menuRightDiff']) <= 1.0 and menu_align['overflowX'] == 0, menu_align
+                await evaluate("document.getElementById('investment-account-trigger').click()")
+
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    harness.run_chrome_flow(tmp_path / 'chrome-320-real', flow)
