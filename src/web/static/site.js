@@ -1785,7 +1785,7 @@ document.addEventListener('DOMContentLoaded', function () {
       ? '单位净值日涨跌幅 ' + dailyPctVal
       : ((reasons.daily_nav_change || reasons.pnl || {}).label || '暂无可靠数据');
     const pendingVal = nav.pending_asset_value;
-    const hasPendingAsset = pendingVal != null && decimalSign(pendingVal) > 0;
+    const hasPendingAsset = pendingVal != null && decimalSign(pendingVal) !== 0;
     const pnlVal = fmtCny(nav.pnl, true);
     const mtdVal = fmtSignedPercent(nav.mtd_nav_change, true, 2);
     const mtdPnlVal = fmtCny(nav.mtd_pnl, true);
@@ -1890,7 +1890,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const tbody = node('tbody');
     let pendingRow = null;
     for (const r of sorted) {
-      if (r.category === 'pending_asset' && r.market_value_cny !== null && decimalSign(r.market_value_cny) > 0) {
+      if (r.category === 'pending_asset' && r.market_value_cny !== null && decimalSign(r.market_value_cny) !== 0) {
         pendingRow = r;
       }
       const tr = node('tr');

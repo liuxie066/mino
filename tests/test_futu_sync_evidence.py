@@ -402,7 +402,14 @@ def test_pending_missing_invalid_and_wrong_currency_do_not_write(tmp_path):
     from dataclasses import replace
     from types import SimpleNamespace
 
-    for amount, currency in ((None, "CNH"), (-1, "CNH"), (float("nan"), "CNH"), (1, "USD")):
+    for amount, currency in (
+        (None, "CNH"),
+        (float("nan"), "CNH"),
+        (float("inf"), "CNH"),
+        (float("-inf"), "CNH"),
+        (1, "USD"),
+        (-20, "USD"),
+    ):
         snapshot = replace(_pending_snapshot(), pending_asset=amount, pending_asset_currency=currency)
         storage = _Storage()
         result = FutuBalanceSyncService(storage, SimpleNamespace(fetch_balances=lambda: snapshot),

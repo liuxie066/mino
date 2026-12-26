@@ -53,11 +53,13 @@ pending subtotal disclosed in NAV details; it is never added again to that
 persisted column.
 
 The provider requests account-info in CNH, as for fund_assets; PM records
-that RMB value in CNY at unit price 1. A missing, negative, nonfinite pending
-amount or a non-CNH/CNY aggregate currency fails synchronization instead of
-assuming zero. A genuine zero replaces the prior amount. Each account and
-broker has one business-key row; retries replace rather than increment it.
-No additional enable switch or manually entered transfer receipt is required.
+that RMB value in CNY at unit price 1. Pending amounts are signed (positive,
+zero, or negative) and preserved with their original sign; a missing or
+nonfinite pending amount or a non-CNH/CNY aggregate currency fails
+synchronization instead of assuming zero. A genuine zero replaces the prior
+amount. Each account and broker has one business-key row; retries replace
+rather than increment it. No additional enable switch or manually entered
+transfer receipt is required.
 
 The sync receipt checks the stored pending row's amount, type and currency.
 It also checks the same broker response's identity:

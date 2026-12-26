@@ -31,7 +31,7 @@ from src.domain.holding_mutations import (
     holding_values,
     raw_holding_state_digest,
 )
-from src.domain.holdings import RawHoldingRecord
+from src.domain.holdings import RawHoldingRecord, allows_negative_holding_quantity
 from src.domain.snapshot_contracts import exact_holding_quantity
 from src.feishu.repositories.holdings_repository import HoldingsIntegrityError
 from src.models import (
@@ -505,7 +505,7 @@ class SqliteHoldingsRepository:
             if (
                 not include_empty
                 and exact_qty < 0
-                and holding.asset_type not in {AssetType.CASH, AssetType.OPTION}
+                and not allows_negative_holding_quantity(holding)
             ):
                 continue
             holdings.append(holding)
@@ -530,7 +530,7 @@ class SqliteHoldingsRepository:
             if (
                 not include_empty
                 and exact_qty < 0
-                and holding.asset_type not in {AssetType.CASH, AssetType.OPTION}
+                and not allows_negative_holding_quantity(holding)
             ):
                 continue
             holdings.append(holding)

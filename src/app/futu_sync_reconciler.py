@@ -409,7 +409,8 @@ def _decimal(value: Any) -> Decimal:
 def _money(value: Any) -> Decimal | None:
     if value is None:
         return None
-    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    result = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return Decimal("0.00") if result == 0 else result
 
 
 def _finite_decimal(value: Any) -> bool:

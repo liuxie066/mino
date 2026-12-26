@@ -24,7 +24,7 @@ from ...domain.holding_mutations import (
     holding_values,
 )
 from ...domain.holding_values import canonical_holding_number
-from ...domain.holdings import RawHoldingRecord
+from ...domain.holdings import RawHoldingRecord, allows_negative_holding_quantity
 from ...time_utils import remaining_timeout
 from ..contracts import get_table_contract
 from ...models import (
@@ -724,7 +724,7 @@ class HoldingsRepository:
             if (
                 not include_empty
                 and holding.quantity < 0
-                and holding.asset_type not in {AssetType.CASH, AssetType.OPTION}
+                and not allows_negative_holding_quantity(holding)
             ):
                 continue
             holdings.append(holding)
@@ -752,7 +752,7 @@ class HoldingsRepository:
                 continue
             if not include_empty and holding.quantity == 0:
                 continue
-            if not include_empty and holding.quantity < 0 and holding.asset_type not in {AssetType.CASH, AssetType.OPTION}:
+            if not include_empty and holding.quantity < 0 and not allows_negative_holding_quantity(holding):
                 continue
             holdings.append(holding)
 

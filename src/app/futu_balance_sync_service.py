@@ -477,8 +477,8 @@ class FutuOpenApiBalanceProvider:
         if currency not in {"CNH", "CNY"}:
             raise RuntimeError("Futu account aggregate currency must be CNH/CNY")
         amount = self._money_field(row, "pending_asset", quantize=False)
-        if amount is None or amount < 0:
-            raise RuntimeError("Futu pending_asset is missing or negative")
+        if amount is None:
+            raise RuntimeError("Futu pending_asset is missing")
         return amount, currency
 
     def _account_assets_from_row(self, row: dict[str, Any]) -> dict[str, Any]:
@@ -501,7 +501,7 @@ class FutuOpenApiBalanceProvider:
             raise RuntimeError(f"Futu {field} is invalid")
         if quantize:
             value = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        return float(value)
+        return 0.0 if value == 0 else float(value)
 
     def _verify_account_authority(self, futu_sdk: Any, ctx: Any) -> None:
         if not self.verify_account:
@@ -721,7 +721,8 @@ class FutuBalanceSyncService:
 
     @classmethod
     def quantize_money(cls, value: Any) -> float:
-        return float(Decimal(str(value or 0)).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP))
+        quantized = Decimal(str(value or 0)).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        return 0.0 if quantized == 0 else float(quantized)
 
     def sync_cash_and_mmf(
         self,
@@ -1412,7 +1413,7 @@ class FutuBalanceSyncService:
         if not snapshot.mmf_present or snapshot.mmf_source_field != "fund_assets" or snapshot.mmf is None:
             raise RuntimeError("authoritative Futu fund_assets field is missing")
         pending = ProviderNumericFact.parse(snapshot.pending_asset)
-        if (pending.state != ProviderValueState.VALID or pending.value < 0
+        if (pending.state != ProviderValueState.VALID
                 or snapshot.pending_asset_currency not in {"CNH", "CNY"}):
             raise RuntimeError("authoritative Futu pending_asset or reporting currency is invalid")
         if str(snapshot.trd_env).upper() != "REAL":

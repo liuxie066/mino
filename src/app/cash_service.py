@@ -35,7 +35,8 @@ class CashService:
 
     @classmethod
     def quantize_money(cls, value: Any) -> Decimal:
-        return cls.to_decimal(value).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        result = cls.to_decimal(value).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        return Decimal("0.00") if result == 0 else result
 
     def update_cash_holding(self, account: str, amount: float, currency: str, cny_amount: float = None) -> None:
         raise RuntimeError("cash_flow_entry_disabled")
@@ -84,9 +85,11 @@ class CashService:
             raise ValueError("cash base identity does not match the requested holding")
         balance_class = AssetClass.ALTERNATIVE if asset_type == AssetType.OTHER else AssetClass.CASH
         balance_industry = Industry.OTHER if asset_type == AssetType.OTHER else Industry.CASH
-        target_qty = float(self.quantize_money(target))
-        current_qty = float(self.quantize_money(existing.quantity if existing else 0))
-        delta = float(self.quantize_money(target_qty - current_qty))
+        target_dec = self.quantize_money(target)
+        current_dec = self.quantize_money(existing.quantity if existing else 0)
+        target_qty = float(target_dec)
+        current_qty = float(current_dec)
+        delta = float(self.quantize_money(target_dec - current_dec))
         created = existing is None
         replacement = (
             canonical_holding(existing)

@@ -10,7 +10,7 @@ from math import isfinite
 import re
 from typing import Any, Mapping, Optional
 
-from src.models import AssetClass, AssetType
+from src.models import AssetClass, AssetType, FUTU_PENDING_ASSET_ID
 
 
 _PROVIDER_NUMBER_PATTERN = re.compile(
@@ -86,6 +86,19 @@ def asset_class_for_economic_exposure(
     if resolved in {AssetType.CASH, AssetType.MMF}:
         return AssetClass.CASH
     return None
+
+
+def allows_negative_holding_quantity(holding: Any) -> bool:
+    """Return whether a negative holding quantity represents a valid signed position."""
+
+    asset_type = getattr(holding, "asset_type", None)
+    if asset_type in {AssetType.CASH, AssetType.OPTION}:
+        return True
+    return (
+        getattr(holding, "asset_id", None) == FUTU_PENDING_ASSET_ID
+        and asset_type == AssetType.OTHER
+        and str(getattr(holding, "currency", "") or "").upper() == "CNY"
+    )
 
 
 @dataclass(frozen=True)
