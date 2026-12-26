@@ -272,6 +272,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
   }
 
   function initWorkspaceShell() {
+    var NBSP = '\u00A0';
     var csrfToken = readMeta('csrf-token');
     var themeBtn = document.getElementById('workspace-theme-toggle');
     var logoutBtn = document.getElementById('logout-btn');
@@ -500,7 +501,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
           } else if (code === 'PASSWORD_MISMATCH') {
             setPwNotice('两次输入的新密码不一致。');
           } else if (code === 'PAYLOAD_TOO_LARGE' || code === 'INVALID_REQUEST') {
-            setPwNotice('请检查密码，每个密码最多可输入 1024 个字符。');
+            setPwNotice('请检查密码，每个密码最多可输入 1024' + NBSP + '个字符。');
           } else {
             setPwNotice(accessNotice(code) || passwordUnknown);
           }
@@ -548,6 +549,7 @@ document.addEventListener('DOMContentLoaded', function () {
   'use strict';
   if (document.body.dataset.page !== 'workspace') return;
   const $ = id => document.getElementById(id);
+  const NBSP = '\u00A0';
 
   const VIEWS = [
     ['overview', '总览', '组合总览', '#overview'],
@@ -1614,7 +1616,7 @@ document.addEventListener('DOMContentLoaded', function () {
         addKv(DATASET_LABELS[d.dataset_id] || '数据检查', QUALITY_LABELS[d.status] || '待核实', true);
       }
     } else if ((q.datasets || []).length) {
-      addKv('检查明细', '全部 ' + q.datasets.length + ' 项检查正常');
+      addKv('检查明细', '全部 ' + q.datasets.length + NBSP + '项检查正常');
     }
     pop.append(list);
     const foot = buildQualityPopoverFooter(status);
@@ -1716,11 +1718,11 @@ document.addEventListener('DOMContentLoaded', function () {
     const fxGapCount = Number((blockers && blockers.fx_gap_count) || 0);
     const effCount = Number((blockers && blockers.pending_effect_count) || 0);
     const parts = [];
-    if (effCount > 0) parts.push(effCount + ' 笔待确认现金影响');
-    if (fxCount > 0) parts.push(fxCount + ' 笔待补汇率');
-    if (fxGapCount > 0) parts.push(fxGapCount + ' 笔汇率证据待核验');
+    if (effCount > 0) parts.push(effCount + NBSP + '笔待确认现金影响');
+    if (fxCount > 0) parts.push(fxCount + NBSP + '笔待补汇率');
+    if (fxGapCount > 0) parts.push(fxGapCount + NBSP + '笔汇率证据待核验');
     const detail = parts.length ? ' · 含 ' + parts.join('、') : '';
-    const msg = '当前账户有 ' + total + ' 项待处理阻断' + detail + '，后续正式净值写入已暂停';
+    const msg = '当前账户有 ' + total + NBSP + '项待处理阻断' + detail + '，后续正式净值写入已暂停';
     $('overview-nav-blocker-text').textContent = msg;
     $('overview-nav-blocker').hidden = !paused;
     $('cash-nav-blocker-text').textContent = msg;
@@ -1832,7 +1834,7 @@ document.addEventListener('DOMContentLoaded', function () {
         subPrefix: nav.cumulative_nav_change != null && cumAppVal !== null ? '累计增值 ' : '',
         subVal: nav.cumulative_nav_change != null && cumAppVal !== null ? cumAppVal : null,
       },
-      { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + ' 年起' : '按历史净值起算') },
+      { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + NBSP + '年起' : '按历史净值起算') },
     ];
     const pc = isPcViewport();
     $('kpi-grid').removeAttribute('aria-busy');
@@ -2066,8 +2068,8 @@ document.addEventListener('DOMContentLoaded', function () {
     addKv('交易币种', currencies.length === 1 ? currencies[0] : (currencies.length > 1 ? currencies.join(' / ') : '—'));
     if (members.length === 1) {
       const m = members[0];
-      const priceText = m.price !== null && m.price !== undefined ? fmtPrice(m.price, assetType) + (m.currency ? ' ' + m.currency : '') : '—';
-      const costText = m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? ' ' + m.currency : '') : '—';
+      const priceText = m.price !== null && m.price !== undefined ? fmtPrice(m.price, assetType) + (m.currency ? NBSP + m.currency : '') : '—';
+      const costText = m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? NBSP + m.currency : '') : '—';
       addKv(mode === 'historical' ? '快照单价' : '最新单价', priceText);
       addKv('平均成本', costText);
       addKv('所属券商', m.broker || '—');
@@ -2105,7 +2107,7 @@ document.addEventListener('DOMContentLoaded', function () {
           tr.append(
             node('td', m.broker || '—'),
             node('td', qtyApplicable ? fmtQuantity(m.quantity) : '—', 'num'),
-            node('td', m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? ' ' + m.currency : '') : '—', 'num'),
+            node('td', m.avg_cost !== null && m.avg_cost !== undefined ? fmtPrice(m.avg_cost, assetType) + (m.currency ? NBSP + m.currency : '') : '—', 'num'),
             node('td', m.market_value_cny !== null && m.market_value_cny !== undefined ? fmtDecimal(m.market_value_cny, 2) : '—', 'num'),
             node('td', DATA_SOURCE_LABELS[m.data_source] || '—')
           );
@@ -2212,7 +2214,7 @@ document.addEventListener('DOMContentLoaded', function () {
       item('legend-swatch-gap', '缺口区间'),
       item('legend-swatch-dot', '缺口后首日')
     );
-    if (state.historyFallback) left.append(node('span', '缺少上年末基准，已展示全部历史'));
+    if (state.historyFallback) left.append(node('span', '缺少上年末基准，已展示全部历史', 'chart-legend-fallback'));
     legend.append(left, node('span', '按记录等距显示，悬停或按方向键查看', 'chart-legend-hint'));
   }
 
@@ -2249,7 +2251,7 @@ document.addEventListener('DOMContentLoaded', function () {
       : '—');
     if (!valid.length) {
       paintChartReadout(null);
-      $('chart-note').replaceChildren(node('span', state.range === 'custom' && !series.length ? '所选区间暂无净值记录，请修改日期或选择快捷区间。' : state.range === 'custom' && state.metric !== 'nav' ? '暂无区间收益基准，可切换“净值”查看当日单位净值。' : '暂无可绘制的数据，缺值不会补零'));
+      $('chart-note').replaceChildren(node('span', state.range === 'custom' && !series.length ? '所选区间暂无净值记录，请修改日期或选择快捷区间。' : state.range === 'custom' && state.metric !== 'nav' ? '暂无区间收益基准，可切换“净值”查看当日单位净值。' : '暂无可绘制的数据，缺值不会补零', 'chart-legend-hint'));
       return;
     }
 
@@ -2390,7 +2392,7 @@ document.addEventListener('DOMContentLoaded', function () {
       const gapDays = Math.round((b.ts - a.ts) / 86400000);
       const segPx = b.x - a.x;
       if (dashed && gapDays >= 10 && segPx >= 112) {
-        const txt = '间隔 ' + gapDays + ' 天';
+        const txt = '间隔 ' + gapDays + NBSP + '天';
         const bw = Math.max(76, txt.length * 9 + 18);
         const bh = 20;
         const mx = (a.x + b.x) / 2;
@@ -2698,9 +2700,9 @@ document.addEventListener('DOMContentLoaded', function () {
       body.append(tr);
     }
     const expandLabel = $('history-expand-label');
-    if (expandLabel) expandLabel.textContent = '展开全部 ' + state.history.length + ' 条记录';
+    if (expandLabel) expandLabel.textContent = '展开全部 ' + state.history.length + NBSP + '条记录';
     $('history-expand').hidden = state.history.length <= 30 || state.expanded;
-    $('history-cols-toggle').textContent = state.historyAllCols ? '收起为 6 列' : '展开全部列';
+    $('history-cols-toggle').textContent = state.historyAllCols ? ('收起为 6' + NBSP + '列') : '展开全部列';
     $('history-cols-toggle').setAttribute('aria-pressed', String(state.historyAllCols));
     requestAnimationFrame(updateHistoryScrollCue);
   }
@@ -2945,10 +2947,10 @@ document.addEventListener('DOMContentLoaded', function () {
         } else if (col === 'quantity') {
           c = cell(tr, r.quantity_applicable ? fmtQuantity(r.quantity) : '—', undefined, 'num');
         } else if (col === 'price') {
-          const priceStr = r.price === null || r.price === undefined ? '—' : fmtPrice(r.price, r.asset_type) + (r.currency ? ' ' + r.currency : '');
+          const priceStr = r.price === null || r.price === undefined ? '—' : fmtPrice(r.price, r.asset_type) + (r.currency ? NBSP + r.currency : '');
           c = cell(tr, priceStr, r.valuation_stale ? '持仓已变动，下次定稿后更新估值' : undefined, 'num');
         } else if (col === 'avg_cost') {
-          const costStr = r.avg_cost === null || r.avg_cost === undefined ? '—' : fmtPrice(r.avg_cost, r.asset_type) + (r.currency && r.currency !== 'MIXED' ? ' ' + r.currency : '');
+          const costStr = r.avg_cost === null || r.avg_cost === undefined ? '—' : fmtPrice(r.avg_cost, r.asset_type) + (r.currency && r.currency !== 'MIXED' ? NBSP + r.currency : '');
           c = cell(tr, costStr, undefined, 'num');
         } else if (col === 'market_value') {
           c = cell(tr, fmtDecimal(r.market_value_cny, 2), r.market_value_cny === null ? '下次定稿后更新估值' : undefined, 'num');
@@ -3021,6 +3023,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const table = $('holdings-table');
     const colOrder = holdingColumnOrder(isHistorical);
     table.classList.toggle('market-first', window.innerWidth <= 700);
+    syncSearchPlaceholder();
     table.tHead.rows[0].replaceChildren(...colOrder.map(col => {
       const th = node('th', HOLDING_COL_META[col].label, HOLDING_COL_META[col].cls);
       th.dataset.col = col;
@@ -3115,7 +3118,7 @@ document.addEventListener('DOMContentLoaded', function () {
         appendHoldingRows(body, entry.rows, {
           cls: 'group-total group-broker',
           groupKey: entry.broker,
-          title: entry.broker + ' · ' + entry.rows.length + ' 项',
+          title: entry.broker + ' · ' + entry.rows.length + NBSP + '项',
           badge: entry.badge,
           subtotalText: entry.total === null ? '— · 含未估值资产' : fmtCny(entry.total, false),
           weightText: entry.weight !== null ? fmtPercentDecimal(entry.weight) : '',
@@ -3139,7 +3142,7 @@ document.addEventListener('DOMContentLoaded', function () {
         appendHoldingRows(body, group, {
           cls: 'group-total',
           groupKey: cat,
-          title: (CATEGORY_LABELS[cat] || cat) + ' · ' + group.length + ' 项',
+          title: (CATEGORY_LABELS[cat] || cat) + ' · ' + group.length + NBSP + '项',
           badge: '',
           subtotalText: total === null ? '— · 含未估值资产' : fmtCny(total, false),
           weightText: weight !== null ? fmtPercentDecimal(weight) : '',
@@ -3250,9 +3253,16 @@ document.addEventListener('DOMContentLoaded', function () {
   }
   syncViewportMode(true);
 
+  function syncSearchPlaceholder() {
+    const input = $('holdings-search');
+    if (input) input.placeholder = window.innerWidth <= 365 ? '搜索…' : '搜索名称、代码或券商…';
+  }
+  syncSearchPlaceholder();
+
   let lastNarrow = window.innerWidth <= 700;
   window.addEventListener('resize', () => {
     handlePcBreakpointChange();
+    syncSearchPlaceholder();
     const narrow = window.innerWidth <= 700;
     if (narrow !== lastNarrow) {
       lastNarrow = narrow;
@@ -3586,7 +3596,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (e.flow_type === 'DEPOSIT') parts.push('入金');
     else if (e.flow_type === 'WITHDRAW') parts.push('出金');
     if (e.display_amount !== null && e.display_amount !== undefined) {
-      parts.push(fmtDecimal(e.display_amount, 2) + (e.currency ? ' ' + e.currency : ''));
+      parts.push(fmtDecimal(e.display_amount, 2) + (e.currency ? NBSP + e.currency : ''));
     } else if (e.currency) {
       parts.push(e.currency);
     }
@@ -3830,7 +3840,7 @@ document.addEventListener('DOMContentLoaded', function () {
     cashDeleting = row;
     deletePreviewMeta = null;
     $('delete-confirm-title').textContent = '删除现金流';
-    $('cash-delete-summary').textContent = row.flow_date + ' · ' + row.broker + ' · ' + fmtDecimal(String(row.amount).replace(/^-/, ''), 2) + ' ' + row.currency;
+    $('cash-delete-summary').textContent = row.flow_date + ' · ' + row.broker + ' · ' + fmtDecimal(String(row.amount).replace(/^-/, ''), 2) + NBSP + row.currency;
     const isFutu = row.broker === '富途';
     $('cash-delete-note').textContent = '删除后将永久移除该条现金流并保留审计日志，绝不自动重算历史净值。' + (
       isFutu
@@ -3873,7 +3883,7 @@ document.addEventListener('DOMContentLoaded', function () {
     cashDeleting = null;
     deletePreviewMeta = null;
     await Promise.all([loadCash(), loadHoldings(), loadManualHoldings(), refreshOverviewStatus()]);
-    const desc = deletedRow.flow_date + ' · ' + deletedRow.broker + ' · ' + fmtDecimal(String(deletedRow.amount).replace(/^-/, ''), 2) + ' ' + deletedRow.currency;
+    const desc = deletedRow.flow_date + ' · ' + deletedRow.broker + ' · ' + fmtDecimal(String(deletedRow.amount).replace(/^-/, ''), 2) + NBSP + deletedRow.currency;
     if (status === 202 || result.discovery_status === 'pending_scan' || result.reversal_status === 'pending_reconcile') {
       showCashResult('warn', '已删除台账 · ' + desc + '，现金影响尚未完成闭环，已保留在上方待办核对区，请核对后继续确认。');
       showToast('已删除现金流，待完成余额核对', 'warn');
@@ -3985,7 +3995,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (effectRefTimer) { clearTimeout(effectRefTimer); effectRefTimer = null; }
     invalidateEffectPreview();
     const baseSummary = effectContextLabel(effect, pendingDuplicateKeys);
-    const legs = (effect.operation_legs || []).map(leg => leg.broker + ' ' + leg.currency + ' ' + leg.delta).join('；');
+    const legs = (effect.operation_legs || []).map(leg => leg.broker + ' ' + leg.currency + NBSP + leg.delta).join('；');
     $('effect-summary').textContent = legs ? (baseSummary + ' · 变动 ' + legs) : baseSummary;
     $('effect-action-label').hidden = !effect.requires_external_action;
     $('effect-record-note').hidden = effect.requires_external_action || effect.requires_futu_posting;
@@ -3999,7 +4009,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (needVoucher) {
       const reasonMap = {
         suspected_duplicate: '同账户近期存在相近金额流水，疑似重复',
-        historical_backfill: '资金日期距今超过 14 天，属历史补录',
+        historical_backfill: '资金日期距今超过 14' + NBSP + '天，属历史补录',
         posting_date_far_from_flow_date: '入账日期与资金日期间隔较大',
       };
       const text = (effect.futu_anomaly_reasons || []).map(c => reasonMap[c] || '需核验凭证').join('；');
@@ -4100,11 +4110,11 @@ document.addEventListener('DOMContentLoaded', function () {
     const completed = (items || []).filter(r => !r.is_pending_reconcile);
     const depCount = completed.filter(r => r.flow_type === 'DEPOSIT').length;
     const wdCount = completed.filter(r => r.flow_type === 'WITHDRAW').length;
-    const scopeLabel = $('cash-year').value ? $('cash-year').value + ' 年累计折合人民币' : '全部年份累计折合人民币';
+    const scopeLabel = $('cash-year').value ? $('cash-year').value + NBSP + '年累计折合人民币' : '全部年份累计折合人民币';
     const specs = [
       { label: '净出入金', hero: true, value: fmtCny(summary.net_cny, true), sub: scopeLabel },
-      { label: '累计入金', value: fmtCny(summary.total_deposit_cny, true), sub: '共 ' + depCount + ' 笔入金' },
-      { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + ' 笔出金' },
+      { label: '累计入金', value: fmtCny(summary.total_deposit_cny, true), sub: '共 ' + depCount + NBSP + '笔入金' },
+      { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + NBSP + '笔出金' },
     ];
     for (const item of specs) {
       const box = node('div', undefined, 'cash-stat');
@@ -4210,7 +4220,7 @@ document.addEventListener('DOMContentLoaded', function () {
       bar.dataset.priority = '0';
       bar.dataset.origIdx = String(pendingList.length);
       const left = node('div', undefined, 'cash-pending-text');
-      left.append(icon('alert', { size: 16 }), node('span', '汇率待补 · 共 ' + pendingFxCount + ' 笔外币流水等待历史报价补齐'));
+      left.append(icon('alert', { size: 16 }), node('span', '汇率待补 · 共 ' + pendingFxCount + NBSP + '笔外币流水等待历史报价补齐'));
       const retryBtn = node('button', '重试补齐汇率', 'alert-bar-action');
       retryBtn.type = 'button';
       retryBtn.addEventListener('click', () => cashBusy(retryBtn, 'business-notice', async () => {
@@ -4221,8 +4231,8 @@ document.addEventListener('DOMContentLoaded', function () {
         await Promise.all([loadCash(), refreshOverviewStatus()]);
         if (reqAcct !== state.account) return;
         if (res.backfilled > 0) {
-          showCashResult('info', '已补齐 ' + res.backfilled + ' 笔外币汇率并触发核对。');
-          showToast('已补齐 ' + res.backfilled + ' 笔外币汇率');
+          showCashResult('info', '已补齐 ' + res.backfilled + NBSP + '笔外币汇率并触发核对。');
+          showToast('已补齐 ' + res.backfilled + NBSP + '笔外币汇率');
         } else {
           showCashResult('warn', '历史汇率暂仍不可得，已保留待补状态并继续等待后台重试。');
         }
@@ -4240,7 +4250,7 @@ document.addEventListener('DOMContentLoaded', function () {
       cell(tr, r.flow_date);
       cell(tr, r.broker);
       cell(tr, r.flow_type === 'DEPOSIT' ? '入金' : r.flow_type === 'WITHDRAW' ? '出金' : '待核实');
-      cell(tr, fmtDecimal(String(r.amount || '').replace(/^-/, ''), 2) + ' ' + r.currency, undefined, 'num');
+      cell(tr, fmtDecimal(String(r.amount || '').replace(/^-/, ''), 2) + NBSP + r.currency, undefined, 'num');
       const rateTitle = r.fx_source
         ? ('来源 ' + formatFxSourceLabel(r.fx_source) + (r.fx_quote_date ? ' · 报价日 ' + r.fx_quote_date : '') + (r.fx_used_prior_quote_date ? ' · 使用此前最近有效报价日' : ''))
         : (r.is_pending_reconcile ? '历史汇率暂不可得，待自动补齐' : undefined);
