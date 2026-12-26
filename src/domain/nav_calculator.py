@@ -724,12 +724,14 @@ class NavCalculator:
             except (KeyError, TypeError, ValueError):
                 errors.append("invalid option valuation breakdown")
         else:
+            pending_value = Decimal("0.00")
+            pending_valid = True
             if (
                 "pending_asset_value_cny" in details
                 or "pending_asset_value_cny_exact" in details
             ):
                 try:
-                    cls._resolve_exact_detail_money(
+                    pending_value = cls._resolve_exact_detail_money(
                         details,
                         compat_key="pending_asset_value_cny",
                         exact_key="pending_asset_value_cny_exact",
@@ -737,13 +739,20 @@ class NavCalculator:
                         required=False,
                     )
                 except (KeyError, TypeError, ValueError):
+                    pending_valid = False
                     errors.append("invalid pending_asset_value_cny breakdown")
+            non_cash_without_pending = (
+                nav_stock_dec - pending_value
+                if nav_stock_dec is not None and pending_valid
+                else nav_stock_dec
+            )
             if (
                 nav_fund_dec is not None
                 and nav_stock_dec is not None
+                and non_cash_without_pending is not None
                 and nav_fund_dec >= 0
-                and nav_stock_dec >= 0
-                and cls.quantize_money(nav_fund_dec) > cls.quantize_money(nav_stock_dec)
+                and (nav_stock_dec >= 0 or (pending_valid and pending_value < 0))
+                and cls.quantize_money(nav_fund_dec) > cls.quantize_money(non_cash_without_pending)
             ):
                 errors.append(
                     "fund_value 必须是已持久化 stock_value（非现金）的子集"
