@@ -20,6 +20,7 @@ import re
 from typing import Any, Dict, Iterable, Mapping, Optional
 
 from src.domain.cash_flow_effect_inputs import managed_futu_posting_terminal
+from src.domain.incidents import sanitize_account, sanitize_scan_scope
 from src import config
 from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 from src.storage.sqlite.schema import (
@@ -228,9 +229,9 @@ class CashFlowEffectStore:
     def resolve_db_path(db_path: Optional[str | Path] = None) -> Path:
         configured = db_path or config.get("cash_flow.effects.db_path")
         path = Path(configured).expanduser() if configured else (
-            config.get_data_dir() / "cash_flow_effects.sqlite3"
+            config.peek_data_dir() / "cash_flow_effects.sqlite3"
         )
-        return path if path.is_absolute() else config.get_data_dir() / path
+        return path if path.is_absolute() else config.peek_data_dir() / path
 
     @classmethod
     def initialize(
@@ -295,24 +296,51 @@ class CashFlowEffectStore:
             else host_quiesce_shared(data_dir=self._quiesce_data_dir())
         )
         with quiesce_cm:
+            conn: Optional[sqlite3.Connection] = None
             try:
                 if self.read_only:
-                    conn = sqlite3.connect(
-                        self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10,
-                    )
-                    conn.row_factory = sqlite3.Row
-                    conn.execute("PRAGMA query_only = ON")
+                    resolved = self.db_path.resolve()
+                    uri_base = resolved.as_uri()
+                    try:
+                        conn = sqlite3.connect(
+                            f"{uri_base}?mode=ro", uri=True, timeout=10,
+                        )
+                        conn.row_factory = sqlite3.Row
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                    except sqlite3.OperationalError:
+                        if conn is not None:
+                            conn.close()
+                            conn = None
+                        wal = Path(f"{resolved}-wal")
+                        shm = Path(f"{resolved}-shm")
+                        if wal.exists() or shm.exists():
+                            raise
+                        conn = sqlite3.connect(
+                            f"{uri_base}?mode=ro&immutable=1", uri=True, timeout=10,
+                        )
+                        conn.row_factory = sqlite3.Row
+                        conn.execute("PRAGMA query_only = ON")
+                        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 else:
                     conn = self._connect_path(self.db_path)
             except sqlite3.Error as exc:
+                if conn is not None:
+                    conn.close()
                 raise RuntimeError(
                     f"cash-flow effect database unavailable: {self.db_path}: {exc}"
                 ) from exc
+            except Exception:
+                if conn is not None:
+                    conn.close()
+                raise
             try:
                 yield conn
-                conn.commit()
+                if not self.read_only:
+                    conn.commit()
             except Exception:
-                conn.rollback()
+                if not self.read_only:
+                    conn.rollback()
                 raise
             finally:
                 conn.close()
@@ -1058,6 +1086,138 @@ class CashFlowEffectStore:
                 params,
             ).fetchone()
         return dict(row) if row else None
+
+    def list_recent_scans(self, *, limit: int = 10, account: Optional[str] = None) -> list[Dict[str, Any]]:
+        """Return recent scan runs in read-only safe order without creating missing tables.
+
+        - Uses ``sanitize_scan_scope`` directly via a deterministic SQLite UDF (with a pure-SQL
+          multi-whitespace fallback for minimal stub connections) so SQL filtering BEFORE ``LIMIT``
+          is 100% single-source-of-truth with incident scope normalization (including tabs,
+          newlines, NBSP, and CJK spaces while remaining strictly case-sensitive per account).
+        - When ``account`` is specified, filters in SQL BEFORE ``LIMIT`` so only that account's
+          scans are returned and other accounts cannot evict or pollute the result.
+        - When ``account`` is ``None`` (global readback), ensures the most recent global
+          (``all``) scan runs are preserved even if many single-account scans follow them.
+        """
+        safe_limit = max(1, min(int(limit), 50))
+        ws_chars = " \t\n\r\x0b\x0c\u00a0\u3000"
+        with self._connect() as conn:
+            table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cash_flow_scan_runs'"
+            ).fetchone()
+            if not table_exists:
+                return []
+            use_udf = False
+            create_fn = getattr(conn, "create_function", None)
+            if callable(create_fn):
+                try:
+                    create_fn("mino_norm_scan_scope", 1, sanitize_scan_scope, deterministic=True)
+                    use_udf = True
+                except (TypeError, sqlite3.Error):
+                    try:
+                        create_fn("mino_norm_scan_scope", 1, sanitize_scan_scope)
+                        use_udf = True
+                    except (TypeError, sqlite3.Error):
+                        use_udf = False
+
+            if account not in (None, ""):
+                safe_acc = sanitize_account(account)
+                if not safe_acc:
+                    return []
+                target_scope = f"account:{safe_acc}"
+                if use_udf:
+                    rows = conn.execute(
+                        """
+                        SELECT scan_run_id, scope, status, started_at, completed_at, error
+                        FROM cash_flow_scan_runs
+                        WHERE mino_norm_scan_scope(scope) = ?
+                        ORDER BY started_at DESC, scan_run_id DESC
+                        LIMIT ?
+                        """,
+                        (target_scope, safe_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT scan_run_id, scope, status, started_at, completed_at, error
+                        FROM cash_flow_scan_runs
+                        WHERE (
+                            TRIM(scope, ?) = ?
+                            AND LOWER(TRIM(scope, ?)) NOT IN ('', 'all', '*')
+                        )
+                           OR (
+                               LOWER(SUBSTR(TRIM(scope, ?), 1, 8)) = 'account:'
+                               AND TRIM(SUBSTR(TRIM(scope, ?), 9), ?) = ?
+                           )
+                        ORDER BY started_at DESC, scan_run_id DESC
+                        LIMIT ?
+                        """,
+                        (ws_chars, safe_acc, ws_chars, ws_chars, ws_chars, ws_chars, safe_acc, safe_limit),
+                    ).fetchall()
+                return [dict(row) for row in rows]
+
+            global_limit = min(2, safe_limit)
+            if use_udf:
+                global_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        """
+                        SELECT scan_run_id, scope, status, started_at, completed_at, error
+                        FROM cash_flow_scan_runs
+                        WHERE mino_norm_scan_scope(scope) = 'all'
+                        ORDER BY started_at DESC, scan_run_id DESC
+                        LIMIT ?
+                        """,
+                        (global_limit,),
+                    ).fetchall()
+                ]
+            else:
+                global_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        """
+                        SELECT scan_run_id, scope, status, started_at, completed_at, error
+                        FROM cash_flow_scan_runs
+                        WHERE LOWER(TRIM(scope, ?)) IN ('', 'all', '*')
+                        ORDER BY started_at DESC, scan_run_id DESC
+                        LIMIT ?
+                        """,
+                        (ws_chars, global_limit),
+                    ).fetchall()
+                ]
+            recent_rows = [
+                dict(row)
+                for row in conn.execute(
+                    """
+                    SELECT scan_run_id, scope, status, started_at, completed_at, error
+                    FROM cash_flow_scan_runs
+                    ORDER BY started_at DESC, scan_run_id DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+            ]
+        merged: list[Dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for row in global_rows:
+            rid = str(row.get("scan_run_id") or "")
+            if rid:
+                seen_ids.add(rid)
+            merged.append(row)
+        for row in recent_rows:
+            if len(merged) >= safe_limit:
+                break
+            rid = str(row.get("scan_run_id") or "")
+            if rid and rid in seen_ids:
+                continue
+            if rid:
+                seen_ids.add(rid)
+            merged.append(row)
+        merged.sort(
+            key=lambda r: (str(r.get("started_at") or ""), str(r.get("scan_run_id") or "")),
+            reverse=True,
+        )
+        return merged[:safe_limit]
 
     def get_fingerprint(self, holding_identity: str) -> Optional[Dict[str, Any]]:
         with self._connect() as conn:

@@ -1,7 +1,7 @@
 """Shared SQLite connection, schema, and migration for operation state."""
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 import sqlite3
@@ -109,19 +109,41 @@ class OperationStateBase:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        quiesce_cm = (
-            nullcontext()
-            if self.read_only
-            else host_quiesce_shared(data_dir=self._quiesce_data_dir())
-        )
-        with quiesce_cm:
-            target = f"{self.db_path.as_uri()}?mode=ro" if self.read_only else self.db_path
-            conn = sqlite3.connect(target, timeout=10, uri=self.read_only)
+        if self.read_only:
+            resolved = self.db_path.resolve()
+            uri_base = resolved.as_uri()
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                try:
+                    conn = sqlite3.connect(f"{uri_base}?mode=ro", timeout=10, uri=True)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("PRAGMA busy_timeout = 10000")
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                except sqlite3.OperationalError:
+                    if conn is not None:
+                        conn.close()
+                        conn = None
+                    wal = Path(f"{resolved}-wal")
+                    shm = Path(f"{resolved}-shm")
+                    if wal.exists() or shm.exists():
+                        raise
+                    conn = sqlite3.connect(f"{uri_base}?mode=ro&immutable=1", timeout=10, uri=True)
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA query_only = ON")
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                yield conn
+            finally:
+                if conn is not None:
+                    conn.close()
+            return
+
+        with host_quiesce_shared(data_dir=self._quiesce_data_dir()):
+            conn = sqlite3.connect(self.db_path, timeout=10)
             try:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA busy_timeout = 10000")
-                if not self.read_only:
-                    conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA journal_mode = WAL")
                 with conn:
                     yield conn
             finally:

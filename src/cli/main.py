@@ -8,6 +8,8 @@ import sys
 import traceback
 from typing import Any, Callable, Optional, Sequence
 
+from src.version import get_app_version
+
 from .commands import CommandResult
 from .commands.account import register_account_resource
 from .commands.admin import register_admin_resource
@@ -81,14 +83,7 @@ RESOURCE_REGISTRATIONS: tuple[ResourceRegistration, ...] = (
 
 def get_cli_version() -> str:
     """Read canonical version string from repository VERSION file."""
-    version_file = REPO_ROOT / "VERSION"
-    try:
-        text = version_file.read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    except OSError:
-        pass
-    return "0.0.0"
+    return get_app_version(REPO_ROOT / "VERSION")
 
 
 def _add_global_flags(parser: argparse.ArgumentParser) -> None:

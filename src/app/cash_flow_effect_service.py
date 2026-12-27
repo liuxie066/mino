@@ -113,6 +113,22 @@ class CashFlowEffectConflictError(ValueError):
         }
 
 
+def _encode_scan_scope(account: Optional[str]) -> str:
+    """Encode a cash-flow scan scope while isolating explicit account 'all' from global 'all'."""
+    if account is None:
+        return "all"
+    cleaned = str(account).strip()
+    if not cleaned:
+        return "all"
+    if cleaned.lower().startswith("account:"):
+        raise ValueError(
+            f"cash-flow scan account must not use reserved 'account:' prefix: {cleaned!r}"
+        )
+    if cleaned.lower() in {"all", "*"}:
+        return f"account:{cleaned}"
+    return cleaned
+
+
 class CashFlowEffectService:
     """Fail-closed application boundary for every cash-flow CASH mutation."""
 
@@ -543,7 +559,7 @@ class CashFlowEffectService:
         cash_flow_dataset: Any = None,
     ) -> Dict[str, Any]:
         """Complete Feishu scan; partial reads never become successful runs."""
-        scope = account or "all"
+        scope = _encode_scan_scope(account)
         with process_lock("cash-flow-effects:scanner"):
             self._nav_history_cache.clear()
             previous_scan = self.store.latest_scan(scope=scope)
@@ -835,7 +851,7 @@ class CashFlowEffectService:
                 receipt_type="discovery",
                 scan_run_id=scan_run_id,
                 payload={
-                    "scope": account or "all",
+                    "scope": _encode_scan_scope(account),
                     "added": added,
                     "changed": changed,
                     "deleted": deleted,
@@ -1174,6 +1190,61 @@ class CashFlowEffectService:
             "count": len(effects),
         }
 
+    def list_effects_offline_readonly(
+        self,
+        *,
+        account: Optional[str] = None,
+        latest_only: bool = True,
+        states: Optional[set[str]] = None,
+    ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        """Offline read-only effect listing without touching remote storage.
+
+        Returns ``(effects, warnings)``; never crashes when ``storage is None`` and
+        emits explicit warnings when ``compensation_pending`` live ownership cannot be
+        verified offline or when a record lacks any local account attribution.
+        """
+        effects = self.store.list_effects(
+            latest_only=latest_only,
+            states=states,
+        )
+        warnings: list[Dict[str, Any]] = []
+        if not account:
+            return effects, warnings
+
+        filtered: list[Dict[str, Any]] = []
+        unverified_comp_ids: list[str] = []
+        unresolved_ids: list[str] = []
+        for effect in effects:
+            if effect.get("effect_kind") == "cash_flow" and effect.get("state") == "compensation_pending":
+                unverified_comp_ids.append(str(effect.get("effect_id") or ""))
+            local_accounts = self._effect_accounts(effect, allow_remote=False)
+            if not local_accounts:
+                unresolved_ids.append(str(effect.get("effect_id") or ""))
+                continue
+            if account in local_accounts:
+                filtered.append(effect)
+
+        if unverified_comp_ids:
+            warnings.append({
+                "code": "OFFLINE_COMPENSATION_ACCOUNT_UNVERIFIED",
+                "store_wide_unverified_count": len(unverified_comp_ids),
+                "message": (
+                    "Read-only offline listing filtered using local store history/targets without "
+                    "querying live remote cash_flow ownership; store-wide compensation_pending "
+                    f"effects with unverified live attribution: {len(unverified_comp_ids)}."
+                ),
+            })
+        if unresolved_ids:
+            warnings.append({
+                "code": "EFFECT_ACCOUNT_UNRESOLVED_OFFLINE",
+                "count": len(unresolved_ids),
+                "message": (
+                    "One or more cash-flow effects lack local account attribution and could not "
+                    "be matched offline without querying live storage."
+                ),
+            })
+        return filtered, warnings
+
     def list_effects(
         self,
         *,
@@ -1182,6 +1253,13 @@ class CashFlowEffectService:
         states: Optional[set[str]] = None,
     ) -> list[Dict[str, Any]]:
         """List by every affected account, including the previous identity."""
+        if self.storage is None:
+            effects, _ = self.list_effects_offline_readonly(
+                account=account,
+                latest_only=latest_only,
+                states=states,
+            )
+            return effects
         effects = self.store.list_effects(
             latest_only=latest_only,
             states=states,
@@ -1557,7 +1635,7 @@ class CashFlowEffectService:
         previous_source = self._verified_effect_source(previous, require_digest=require_digest) if previous else None
         return cash_flow_operations(current_source, previous_source)
 
-    def _effect_accounts(self, effect: Dict[str, Any]) -> set[str]:
+    def _effect_accounts(self, effect: Dict[str, Any], *, allow_remote: bool = True) -> set[str]:
         accounts = {
             str((effect.get("source") or {}).get("account") or ""),
             str(effect.get("account") or ""),
@@ -1568,13 +1646,23 @@ class CashFlowEffectService:
                 accounts.add(
                     str((previous.get("source") or {}).get("account") or "")
                 )
-            if effect.get("state") == "compensation_pending":
+                accounts.add(str(previous.get("account") or ""))
+            if effect.get("state") == "compensation_pending" and allow_remote and self.storage is not None:
                 accounts.add(
                     self._current_flow_accounts().get(
                         str(effect.get("record_id") or ""),
                         "",
                     )
                 )
+        raw_before = effect.get("before")
+        before_items = (
+            raw_before
+            if isinstance(raw_before, list)
+            else ([raw_before] if isinstance(raw_before, dict) else [])
+        )
+        for item in before_items:
+            if isinstance(item, dict):
+                accounts.add(str(item.get("account") or ""))
         for target in effect.get("targets") or []:
             if isinstance(target, dict):
                 accounts.add(str(target.get("account") or ""))

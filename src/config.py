@@ -392,6 +392,9 @@ def default_data_dir() -> Path:
     return Path.home() / ".mino" / "data"
 
 
+DEFAULT_DATA_DIR_ENV = "MINO_DEFAULT_DATA_DIR"
+
+
 def get_config_file() -> Path:
     """Return the active config file path.
 
@@ -1008,9 +1011,13 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
             effective_backend == "feishu"
             if key == "notifications.feishu.enabled"
             else (
-                str(default_data_dir())
-                if key == "data.dir"
-                else OPERATOR_DEFAULTS.get(key)
+                str(Path(os.environ[DEFAULT_DATA_DIR_ENV]).expanduser())
+                if (key == "data.dir" and os.environ.get(DEFAULT_DATA_DIR_ENV))
+                else (
+                    str(default_data_dir())
+                    if key == "data.dir"
+                    else OPERATOR_DEFAULTS.get(key)
+                )
             )
         )
         try:
@@ -1634,9 +1641,23 @@ def get_start_year() -> int:
 
 
 def peek_data_dir() -> Path:
-    """Resolve the active data directory (~/.mino/data by default) without creating it."""
+    """Resolve the active data directory without creating it.
+
+    Precedence:
+    1. Explicit ``MINO_DATA_DIR`` / ``PM_DATA_DIR`` environment override
+    2. Configured ``data.dir`` in active YAML config
+    3. Deployment fallback ``MINO_DEFAULT_DATA_DIR`` (exported by launcher / systemd units)
+    4. Dynamic fallback ``default_data_dir()`` (``~/.mino/data``)
+    """
     configured = get("data.dir")
-    data_dir = Path(configured).expanduser() if configured else default_data_dir()
+    if configured:
+        data_dir = Path(configured).expanduser()
+    else:
+        launcher_default = os.environ.get(DEFAULT_DATA_DIR_ENV)
+        if launcher_default:
+            data_dir = Path(launcher_default).expanduser()
+        else:
+            data_dir = default_data_dir()
     if not data_dir.is_absolute():
         data_dir = _PROJECT_ROOT / data_dir
     return data_dir
@@ -1786,11 +1807,7 @@ def get_sqlite_db_path() -> Path:
         if not path.is_absolute():
             path = _PROJECT_ROOT / path
         return path
-    configured_dir, _ = _resolve_with_source("data.dir", None)
-    data_dir = Path(str(configured_dir)).expanduser() if configured_dir else default_data_dir()
-    if not data_dir.is_absolute():
-        data_dir = _PROJECT_ROOT / data_dir
-    return data_dir / "portfolio.sqlite3"
+    return peek_data_dir() / "portfolio.sqlite3"
 
 
 def _notifications_explicitly_configured() -> tuple[Any, bool]:

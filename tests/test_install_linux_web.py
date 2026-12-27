@@ -219,16 +219,21 @@ def test_enable_without_web_still_validates_environment(installation):
 
 def test_existing_environment_preserves_yaml_data_path(installation):
     args, paths, config, _ = installation
-    config['data'] = {'dir': '/srv/yaml-data'}
+    yaml_data = paths.data_dir.parent / 'yaml-data'
+    config['data'] = {'dir': str(yaml_data)}
     config['storage']['sqlite'] = {'path': '/srv/yaml-main/db.sqlite3'}
     config['cash_flow'] = {'effects': {'db_path': '/srv/yaml-effects/db.sqlite3'}}
     paths.config_file.write_text(yaml.safe_dump(config))
     paths.env_file.write_text('PM_WEB_PORT=8768\n')
     settings, _ = install._load_install_web_settings(paths)
-    assert settings.data_dir == Path('/srv/yaml-data')
+    assert settings.data_dir == yaml_data
+    assert settings.data_dir != paths.data_dir
     assert settings.sqlite_db_path.parent == Path('/srv/yaml-main')
     assert settings.effects_db_path.parent == Path('/srv/yaml-effects')
     assert settings.port == 8768
+    with pytest.raises(RuntimeError, match='conflicts with --data-dir'):
+        install.apply_install(args)
+    args.data_dir = str(yaml_data)
     install.apply_install(args)
     assert Path(config['web']['state_dir']).stat().st_mode & 0o777 == 0o700
 
@@ -421,3 +426,77 @@ def test_r2_api_base_url_environment_preflight(installation):
     paths.env_file.write_text('PM_WEB_API_BASE_URL=http://example.com:8765\n')
     with pytest.raises(ValueError):
         install._load_install_web_settings(paths)
+
+
+def test_r46_web_unit_and_settings_align_with_mino_default_data_dir(tmp_path, monkeypatch):
+    """R46 P1-3: With HOME=/R46/home, comment-only mino.env, SQLite YAML without data.dir, and
+    --data-dir /R46/A, API unit, Web unit (Environment + ReadWritePaths), load_web_settings, and
+    launcher all align on /R46/A/portfolio.sqlite3 instead of /R46/home/.mino/data."""
+    from src.web.config import load_web_settings
+
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+
+    dir_a = tmp_path / 'A'
+    dir_a.mkdir()
+    web_state = tmp_path / 'web'
+    etc_dir = tmp_path / 'etc'
+    etc_dir.mkdir()
+    cfg_file = etc_dir / 'config.yaml'
+    cfg_file.write_text(
+        yaml.safe_dump({
+            'storage': {'backend': 'sqlite'},
+            'notifications': {'feishu': {'enabled': False}},
+            'web': {'state_dir': str(web_state)},
+        }),
+        encoding='utf-8',
+    )
+    env_file = etc_dir / 'mino.env'
+    env_file.write_text('# existing\n', encoding='utf-8')
+
+    args = install.build_parser().parse_args([
+        '--app-dir', str(tmp_path / 'app'),
+        '--config-dir', str(etc_dir),
+        '--data-dir', str(dir_a),
+        '--reports-dir', str(tmp_path / 'reports'),
+        '--systemd-dir', str(tmp_path / 'systemd'),
+        '--launcher', str(tmp_path / 'bin' / 'mino'),
+        '--run-user', pwd.getpwuid(os.getuid()).pw_name,
+        '--options-monitor-env-file', str(tmp_path / 'absent.env'),
+    ])
+    paths = install.build_paths(args)
+
+    settings, configured = install._load_install_web_settings(paths)
+    assert configured is True
+    assert settings.data_dir.resolve() == dir_a.resolve()
+    assert settings.sqlite_db_path.resolve() == (dir_a / 'portfolio.sqlite3').resolve()
+
+    web_unit = install.render_web_service_unit(paths, run_user=args.run_user, settings=settings)
+    api_unit = install.render_api_service_unit(paths, run_user=args.run_user, require_feishu_agent=False)
+    launcher = install.render_launcher(paths)
+
+    assert f'Environment=MINO_DEFAULT_DATA_DIR={paths.data_dir}' in web_unit
+    assert f'Environment=MINO_DEFAULT_DATA_DIR={paths.data_dir}' in api_unit
+    assert f'export MINO_DEFAULT_DATA_DIR="{paths.data_dir}"' in launcher
+    rw_line = next(line for line in web_unit.splitlines() if line.startswith('ReadWritePaths='))
+    assert str(paths.data_dir) in rw_line
+    assert str(fake_home / '.mino' / 'data') not in rw_line
+
+    # Direct runtime load_web_settings with unit env (MINO_DEFAULT_DATA_DIR only) resolves to dir_a,
+    # while explicit MINO_DATA_DIR or YAML data.dir still takes precedence.
+    runtime_settings = load_web_settings(
+        cfg_file,
+        environ={'MINO_DEFAULT_DATA_DIR': str(paths.data_dir)},
+        repo_root=paths.app_dir,
+    )
+    assert runtime_settings.data_dir.resolve() == dir_a.resolve()
+    assert runtime_settings.sqlite_db_path.resolve() == (dir_a / 'portfolio.sqlite3').resolve()
+
+    explicit_dir = tmp_path / 'explicit'
+    explicit_settings = load_web_settings(
+        cfg_file,
+        environ={'MINO_DEFAULT_DATA_DIR': str(paths.data_dir), 'MINO_DATA_DIR': str(explicit_dir)},
+        repo_root=paths.app_dir,
+    )
+    assert explicit_settings.data_dir.resolve() == explicit_dir.resolve()

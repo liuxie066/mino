@@ -1438,8 +1438,10 @@ class PortfolioService:
         *,
         since: Optional[str] = None,
         limit: int = 100,
+        include_resolved: bool = False,
     ) -> Dict[str, Any]:
         return self.incident_service().list_incidents(
             since=since,
             limit=limit,
+            include_resolved=include_resolved,
         )
