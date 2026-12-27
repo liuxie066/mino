@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.49 - 2026-12-27
+
+- Fix `mino cash balance` MMF transit reading and clarify README pending cash-flow semantics (#184).
+- Support signed negative Futu `pending_asset` across sync, readback, and NAV calculations (#185).
+- Add Mino Web `DESIGN.md` and refine workspace typography micro-adjustments and spacing (#186).
+- Harden the `mino.incidents.v1` contract with fail-closed redaction and `MINO_DEFAULT_DATA_DIR` path alignment (#187).
+- Introduce the personal `~/.mino/` architecture with program-only `scripts/install.sh`, standalone `scripts/prepare_release.sh`, detached background API/Web service management, and `/internal/web/v2` three-database fingerprint write guards (#189).
+
 ## 0.2.48 - 2026-12-25
 
 - Add the project-level MIT `LICENSE` and include it in runtime release archives.
