@@ -94,10 +94,10 @@ def _wrap_admin_op(
     return _handler
 
 
-def _cmd_admin_auth_init(args: argparse.Namespace, _service: Any) -> CommandResult:
-    """Interactively initialize Mino auth credentials (0700 dirs, 0600 DB, refuses overwrite)."""
-    from src.web.auth import AuthStore, AuthStoreAlreadyInitializedError, InvalidPasswordError
-    from src.web.config import load_web_settings
+def _cmd_admin_auth_status(args: argparse.Namespace, _service: Any) -> CommandResult:
+    """Read-only inspection of Mino Web authentication store status."""
+    from src.web.auth import inspect_auth_store
+    from src.web.config import detect_ambiguous_managed_web_state_dir, load_web_settings
 
     config_arg = Path(args.config).expanduser() if getattr(args, "config", None) else None
     env = dict(os.environ)
@@ -113,8 +113,105 @@ def _cmd_admin_auth_init(args: argparse.Namespace, _service: Any) -> CommandResu
     if getattr(args, "db_path", None):
         env["MINO_SQLITE_DB_PATH"] = str(Path(args.db_path).expanduser())
         env.pop("PM_SQLITE_DB_PATH", None)
+
+    ambiguous = detect_ambiguous_managed_web_state_dir(
+        config_arg, environ=env, repo_root=REPO_ROOT
+    )
+    if ambiguous is not None:
+        raise CliError(
+            "AMBIGUOUS_MANAGED_STATE_DIR",
+            f"检测到既有受管认证库 {ambiguous['legacy_auth_db_path']}，请显式传入 --state-dir 或配置 MINO_WEB_STATE_DIR / web.state_dir",
+            exit_code=1,
+            details=ambiguous,
+        )
+
+    settings = load_web_settings(config_arg, environ=env, repo_root=REPO_ROOT)
+    info = inspect_auth_store(settings.auth_db_path)
+    data = {
+        **info,
+        "state_dir": str(settings.state_dir),
+        "auth_db_path": str(settings.auth_db_path),
+    }
+    if info["status"] in {"corrupted", "unsafe_path", "unsafe_permissions"}:
+        code_map = {
+            "corrupted": "AUTH_STORE_CORRUPTED",
+            "unsafe_path": "AUTH_PATH_UNSAFE",
+            "unsafe_permissions": "AUTH_PERMISSIONS_UNSAFE",
+        }
+        raise CliError(
+            code_map[str(info["status"])],
+            str(info.get("error") or "认证库异常"),
+            exit_code=1,
+            details=data,
+        )
+
+    return CommandResult(
+        data=data,
+        meta={"command": "mino admin auth status", "admin_only": True},
+        table_renderer=lambda env_obj: render_key_values(list((env_obj.get("data") or {}).items())),
+    )
+
+
+def _cmd_admin_auth_init(args: argparse.Namespace, _service: Any) -> CommandResult:
+    """Interactively initialize Mino auth credentials (0700 dirs, 0600 DB, refuses overwrite)."""
+    from src.web.auth import (
+        AuthStore,
+        AuthStoreAlreadyInitializedError,
+        InvalidPasswordError,
+        inspect_auth_store,
+    )
+    from src.web.config import detect_ambiguous_managed_web_state_dir, load_web_settings
+
+    config_arg = Path(args.config).expanduser() if getattr(args, "config", None) else None
+    env = dict(os.environ)
+    if getattr(args, "state_dir", None):
+        env["MINO_WEB_STATE_DIR"] = str(args.state_dir)
+        env.pop("PM_WEB_STATE_DIR", None)
+    if config_arg is not None:
+        env["MINO_CONFIG_FILE"] = str(config_arg)
+        env.pop("PORTFOLIO_CONFIG_FILE", None)
+    if getattr(args, "data_dir", None):
+        env["MINO_DATA_DIR"] = str(Path(args.data_dir).expanduser())
+        env.pop("PM_DATA_DIR", None)
+    if getattr(args, "db_path", None):
+        env["MINO_SQLITE_DB_PATH"] = str(Path(args.db_path).expanduser())
+        env.pop("PM_SQLITE_DB_PATH", None)
+
+    ambiguous = detect_ambiguous_managed_web_state_dir(
+        config_arg, environ=env, repo_root=REPO_ROOT
+    )
+    if ambiguous is not None:
+        raise CliError(
+            "AMBIGUOUS_MANAGED_STATE_DIR",
+            f"检测到既有受管认证库 {ambiguous['legacy_auth_db_path']}，请显式传入 --state-dir 或配置 MINO_WEB_STATE_DIR / web.state_dir",
+            exit_code=1,
+            details=ambiguous,
+        )
+
     settings = load_web_settings(config_arg, environ=env, repo_root=REPO_ROOT)
     auth_path = settings.auth_db_path
+    existing_info = inspect_auth_store(auth_path)
+    if existing_info["status"] == "corrupted":
+        raise CliError(
+            "AUTH_STORE_CORRUPTED",
+            str(existing_info.get("error") or "认证数据库已损坏，拒绝覆盖"),
+            exit_code=1,
+            details=existing_info,
+        )
+    if existing_info["status"] == "unsafe_path":
+        raise CliError(
+            "AUTH_PATH_UNSAFE",
+            str(existing_info.get("error") or "认证路径不安全"),
+            exit_code=1,
+            details=existing_info,
+        )
+    if existing_info["status"] == "unsafe_permissions":
+        raise CliError(
+            "AUTH_PERMISSIONS_UNSAFE",
+            str(existing_info.get("error") or "认证目录或文件权限不安全，拒绝修改或初始化"),
+            exit_code=1,
+            details=existing_info,
+        )
 
     try:
         password = getpass.getpass("设置初始密码：", stream=sys.stderr)
@@ -253,6 +350,110 @@ def _cmd_admin_service_upgrade(args: argparse.Namespace, _service: Any) -> Comma
     )
 
 
+def _cmd_admin_service_api(action: str) -> Callable[[argparse.Namespace, Any], CommandResult]:
+    def _handler(args: argparse.Namespace, _service: Any) -> CommandResult:
+        from src.maintenance import local_services
+
+        try:
+            if action == "start":
+                res = local_services.api_start(
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    wait=float(getattr(args, "wait", 10.0)),
+                    allow_remote=False,
+                )
+            elif action == "stop":
+                res = local_services.api_stop(
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                )
+            elif action == "restart":
+                res = local_services.api_restart(
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    wait=float(getattr(args, "wait", 10.0)),
+                    allow_remote=False,
+                )
+            else:
+                res = local_services.api_status(
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                )
+        except local_services.LocalServiceError as exc:
+            raise CliError(exc.code, exc.message, exit_code=exc.exit_code, details=exc.details or None) from exc
+        except ValueError as exc:
+            raise CliError("INVALID_SERVICE_CONFIGURATION", str(exc), exit_code=2) from exc
+
+        payload = {k: v for k, v in res.items() if k != "success"}
+        status_label = "ok" if res.get("success") else "unavailable"
+        return CommandResult(
+            data=payload,
+            status=status_label,
+            meta={"command": f"mino admin service api {action}", "admin_only": True},
+            table_renderer=lambda env_obj: render_key_values(list((env_obj.get("data") or {}).items())),
+        )
+
+    return _handler
+
+
+def _cmd_admin_service_web(action: str) -> Callable[[argparse.Namespace, Any], CommandResult]:
+    def _handler(args: argparse.Namespace, _service: Any) -> CommandResult:
+        from src.maintenance import local_services
+
+        cfg = Path(args.config).expanduser() if getattr(args, "config", None) else None
+        try:
+            if action == "start":
+                res = local_services.web_start(
+                    config_path=cfg,
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    state_dir=getattr(args, "state_dir", None),
+                    check_account=getattr(args, "check_account", None),
+                    wait=float(getattr(args, "wait", 10.0)),
+                )
+            elif action == "stop":
+                res = local_services.web_stop(
+                    config_path=cfg,
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    state_dir=getattr(args, "state_dir", None),
+                )
+            elif action == "restart":
+                res = local_services.web_restart(
+                    config_path=cfg,
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    state_dir=getattr(args, "state_dir", None),
+                    check_account=getattr(args, "check_account", None),
+                    wait=float(getattr(args, "wait", 10.0)),
+                )
+            else:
+                res = local_services.web_status(
+                    config_path=cfg,
+                    host=getattr(args, "host", None),
+                    port=getattr(args, "port", None),
+                    state_dir=getattr(args, "state_dir", None),
+                    check_account=getattr(args, "check_account", None),
+                )
+        except local_services.LocalServiceError as exc:
+            raise CliError(exc.code, exc.message, exit_code=exc.exit_code, details=exc.details or None) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise CliError("INVALID_WEB_CONFIGURATION", str(exc), exit_code=2) from exc
+
+        payload = {k: v for k, v in res.items() if k != "success"}
+        warnings = tuple(res.get("warnings") or ())
+        status_label = "ok" if res.get("success") else "unavailable"
+        return CommandResult(
+            data=payload,
+            status=status_label,
+            warnings=warnings,
+            meta={"command": f"mino admin service web {action}", "admin_only": True},
+            table_renderer=lambda env_obj: render_key_values(list((env_obj.get("data") or {}).items())),
+        )
+
+    return _handler
+
+
 def _cmd_admin_config_scheduled_scope(args: argparse.Namespace, _service: Any) -> CommandResult:
     """Resolve explicit scheduled NAV and Futu scopes (read-only, zero network/writes)."""
     shell_kv = bool(getattr(args, "shell_kv", False))
@@ -351,7 +552,27 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         )
 
     _reg("ls", "Show local configuration and environment summary (offline, zero network).", examples=("mino admin ls --json",))
-    _reg("config init", "Preview or create config.yaml without overwriting.", mutating=True, confirm=True, examples=("mino admin config init --json",))
+    _reg(
+        "config init",
+        "Preview or create config.yaml without overwriting (byte-identical template when called without personal options; unified personal SQLite config when personal options are passed).",
+        mutating=True,
+        confirm=True,
+        params=(
+            ParameterSpec("account", ("--account",), "string", description="Initial portfolio account slug for personal SQLite config."),
+            ParameterSpec("cutover_date", ("--cutover-date",), "date", description="Frozen Beijing cash-flow cutover date (YYYY-MM-DD)."),
+            ParameterSpec("manual_only", ("--manual-only",), "boolean", default=False, description="Render manual-only SQLite config with empty futu.profiles and local loopback Web settings."),
+            ParameterSpec("init_data_dir", ("--init-data-dir",), "string", description="Data directory written into config.yaml (default ~/.mino/data)."),
+            ParameterSpec("web_state_dir", ("--web-state-dir",), "string", description="Web state directory written into config.yaml (default ~/.mino/web)."),
+            ParameterSpec("web_port", ("--web-port",), "integer", description="Loopback Web port written into config.yaml (default 8767)."),
+            ParameterSpec("apply", ("--apply",), "boolean", default=False, description="Write config.yaml (requires --confirm)."),
+            ParameterSpec("confirm", ("--confirm",), "boolean", default=False, description="Explicit confirmation required with --apply."),
+        ),
+        examples=(
+            "mino admin config init --json",
+            "mino admin config init --account main --cutover-date 2026-12-27 --manual-only --json",
+            "mino admin config init --account main --cutover-date 2026-12-27 --manual-only --apply --confirm --json",
+        ),
+    )
     _reg("config inspect", "Show effective config values and sources (redacted by default).", examples=("mino admin config inspect --json",))
     _reg("config doctor", "Validate deployment configuration.", examples=("mino admin config doctor --json",))
     _reg("config quality-preflight", "Validate quality token and account scope.", examples=("mino admin config quality-preflight --json",))
@@ -420,6 +641,56 @@ def _register_schemas(registry: SchemaRegistry) -> None:
     )
 
     _reg("service upgrade", "Preview or activate a prepared Linux release upgrade.", mutating=True, confirm=True)
+    for svc_action, svc_desc, svc_mut in (
+        ("start", "Start the detached loopback Mino HTTP API in the background (survives terminal close, manual start after reboot).", True),
+        ("stop", "Stop the verified Mino HTTP API background process for this instance.", True),
+        ("restart", "Restart the detached loopback Mino HTTP API for this instance.", True),
+        ("status", "Inspect status, health, PID identity, and ledger binding of the local Mino HTTP API.", False),
+    ):
+        _reg(
+            f"service api {svc_action}",
+            svc_desc,
+            mutating=svc_mut,
+            confirm=False,
+            params=(
+                ParameterSpec("host", ("--host",), "string", description="Loopback bind/status host override."),
+                ParameterSpec("port", ("--port",), "integer", description="Loopback bind/status port override."),
+                *(
+                    (ParameterSpec("wait", ("--wait",), "number", default=10.0, description="Seconds to wait for /health readiness."),)
+                    if svc_action in {"start", "restart"}
+                    else ()
+                ),
+            ),
+            examples=(f"mino admin service api {svc_action} --json",),
+        )
+    for svc_action, svc_desc, svc_mut in (
+        ("start", "Start the detached loopback Mino Web server in the background (requires initialized auth and readable ledger; survives terminal close).", True),
+        ("stop", "Stop the verified Mino Web background process for this instance.", True),
+        ("restart", "Restart the detached loopback Mino Web server for this instance.", True),
+        ("status", "Inspect status, /login availability, auth readiness, visible accounts, and API ledger binding of local Mino Web.", False),
+    ):
+        _reg(
+            f"service web {svc_action}",
+            svc_desc,
+            mutating=svc_mut,
+            confirm=False,
+            params=(
+                ParameterSpec("host", ("--host",), "string", description="Loopback listen IP override."),
+                ParameterSpec("port", ("--port",), "integer", description="Loopback listen port override."),
+                ParameterSpec("state_dir", ("--state-dir",), "string", description="Override web state directory."),
+                *(
+                    (ParameterSpec("check_account", ("--check-account",), "string", description="Verify whether account_id is included in web.visible_accounts without modifying config."),)
+                    if svc_action in {"start", "restart", "status"}
+                    else ()
+                ),
+                *(
+                    (ParameterSpec("wait", ("--wait",), "number", default=10.0, description="Seconds to wait for /login HTTP 200 readiness."),)
+                    if svc_action in {"start", "restart"}
+                    else ()
+                ),
+            ),
+            examples=(f"mino admin service web {svc_action} --json",),
+        )
 
     for job_act, desc, mut, conf in (
         ("daily", "Calculate daily NAV and position distribution (dry-run by default).", True, True),
@@ -454,6 +725,16 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         ),
         examples=("mino admin auth init --username user --json",),
     )
+    _reg(
+        "auth status",
+        "Read-only status check for auth.sqlite3 (not_initialized / ready / corrupted / unsafe_path).",
+        mutating=False,
+        confirm=False,
+        params=(
+            ParameterSpec("state_dir", ("--state-dir",), "string", description="Override web state directory."),
+        ),
+        examples=("mino admin auth status --json",),
+    )
 
 
 # ========== Parser Registration ==========
@@ -482,6 +763,12 @@ def register_admin_resource(
     cfg_sub = p_cfg.add_subparsers(dest="subaction", metavar="<config-action>")
 
     p_cfg_init = cfg_sub.add_parser("init", parents=[shared_parent], help="Preview or create config.yaml without overwriting.")
+    p_cfg_init.add_argument("--account", default=None, help="Initial portfolio account slug for personal SQLite config.")
+    p_cfg_init.add_argument("--cutover-date", default=None, help="Frozen Beijing cash-flow cutover date (YYYY-MM-DD).")
+    p_cfg_init.add_argument("--manual-only", action="store_true", default=False, help="Render manual-only SQLite config with empty futu.profiles and local Web defaults.")
+    p_cfg_init.add_argument("--init-data-dir", default=None, help="Data directory written into config.yaml (default ~/.mino/data).")
+    p_cfg_init.add_argument("--web-state-dir", default=None, help="Web state directory written into config.yaml (default ~/.mino/web).")
+    p_cfg_init.add_argument("--web-port", type=int, default=None, help="Loopback Web port written into config.yaml (default 8767).")
     p_cfg_init.add_argument("--apply", action="store_true")
     p_cfg_init.add_argument("--confirm", action="store_true")
     p_cfg_init.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_config_init, command_label="mino admin config init"), needs_service=False)
@@ -574,12 +861,35 @@ def register_admin_resource(
     p_leg.add_argument("--confirm", action="store_true", default=False, help="Explicit confirmation for --apply or --rollback.")
     p_leg.set_defaults(handler=_cmd_admin_migrate_legacy, needs_service=False)
 
-    # 7. service upgrade
-    p_svc = admin_sub.add_parser("service", parents=[shared_parent], help="Controlled deployment operations.")
+    # 7. service {upgrade, api, web}
+    p_svc = admin_sub.add_parser("service", parents=[shared_parent], help="Controlled release activation and independent local API/Web background services.")
     svc_sub = p_svc.add_subparsers(dest="subaction", metavar="<service-action>")
     p_upg = svc_sub.add_parser("upgrade", parents=[shared_parent], help="Preview or activate a prepared Linux release.")
     p_upg.add_argument("arguments", nargs=argparse.REMAINDER)
     p_upg.set_defaults(handler=_cmd_admin_service_upgrade, needs_service=False, suppress_handler_stdout=False)
+
+    p_svc_api = svc_sub.add_parser("api", parents=[shared_parent], help="Manage the detached local loopback Mino HTTP API.")
+    svc_api_sub = p_svc_api.add_subparsers(dest="service_api_cmd", metavar="<api-action>")
+    for api_act in ("start", "stop", "restart", "status"):
+        p_act = svc_api_sub.add_parser(api_act, parents=[shared_parent], help=f"{api_act} local loopback Mino HTTP API.")
+        p_act.add_argument("--host", default=None, help="Loopback bind/status host override.")
+        p_act.add_argument("--port", type=int, default=None, help="Loopback bind/status port override.")
+        if api_act in {"start", "restart"}:
+            p_act.add_argument("--wait", type=float, default=10.0, help="Seconds to wait for /health readiness.")
+        p_act.set_defaults(handler=_cmd_admin_service_api(api_act), needs_service=False)
+
+    p_svc_web = svc_sub.add_parser("web", parents=[shared_parent], help="Manage the detached local loopback Mino Web server.")
+    svc_web_sub = p_svc_web.add_subparsers(dest="service_web_cmd", metavar="<web-action>")
+    for web_act in ("start", "stop", "restart", "status"):
+        p_act = svc_web_sub.add_parser(web_act, parents=[shared_parent], help=f"{web_act} local loopback Mino Web server.")
+        p_act.add_argument("--host", default=None, help="Loopback listen IP override.")
+        p_act.add_argument("--port", type=int, default=None, help="Loopback listen port override.")
+        p_act.add_argument("--state-dir", default=None, help="Override web state directory.")
+        if web_act in {"start", "restart", "status"}:
+            p_act.add_argument("--check-account", default=None, help="Check whether account_id is included in web.visible_accounts without modifying config.")
+        if web_act in {"start", "restart"}:
+            p_act.add_argument("--wait", type=float, default=10.0, help="Seconds to wait for /login HTTP 200 readiness.")
+        p_act.set_defaults(handler=_cmd_admin_service_web(web_act), needs_service=False)
 
     # 8. job {daily, daily-job, init-nav, nav-record, nav-duplicates, nav-evidence, quality-refresh, report}
     p_job = admin_sub.add_parser("job", parents=[shared_parent], help="Scheduled NAV, quality-refresh, and report jobs.")
@@ -905,10 +1215,13 @@ def register_admin_resource(
     p_af_mp.add_argument("--confirm", action="store_true")
     p_af_mp.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_futu_mmf_publish, command_label="mino admin audit futu mmf-publish"), needs_service=False)
 
-    # 10. auth init
+    # 10. auth {init, status}
     p_auth = admin_sub.add_parser("auth", parents=[shared_parent], help="Manage Mino login credentials.")
     auth_sub = p_auth.add_subparsers(dest="subaction", metavar="<auth-action>")
     p_auth_init = auth_sub.add_parser("init", parents=[shared_parent], help="Interactively initialize login account in auth.sqlite3.")
     p_auth_init.add_argument("--username", default="user", help="Login username (default: user).")
     p_auth_init.add_argument("--state-dir", default=None, help="Override web state directory.")
     p_auth_init.set_defaults(handler=_cmd_admin_auth_init, needs_service=False, suppress_handler_stdout=False)
+    p_auth_status = auth_sub.add_parser("status", parents=[shared_parent], help="Inspect auth.sqlite3 status (read-only).")
+    p_auth_status.add_argument("--state-dir", default=None, help="Override web state directory.")
+    p_auth_status.set_defaults(handler=_cmd_admin_auth_status, needs_service=False)

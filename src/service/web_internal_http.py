@@ -1,4 +1,5 @@
 """Private loopback routes for Mino; excluded from every public OpenAPI contract."""
+import hmac
 import re
 import time
 
@@ -6,13 +7,84 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 
+from src import config
 from src.app.cash_flow_effect_store import EffectApplyingProtectedError
 from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
+from src.app.operation_state_store import OperationStateStore
 from src.domain.cash_flow_effect_inputs import effect_outcome
 from src.domain.holding_mutations import HoldingMutationConflictError
+from src.web.write_client import (
+    LEDGER_FINGERPRINT_HEADER,
+    is_valid_ledger_fingerprint,
+    resolve_ledger_identity,
+)
 from src.web.schemas import BEIJING, beijing
 
-router = APIRouter(prefix='/internal/web/v1', include_in_schema=False)
+router = APIRouter(prefix='/internal/web/v2', include_in_schema=False)
+
+
+def _resolve_server_ledger_identity(service) -> dict:
+    from pathlib import Path
+
+    storage = getattr(service, 'storage', None)
+    effect_store = None
+    op_store = getattr(service, '_operation_state_store', None)
+    if storage is None and hasattr(service, 'cash_flow_api_service'):
+        try:
+            cf_svc = service.cash_flow_api_service()
+        except Exception:
+            cf_svc = None
+        if cf_svc is not None:
+            storage = getattr(cf_svc, 'storage', None)
+            effect_store = getattr(cf_svc, 'effect_store', None)
+            if op_store is None:
+                op_store = getattr(cf_svc, 'operation_store', None)
+    if storage is None and hasattr(service, 'manual_holding_service'):
+        try:
+            mh_svc = service.manual_holding_service()
+        except Exception:
+            mh_svc = None
+        if mh_svc is not None:
+            storage = getattr(mh_svc, 'storage', None)
+            if effect_store is None:
+                effect_store = getattr(mh_svc, 'effect_store', None)
+
+    backend = str(getattr(storage, 'backend_name', '') or config.get_storage_backend()).strip().lower()
+    if backend != 'sqlite':
+        raise RuntimeError('UNSUPPORTED_STORAGE_BACKEND')
+    sqlite_path = getattr(storage, 'db_path', None) or config.get_sqlite_db_path()
+    data_dir = Path(getattr(storage, 'data_dir', None) or config.peek_data_dir())
+    if effect_store is not None and getattr(effect_store, 'db_path', None) is not None:
+        effects_path = Path(effect_store.db_path)
+    else:
+        configured_effects = config.get('cash_flow.effects.db_path')
+        if configured_effects not in (None, ''):
+            eff_candidate = Path(str(configured_effects)).expanduser()
+            effects_path = eff_candidate if eff_candidate.is_absolute() else (data_dir / eff_candidate)
+        else:
+            effects_path = data_dir / 'cash_flow_effects.sqlite3'
+    if op_store is not None and getattr(op_store, 'db_path', None) is not None:
+        op_path = Path(op_store.db_path)
+    else:
+        op_path = OperationStateStore.resolve_db_path_read_only(data_dir=data_dir)
+    return resolve_ledger_identity(
+        sqlite_db_path=sqlite_path,
+        effects_db_path=effects_path,
+        operation_state_db_path=op_path,
+        data_dir=data_dir,
+    )
+
+
+@router.get('/ledger-identity')
+def ledger_identity(request: Request):
+    try:
+        identity = _resolve_server_ledger_identity(request.app.state.portfolio_service)
+        return JSONResponse({'success': True, **identity}, status_code=200)
+    except RuntimeError as exc:
+        code = str(exc) if str(exc) == 'UNSUPPORTED_STORAGE_BACKEND' else 'WRITE_BACKEND_UNAVAILABLE'
+        return JSONResponse({'success': False, 'error_code': code}, status_code=503)
+    except Exception:
+        return JSONResponse({'success': False, 'error_code': 'WRITE_BACKEND_UNAVAILABLE'}, status_code=503)
 
 
 def _sanitize_effect(effect):
@@ -33,6 +105,19 @@ def _sanitize_effect(effect):
 def _call(request, operation, *, effect_operation=False, holding_operation=False):
     try:
         service = request.app.state.portfolio_service
+        expected_fp = request.headers.get(LEDGER_FINGERPRINT_HEADER, '').strip()
+        if not is_valid_ledger_fingerprint(expected_fp):
+            return JSONResponse({'success': False, 'error_code': 'LEDGER_MISMATCH'}, status_code=409)
+        try:
+            server_identity = _resolve_server_ledger_identity(service)
+        except RuntimeError as exc:
+            if str(exc) == 'UNSUPPORTED_STORAGE_BACKEND':
+                return JSONResponse({'success': False, 'error_code': 'UNSUPPORTED_STORAGE_BACKEND'}, status_code=503)
+            return JSONResponse({'success': False, 'error_code': 'WRITE_BACKEND_UNAVAILABLE'}, status_code=503)
+        except Exception:
+            return JSONResponse({'success': False, 'error_code': 'WRITE_BACKEND_UNAVAILABLE'}, status_code=503)
+        if not hmac.compare_digest(expected_fp, server_identity['ledger_fingerprint']):
+            return JSONResponse({'success': False, 'error_code': 'LEDGER_MISMATCH'}, status_code=409)
         result = operation(service.manual_holding_service() if holding_operation else service.cash_flow_api_service())
         if effect_operation and result.get('success') is False and result.get('status') in {'compensation_pending', 'correction_required'}:
             code = 'EFFECT_COMPENSATION_PENDING' if result['status'] == 'compensation_pending' else 'EFFECT_CORRECTION_REQUIRED'

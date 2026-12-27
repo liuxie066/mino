@@ -8,6 +8,9 @@ def seed_portfolio(settings):
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(settings.sqlite_db_path) as c:
         c.executescript(V1_SCHEMA_DDL)
+        c.execute(
+            "INSERT OR REPLACE INTO db_meta(key, value, updated_at_utc) VALUES ('database_id', 'seed-portfolio-db-01', '2026-12-18T00:00:00Z')"
+        )
         def insert(table, **row):
             c.execute(f"INSERT INTO {table} ({','.join(row)}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
         for account in ('acct_primary', 'acct_secondary', 'acct_hidden'):

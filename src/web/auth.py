@@ -47,6 +47,181 @@ class AuthStoreAlreadyInitializedError(AuthError):
     """Raised when attempting to overwrite an already initialized auth database."""
 
 
+class AuthStoreCorruptedError(AuthError):
+    """Raised when an existing auth database is unreadable or structurally corrupted."""
+
+
+def inspect_auth_store(path: str | Path) -> dict[str, object]:
+    """Read-only inspection of auth.sqlite3 status without creating or modifying files."""
+    try:
+        safe_state_dir, safe_auth_dir, safe_db_path = _resolve_safe_auth_paths(
+            path, check_file=False
+        )
+    except AuthError as exc:
+        return {
+            "status": "unsafe_path",
+            "initialized": False,
+            "user_count": 0,
+            "auth_db_path": str(Path(path).expanduser()),
+            "error": str(exc),
+        }
+
+    if not os.path.lexists(safe_db_path):
+        return {
+            "status": "not_initialized",
+            "initialized": False,
+            "user_count": 0,
+            "state_dir": str(safe_state_dir),
+            "auth_db_path": str(safe_db_path),
+            "error": None,
+        }
+
+    try:
+        _, auth_dir, db_path = _resolve_safe_auth_paths(path, check_file=True)
+    except (AuthError, OSError) as exc:
+        return {
+            "status": "unsafe_path",
+            "initialized": False,
+            "user_count": 0,
+            "state_dir": str(safe_state_dir),
+            "auth_db_path": str(safe_db_path),
+            "error": str(exc),
+        }
+
+    state_mode = stat.S_IMODE(safe_state_dir.lstat().st_mode)
+    dir_mode = stat.S_IMODE(auth_dir.lstat().st_mode)
+    file_mode = stat.S_IMODE(db_path.lstat().st_mode)
+    permissions_ok = (state_mode == 0o700 and dir_mode == 0o700 and file_mode == 0o600)
+
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f"{db_path.as_uri()}?mode=ro",
+            uri=True,
+            timeout=5.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        quick_rows = conn.execute("PRAGMA quick_check").fetchall()
+        if [str(row[0]) for row in quick_rows] != ["ok"]:
+            raise sqlite3.DatabaseError("PRAGMA quick_check failed")
+
+        required_tables = {
+            "users": {"id", "username", "algorithm", "salt", "password_hash"},
+            "sessions": {"token_hash", "user_id", "csrf", "expires"},
+        }
+        for table_name, required_cols in required_tables.items():
+            table_row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            if table_row is None:
+                raise sqlite3.DatabaseError(f"missing required table: {table_name}")
+            col_rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+            present_cols = {str(r["name"]) for r in col_rows}
+            missing_cols = sorted(required_cols - present_cols)
+            if missing_cols:
+                raise sqlite3.DatabaseError(
+                    f"table {table_name} missing required columns: {', '.join(missing_cols)}"
+                )
+
+        # Verify session join query executes cleanly in read-only mode.
+        conn.execute(
+            "SELECT COUNT(*) FROM sessions JOIN users ON users.id = sessions.user_id"
+        ).fetchone()
+
+        user_rows = conn.execute(
+            "SELECT id, username, algorithm, salt, password_hash FROM users"
+        ).fetchall()
+        user_count = len(user_rows)
+        if user_count != 1:
+            return {
+                "status": "corrupted",
+                "initialized": False,
+                "user_count": user_count,
+                "state_dir": str(safe_state_dir),
+                "auth_db_path": str(db_path),
+                "state_dir_mode": oct(state_mode),
+                "dir_mode": oct(dir_mode),
+                "file_mode": oct(file_mode),
+                "permissions_ok": permissions_ok,
+                "error": (
+                    "认证数据库已存在但缺少有效登录账号"
+                    if user_count == 0
+                    else f"认证数据库账号数异常（预期 1，实际 {user_count}）"
+                ),
+            }
+
+        user = user_rows[0]
+        if (
+            not valid_username(user["username"])
+            or user["algorithm"] != ALGORITHM
+            or not isinstance(user["salt"], (bytes, bytearray))
+            or len(user["salt"]) < 16
+            or not isinstance(user["password_hash"], (bytes, bytearray))
+            or len(user["password_hash"]) != SCRYPT_DKLEN
+        ):
+            return {
+                "status": "corrupted",
+                "initialized": False,
+                "user_count": user_count,
+                "state_dir": str(safe_state_dir),
+                "auth_db_path": str(db_path),
+                "state_dir_mode": oct(state_mode),
+                "dir_mode": oct(dir_mode),
+                "file_mode": oct(file_mode),
+                "permissions_ok": permissions_ok,
+                "error": "认证数据库用户凭据记录格式非法或已损坏",
+            }
+
+        if not permissions_ok:
+            return {
+                "status": "unsafe_permissions",
+                "initialized": False,
+                "user_count": user_count,
+                "state_dir": str(safe_state_dir),
+                "auth_db_path": str(db_path),
+                "state_dir_mode": oct(state_mode),
+                "dir_mode": oct(dir_mode),
+                "file_mode": oct(file_mode),
+                "permissions_ok": False,
+                "error": (
+                    f"认证目录或文件权限不安全（要求 state_dir=0o700, auth=0o700, db=0o600；"
+                    f"实际 state_dir={oct(state_mode)}, auth={oct(dir_mode)}, db={oct(file_mode)}）"
+                ),
+            }
+
+        return {
+            "status": "ready",
+            "initialized": True,
+            "user_count": user_count,
+            "state_dir": str(safe_state_dir),
+            "auth_db_path": str(db_path),
+            "state_dir_mode": oct(state_mode),
+            "dir_mode": oct(dir_mode),
+            "file_mode": oct(file_mode),
+            "permissions_ok": True,
+            "error": None,
+        }
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return {
+            "status": "corrupted",
+            "initialized": False,
+            "user_count": 0,
+            "state_dir": str(safe_state_dir),
+            "auth_db_path": str(db_path),
+            "state_dir_mode": oct(state_mode),
+            "dir_mode": oct(dir_mode),
+            "file_mode": oct(file_mode),
+            "permissions_ok": permissions_ok,
+            "error": f"认证数据库不可读或已损坏: {type(exc).__name__} ({exc})",
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def database_path(state_dir: str | Path) -> Path:
     """Return the canonical auth database path inside state_dir."""
     return Path(state_dir) / "auth" / "auth.sqlite3"

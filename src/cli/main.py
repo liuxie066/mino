@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import sys
 import traceback
@@ -184,8 +185,8 @@ def _wants_debug_from_raw_argv(argv: Sequence[str]) -> bool:
 def _extract_schema_target(
     argv: Sequence[str],
     registry: SchemaRegistry,
-) -> Optional[tuple[Optional[str], Optional[str], Optional[str]]]:
-    """If --schema is requested, return (resource, action, subaction) without requiring business flags."""
+) -> Optional[tuple[Optional[str], tuple[str, ...]]]:
+    """If --schema is requested, return (resource, action_parts) without requiring business flags."""
     has_schema = False
     positionals: list[str] = []
     skip_next = False
@@ -202,12 +203,14 @@ def _extract_schema_target(
         if token in _GLOBAL_VALUE_FLAGS:
             skip_next = True
             continue
-        # Once the target command (2-level non-nested or 3-level nested) is already resolved,
-        # ignore all subsequent flags and their option values; only keep scanning for --schema.
-        target_resolved = (
-            len(positionals) >= 3
-            or (len(positionals) == 2 and not registry.has_action_group(positionals[0], positionals[1]))
-        )
+        # Once the target command is resolved to a leaf command (not an action group),
+        # ignore subsequent flags and option values; keep scanning only for --schema.
+        target_resolved = False
+        if len(positionals) >= 2:
+            resource = positionals[0]
+            joined = " ".join(positionals[1:])
+            if not registry.has_action_group(resource, joined):
+                target_resolved = True
         if target_resolved:
             continue
         if token.startswith("-"):
@@ -219,9 +222,8 @@ def _extract_schema_target(
     if not has_schema:
         return None
     resource = positionals[0] if len(positionals) >= 1 else None
-    action = positionals[1] if len(positionals) >= 2 else None
-    subaction = positionals[2] if len(positionals) >= 3 else None
-    return (resource, action, subaction)
+    action_parts = tuple(positionals[1:])
+    return (resource, action_parts)
 
 
 def _emit_error(
@@ -275,7 +277,7 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
     # Intercept --schema before argparse enforces required business options.
     schema_target = _extract_schema_target(raw_argv, registry)
     if schema_target is not None:
-        resource, action, subaction = schema_target
+        resource, action_parts = schema_target
         if resource is None:
             payload = registry.render_root_schema(cli_version=cli_version)
         elif not registry.has_resource(resource):
@@ -288,11 +290,15 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
                 ),
                 output_format="json",
             )
-        elif action is None:
+        elif not action_parts:
             payload = registry.render_resource_schema(resource, cli_version=cli_version)
-        elif subaction is not None:
-            combined = f"{action} {subaction}"
-            if not registry.has_command(resource, combined):
+        else:
+            combined = " ".join(action_parts)
+            if registry.has_command(resource, combined):
+                payload = registry.render_command_schema(resource, combined, cli_version=cli_version)
+            elif registry.has_action_group(resource, combined):
+                payload = registry.render_action_group_schema(resource, combined, cli_version=cli_version)
+            else:
                 return _emit_error(
                     CliError(
                         "UNKNOWN_COMMAND",
@@ -302,21 +308,6 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
                     ),
                     output_format="json",
                 )
-            payload = registry.render_command_schema(resource, combined, cli_version=cli_version)
-        elif registry.has_command(resource, action):
-            payload = registry.render_command_schema(resource, action, cli_version=cli_version)
-        elif registry.has_action_group(resource, action):
-            payload = registry.render_action_group_schema(resource, action, cli_version=cli_version)
-        else:
-            return _emit_error(
-                CliError(
-                    "UNKNOWN_COMMAND",
-                    f"unknown action for --schema: {resource} {action}",
-                    exit_code=2,
-                    details={"resource": resource, "action": action},
-                ),
-                output_format="json",
-            )
         sys.stdout.write(json_dumps(payload) + "\n")
         return 0
 
@@ -376,6 +367,24 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
 
     previous_env: dict[str, Optional[str]] = {}
     try:
+        args._inherited_path_env = {
+            key: os.environ[key]
+            for key in (
+                "MINO_CONFIG_FILE",
+                "PORTFOLIO_CONFIG_FILE",
+                "MINO_DATA_DIR",
+                "PM_DATA_DIR",
+                "MINO_SQLITE_DB_PATH",
+                "PM_SQLITE_DB_PATH",
+                "MINO_CASH_FLOW_EFFECTS_DB_PATH",
+                "PM_CASH_FLOW_EFFECTS_DB_PATH",
+                "MINO_OPERATION_STATE_DB_PATH",
+                "PM_OPERATION_STATE_DB_PATH",
+                "MINO_WEB_STATE_DIR",
+                "PM_WEB_STATE_DIR",
+            )
+            if key in os.environ
+        }
         previous_env = apply_runtime_env_overrides(args)
         if suppress_handler_stdout:
             with suppress_stdout(debug=debug):

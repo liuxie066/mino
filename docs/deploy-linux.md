@@ -33,60 +33,31 @@
 systemd 路径；两个 Feishu App Secret 只通过 systemd encrypted credentials
 进入各自服务。
 
-## 安装
+## 安装与系统部署（职责分离）
 
-推荐入口：
+- **纯程序安装（macOS / Linux 共用）**：`scripts/install.sh` 仅安装官方正式 Release（校验非草稿、非预发布与 `SHA256SUMS`）、创建 `.venv`、安装 `requirements.txt` 并验收 `pip check`、`./mino --version` 与 `./mino --schema`，不写配置、不建库、不注册 systemd/launchd。
+- **版本升级准备（在线或离线共享 wheel）**：`scripts/prepare_release.sh --ref vX.Y.Z --dir /opt/mino/releases/X.Y.Z [--wheel-dir <wheels>]`（与 `scripts/install.sh` 共用程序准备函数）。
+- **Linux 受管 systemd 部署**：使用独立的 `scripts/install_linux.py`（通过已准备好的虚拟环境 `./.venv/bin/python scripts/install_linux.py` 调用）。
 
-```bash
-# 在解压后的运行包中准备 venv 并查看 system asset 计划，不写 config/env/unit
-sudo scripts/install.sh
-```
-
-这个 bootstrap installer 会：
-
-- 清理继承的 `PYTHONPATH` / `PYTHONHOME`，避免装错 checkout。
-- 默认下载最新稳定 Release 的运行包并校验 `SHA256SUMS`，或复用当前解压的运行包。
-- 安装或更新运行目录，保留已有 `.venv`、个人配置和运行数据；不清理额外本地文件。
-- 创建 `.venv` 并安装 `requirements.txt`。
-- 生成稳定启动命令 `/usr/local/bin/mino`。
-- 调用 `scripts/install_linux.py` 验证已准备的 config，再写入 env/systemd 文件。
-- 将 runtime data/reports 目录交给 `--run-user`，确保该用户可创建和恢复
-  `mino_operation_state.sqlite3`；数据库文件自身保持 `0600`。
-
-如果希望安装脚本自己从 GitHub 拉取指定版本：
+示例：先用 `scripts/install.sh`（或 `scripts/prepare_release.sh`）准备程序目录：
 
 ```bash
-sudo bash -c 'curl -fsSL https://raw.githubusercontent.com/liuxie066/mino/main/scripts/install.sh | bash -s -- --ref v0.2.14'
+# 全新安装正式版程序到指定目录（个人默认 ~/.mino/current；受管 Linux 可指定 /opt/mino/releases/X.Y.Z）
+bash scripts/install.sh --dir /opt/mino/current [--ref vX.Y.Z] [--pip-index-url https://mirrors.aliyun.com/pypi/simple/]
 ```
 
-省略 `--ref` 使用最新稳定 Release。运行包模式只接受 `vX.Y.Z`，没有运行包或
-校验失败时停止，不回退到完整仓库。重新运行已解压目录内的安装脚本默认复用该
-版本；升级时显式指定目标 `--ref vX.Y.Z`。
-
-开发或维护已有 Git 部署时使用 `scripts/install.sh --source --ref main`，也可
-固定 tag。该模式保留完整开发文件，且只在显式选择时使用；安装器拒绝把已有 Git
-目录自动转为运行包安装。原有 Git 部署升级后重新生成资产也须加 `--source`。
-
-如果网络环境对 PyPI 慢或不稳定，可以指定镜像：
-
-```bash
-sudo scripts/install.sh --apply --pip-index-url https://mirrors.aliyun.com/pypi/simple/
-```
-
-底层 Python 安装器仍然可直接使用：
+再进入已准备好的程序目录，由独立 Linux 部署入口审计计划并按授权写入 systemd/env/launcher：
 
 ```bash
 cd /opt/mino/current
-python3 -m venv .venv
-./.venv/bin/pip install -U pip
-./.venv/bin/pip install -r requirements.txt
-
 # 先审计计划，不写系统文件
 ./.venv/bin/python scripts/install_linux.py --json
 
 # 仅在下文 canonical 角色映射和两份 encrypted credentials 都已验证后执行
 sudo ./.venv/bin/python scripts/install_linux.py --apply
 ```
+
+旧一体化参数（如 `scripts/install.sh --apply`、`--enable-*`、`--prepare-offline`、`--source`）已一次性退役，传给 `scripts/install.sh` 会直接退出码 2 并指向上述对应入口。开发或维护已有 Git 源码部署时，请手工 `git clone` 并创建 `.venv`，再使用 `./.venv/bin/python scripts/install_linux.py` 渲染受管资产。
 
 安装脚本会验证但不生成、不覆盖
 `/etc/mino/config.yaml`。验证通过后生成：
@@ -176,7 +147,8 @@ systemd-ask-password "Listener App Secret" | \
   /etc/credstore.encrypted/mino-feishu-listener-app-secret
 
 # canonical 非秘密映射与两份 encrypted credentials 就绪后才写部署资产
-sudo scripts/install.sh --apply
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply
 ```
 
 任何曾出现在聊天、日志或明文配置中的 Secret 都必须先在飞书后台轮换，不能把已
@@ -202,7 +174,7 @@ journalctl -u mino-feishu-preflight.service -n 100 --no-pager
 `mino admin audit events status --json`；不请求飞书、不订阅、不连接 listener、不发送消息，也不写
 业务数据。成功只证明配置解析、两份 credential 注入、SDK 与本地 target/inbox
 状态通过，不证明远端权限、订阅或连接健康。
-任何 `scripts/install.sh --apply --enable-*` 组合都会在
+任何 `./.venv/bin/python scripts/install_linux.py --apply --enable-*` 组合都会在
 `daemon-reload` 之后、任何 `enable --now` 之前强制运行该 preflight；
 失败时不启用任何消费者。不带 `--enable-*` 的 apply 只生成资产，
 由操作者按上述命令单独预检。
@@ -245,7 +217,8 @@ PM 本地 fail closed，不依赖 Hub 在线。
 当 `options-monitor` Copilot 与本项目运行在同一台主机时，可独立启用 HTTP API：
 
 ```bash
-sudo scripts/install.sh --apply --enable-api-service
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-api-service
 systemctl status mino-api.service
 curl http://127.0.0.1:8765/health
 curl -H "Authorization: Bearer $MINO_QUALITY_READ_TOKEN" \
@@ -317,7 +290,8 @@ systemctl status mino-sqlite-backup.service --no-pager
 发布 artifact：
 
 ```bash
-sudo scripts/install.sh --apply --enable-quality-timer
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-quality-timer
 systemctl status mino-quality-refresh.timer
 systemctl list-timers mino-quality-refresh.timer
 ```
@@ -492,7 +466,7 @@ publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创
 
 已有稳定代码链接、独立配置/runtime、完整 systemd 资产的 Linux 实例，可使用
 `mino admin service upgrade` 激活已准备的正式版本。它不下载软件、不重新生成服务或配置，
-也不替代首次部署。先沿用下一节 `install.sh --prepare-offline` 准备新目录；安装器
+也不替代首次部署。先沿用下一节 `scripts/prepare_release.sh --wheel-dir` 准备新目录；安装器
 验证发布包 SHA256SUMS、源文件和依赖后生成 `.mino-prepared-release.json`。
 只准备不切换、不重启、不清理；旧安装缺回执时不能伪造回执跳过准备。
 
@@ -551,9 +525,12 @@ launcher 也受支持，无须为升级改写 systemd 单元。无法读取或�
 备包完成后，用已验证的 wheel 目录准备一个新的版本目录：
 
 ```bash
-bash scripts/install.sh --ref "$PM_TAG" --dir "$PM_RELEASE_DIR" \
-  --prepare-offline "$WHEEL_DIR"
+bash scripts/prepare_release.sh --ref "$PM_TAG" --dir "$PM_RELEASE_DIR" \
+  --wheel-dir "$WHEEL_DIR"
 ```
+
+> **首次采用提示（宿主机当前运行旧版本尚未包含 `scripts/prepare_release.sh`）**：
+> 先从目标正式版 `vX.Y.Z` 的已校验 Release 运行包（或已切到 `vX.Y.Z` 的本地只读仓库目录）获取同版本的 `scripts/prepare_release.sh` 与同目录 `scripts/install.sh`，再执行上述命令准备 `/opt/mino/releases/X.Y.Z`；不要继续向旧版 `scripts/install.sh` 传递已退役的 `--prepare-offline` 参数。
 
 上述变量分别是明确的发布标签、尚未使用的绝对版本目录和本地 wheel 目录。
 已启用额外 SDK 时，加上 `--extra-requirements "$PM_EXTRA_REQUIREMENTS"`，
@@ -604,17 +581,16 @@ web:
 ```
 
 在已发布版本的安装目录，配置 `web:` 后先由 root 准备状态目录，再以服务用户
-和相同配置/环境初始化认证，最后显式启用。三步顺序不可省略：
+和相同配置/环境及显式 `--state-dir` 初始化认证，最后显式启用。三步顺序不可省略：
 
 ```bash
-sudo scripts/install.sh --apply
-sudo -u "${PM_RUN_USER}" mino admin auth init
-sudo scripts/install.sh --apply --enable-web-service
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply
+sudo -u "${PM_RUN_USER}" mino admin auth init --state-dir /var/lib/mino/web
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-web-service
 ```
 
-若使用自定义安装目录或配置路径，三步须保持相同的 `--dir` 和
-`MINO_CONFIG_FILE`/环境文件绑定。也支持仅在环境文件配置 `PM_WEB_*`；
-例行 `--apply` 会严格校验并保留这些设置。
+若使用自定义安装目录、配置路径或仅在环境文件配置 `MINO_WEB_STATE_DIR`/`PM_WEB_STATE_DIR`，三步须保持相同的 `--app-dir`、`--web-state-dir`、`--state-dir` 与 `MINO_CONFIG_FILE`/环境文件绑定（`install_linux.py` 在受管 unit、launcher 与预检中默认绑定 `MINO_DEFAULT_WEB_STATE_DIR=/var/lib/mino/web`，老版本未重渲染的受管 unit/launcher 亦可经 `MINO_DEFAULT_DATA_DIR` 保持原 `/var/lib/mino/web` 不漂移）；例行 `--apply` 会严格校验并保留这些设置。
 
 安装器按需准备 `web.state_dir`（服务用户属主、`0700`），不生成密码。
 启用前要求 `auth/` 为 `0700`、`auth/auth.sqlite3` 为 `0600` 常规单链文件，

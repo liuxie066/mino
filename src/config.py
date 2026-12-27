@@ -69,6 +69,7 @@ ENV_MAP = {
     "operation_state.db_path": "MINO_OPERATION_STATE_DB_PATH",
     "account": "MINO_ACCOUNT",
     "data.dir": "MINO_DATA_DIR",
+    "logs.dir": "MINO_LOGS_DIR",
     "storage.backend": "MINO_STORAGE_BACKEND",
     "storage.sqlite.path": "MINO_SQLITE_DB_PATH",
     "notifications.feishu.enabled": "MINO_FEISHU_NOTIFICATIONS_ENABLED",
@@ -390,6 +391,16 @@ def default_config_file() -> Path:
 def default_data_dir() -> Path:
     """Return the dynamic canonical Mino data directory (~/.mino/data)."""
     return Path.home() / ".mino" / "data"
+
+
+def default_web_state_dir() -> Path:
+    """Return the dynamic canonical personal Mino web state directory (~/.mino/web)."""
+    return Path.home() / ".mino" / "web"
+
+
+def default_logs_dir() -> Path:
+    """Return the dynamic canonical personal Mino logs directory (~/.mino/logs)."""
+    return Path.home() / ".mino" / "logs"
 
 
 DEFAULT_DATA_DIR_ENV = "MINO_DEFAULT_DATA_DIR"
@@ -1485,13 +1496,80 @@ def validate_deploy_config(
         })
 
     warnings.extend(detect_legacy_env_vars())
+
+    data_dir_path = peek_data_dir()
+    logs_dir_path = peek_logs_dir()
+    configured_effects = get("cash_flow.effects.db_path")
+    if configured_effects not in (None, ""):
+        eff_candidate = Path(str(configured_effects)).expanduser()
+        effects_db_path = eff_candidate if eff_candidate.is_absolute() else (data_dir_path / eff_candidate)
+    else:
+        effects_db_path = data_dir_path / "cash_flow_effects.sqlite3"
+    op_env, _ = _read_key_env("operation_state.db_path")
+    if op_env:
+        op_candidate = Path(op_env).expanduser()
+        operation_state_db_path = op_candidate if op_candidate.is_absolute() else (_PROJECT_ROOT / op_candidate)
+    else:
+        operation_state_db_path = data_dir_path / "mino_operation_state.sqlite3"
+    legacy_op_detected = (
+        not operation_state_db_path.exists()
+        and (data_dir_path / "pm_operation_state.sqlite3").exists()
+    )
+    sqlite_triplet_paths = (
+        get_sqlite_db_path(),
+        effects_db_path,
+        operation_state_db_path,
+    )
+    existing_triplet = [p.exists() for p in sqlite_triplet_paths]
+    partial_sqlite_state = any(existing_triplet) and not all(existing_triplet)
+    if partial_sqlite_state:
+        warnings.append({
+            "key": "storage.sqlite",
+            "warning": "partial_sqlite_state",
+            "message": "Only part of the three SQLite databases exists; inspect before initializing or writing.",
+        })
+    if legacy_op_detected:
+        warnings.append({
+            "key": "operation_state.db_path",
+            "warning": "legacy_migration_required",
+            "message": "Legacy pm_operation_state.sqlite3 detected; run `mino admin migrate-legacy --preview`.",
+        })
+
+    web_diagnostics: dict[str, Any] = {}
+    try:
+        from src.web.config import load_web_settings
+
+        web_cfg = load_web_settings(
+            get_config_file() if get_config_file().exists() else None,
+            environ=os.environ,
+            repo_root=_PROJECT_ROOT,
+        )
+        web_diagnostics = {
+            "web_state_dir": str(web_cfg.state_dir),
+            "web_auth_db_path": str(web_cfg.auth_db_path),
+            "web_visible_accounts": list(web_cfg.visible_accounts),
+            "web_default_account": web_cfg.default_account,
+            "web_listen_host": web_cfg.network.listen_host,
+            "web_port": web_cfg.port,
+        }
+    except Exception as exc:
+        web_diagnostics = {"web_config_error": str(exc)}
+
     return {
         "success": not issues,
         "config_file": str(get_config_file()),
         "config_format": get_config_file().suffix.lower().lstrip(".") or "yaml",
         "config_file_exists": get_config_file().exists(),
         "storage_backend": storage_backend,
+        "data_dir": str(data_dir_path),
+        "logs_dir": str(logs_dir_path),
+        "cutover_date": get("cash_flow.effects.cutover_date"),
+        "effects_db_path": str(effects_db_path),
+        "operation_state_db_path": str(operation_state_db_path),
+        "partial_sqlite_state": partial_sqlite_state,
+        "legacy_operation_state_db_detected": legacy_op_detected,
         **sqlite_diagnostics,
+        **web_diagnostics,
         "notifications_feishu_enabled": notifications_enabled if notifications_valid else None,
         "issues": issues,
         "warnings": warnings,
@@ -1668,6 +1746,25 @@ def get_data_dir() -> Path:
     data_dir = peek_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
+
+
+def peek_logs_dir() -> Path:
+    """Resolve the active runtime logs directory without creating it (default ~/.mino/logs)."""
+    configured = get("logs.dir")
+    if configured:
+        logs_dir = Path(str(configured)).expanduser()
+    else:
+        logs_dir = default_logs_dir()
+    if not logs_dir.is_absolute():
+        logs_dir = _PROJECT_ROOT / logs_dir
+    return logs_dir
+
+
+def get_logs_dir() -> Path:
+    """Return and ensure the active runtime logs directory (default ~/.mino/logs)."""
+    logs_dir = peek_logs_dir()
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    return logs_dir
 
 
 def get_service_host() -> str:

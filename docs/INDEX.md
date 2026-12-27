@@ -33,8 +33,10 @@ The historical Skill/Python API remains available only as a compatibility adapte
 - Installed CLI launcher: `mino`
 - CLI implementation: `scripts/mino.py` (`src/cli/`)
 - Legacy migration tool: `./mino admin migrate-legacy --preview` (`src/maintenance/legacy_migration.py`)
-- Linux bootstrap installer: `scripts/install.sh`
-- Local service manager: `scripts/service.py`
+- Cross-platform (macOS/Linux) program-only installer: `scripts/install.sh`
+- Independent release upgrade preparation: `scripts/prepare_release.sh`
+- Managed Linux systemd / macOS launchd installers: `scripts/install_linux.py`, `scripts/install_macos.py`
+- Local background API/Web service controller: `mino admin service {api,web} {start,stop,restart,status}` (`src/maintenance/local_services.py`, `scripts/service.py`)
 - HTTP routes: `src/service/http.py`
 - Service facade: `src/service/application.py`
 - Daily report publisher: `scripts/publish_daily_report.py`

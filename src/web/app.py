@@ -502,7 +502,13 @@ def create_app(
             return error_response(exc.status, exc.code,
                                   "数据暂不可用" if exc.status == 503 else "未找到请求的数据", request=request)
 
-    writer = WriteClient(settings.api_base_url, settings.port)
+    writer = WriteClient(
+        settings.api_base_url,
+        settings.port,
+        sqlite_db_path=settings.sqlite_db_path,
+        effects_db_path=settings.effects_db_path,
+        operation_state_db_path=settings.operation_state_db_path,
+    )
 
     async def write_cash(request, account, operation, record_id=None, effect_id=None, holding=False):
         if account not in settings.visible_accounts:
@@ -522,7 +528,7 @@ def create_app(
             return error_response(exc.status, exc.code, exc.message, request=request)
         except (ValueError, TypeError) as exc:
             return error_response(400 if str(exc) == "unknown keys" else 422, "INVALID_REQUEST", "请核对填写内容，请勿填写多余字段", request=request)
-        target = f"/internal/web/v1/accounts/{account}/" + ("holdings" if holding else "cash-flows")
+        target = f"/internal/web/v2/accounts/{account}/" + ("holdings" if holding else "cash-flows")
         if operation == "reconcile_fx":
             target += "/reconcile-fx"
         elif record_id is not None:

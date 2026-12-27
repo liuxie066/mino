@@ -9,7 +9,9 @@ Mino 投资组合管理工具，以唯一 `mino` CLI + 本地 HTTP 服务完成�
 | 位置 | 职责 |
 |---|---|
 | `mino` → `scripts/mino.py` → `src/cli/` | 唯一产品 CLI（11 个投资业务资源 + `admin` 运维命令组） |
-| `scripts/service.py`、`scripts/serve.py`、`src/service/` | 服务进程、HTTP/client、`PortfolioService` 应用边界 |
+| `scripts/install.sh`、`scripts/prepare_release.sh` | macOS/Linux 共用纯程序安装器（仅装正式版并验 CLI）与独立升级准备入口（共享准备逻辑） |
+| `scripts/install_linux.py`、`scripts/install_macos.py` | 独立受管系统部署入口（Linux systemd / macOS launchd） |
+| `scripts/service.py`、`scripts/serve.py`、`scripts/serve_web.py`、`src/service/` | 个人后台 API/Web 服务进程、HTTP/client、`PortfolioService` 应用边界 |
 | `src/app/`、`src/domain/` | 用例编排与纯计算；新业务进入 service/app，纯计算进入 domain |
 | `src/pricing/`、`src/feishu/repositories/` | 行情/FX 与飞书表级存储 |
 | `src/app/operation_state/`、`src/app/quality/` | 本地持久工作流状态（`mino_operation_state.sqlite3`）与数据质量门禁 |
@@ -48,8 +50,9 @@ python scripts/service.py stop
 ```
 
 运行包由 `scripts/build_release_package.py` 从已提交的 Git tree 构建，文件白名单
-归属 `.gitattributes`；GitHub 源码归档使用同一规则。安装器默认使用校验后的 Release
-运行包，完整源码安装须显式 `--source`。没有前端构建步骤；语法编译使用下节的
+归属 `.gitattributes`；GitHub 源码归档使用同一规则。安装器 `scripts/install.sh`
+仅安装经校验的正式 Release 运行包（不接受分支/源码/部署参数）；如需从完整源码开发或部署，
+请显式使用完整 Git checkout。没有前端构建步骤；语法编译使用下节的
 `compileall`。日报 HTML 产物按
 [README 的日报入口](README.md#日报与发布) 生成，不等同于软件发布或公网部署。
 
@@ -149,12 +152,14 @@ Linux 生产部署默认目录 `/opt/mino/current`、配置 `/etc/mino/config.ya
 常规已迁入 Mino 实例升级：
 
 ```bash
-# 1. 准备或切到已发布 tag vX.Y.Z（禁止部署未发布分支）
-# 2. 重新生成 systemd/env/launcher（--apply 只写资产，不自动重启服务）
-sudo scripts/install.sh --apply --dir /opt/mino/current --ref vX.Y.Z
+# 1. 准备目标已发布正式版到未使用的独立目录（禁止部署未发布分支）
+bash scripts/prepare_release.sh --ref vX.Y.Z --dir /opt/mino/releases/X.Y.Z --wheel-dir <wheels>
 
-# 3. 重启常驻服务（timers 是 oneshot，下次触发自动用新代码，无需重启）
-sudo systemctl restart mino-api.service
+# 2. 仅当单元资产需要更新时，通过独立 Linux 部署入口重新生成 systemd/env/launcher（--apply 只写资产，不自动重启服务）
+sudo /opt/mino/current/.venv/bin/python /opt/mino/current/scripts/install_linux.py --apply --app-dir /opt/mino/current
+
+# 3. 预览并受控激活已准备版本（或手工停服切换）
+./mino admin service upgrade --current-link /opt/mino/current --release-dir /opt/mino/releases/X.Y.Z --config-dir /etc/mino --runtime-dir /var/lib/mino --json
 
 # 4. 验证：preflight 成功，API health ok
 sudo systemctl start mino-feishu-preflight.service && systemctl status mino-feishu-preflight.service --no-pager && curl -s http://127.0.0.1:8765/health

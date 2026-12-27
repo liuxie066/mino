@@ -4,12 +4,11 @@ The [macOS design](deploy-macos.md) owns the deployment decisions. This page is 
 
 ## Prepare and inspect
 
-Extract the verified Release runtime archive into a stable directory at `~/.mino/current` (or explicitly use a full Git checkout for development), use Python 3.12, and a non-secret `~/.mino/config.yaml`. Give the state and log directories mode `0700`; give the config mode `0600`. Create `~/.mino/reports` and `~/Library/LaunchAgents` under the same user. Do not point a job at a removable `/Volumes` checkout.
+Install the verified official Release into `~/.mino/current` with the cross-platform program-only installer (`bash scripts/install.sh`, which checks Python 3.12+ and venv, verifies official Release status and `SHA256SUMS`, creates `.venv`, and checks `./mino --version` and `./mino --schema` — without registering any launchd job), or explicitly use a full Git checkout for development. Prepare a non-secret `~/.mino/config.yaml`, give the state and log directories mode `0700`, and give the config mode `0600`. Create `~/.mino/reports` and `~/Library/LaunchAgents` under the same user. Do not point a launchd job at a removable `/Volumes` checkout.
 
 ```bash
+bash scripts/install.sh --dir "$HOME/.mino/current"
 cd "$HOME/.mino/current"
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python -m pip install 'futu_api==10.6.6608'
 .venv/bin/python -c 'import futu; print(futu.__version__)'
 .venv/bin/python scripts/install_macos.py --plan

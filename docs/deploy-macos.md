@@ -20,7 +20,7 @@ The chosen host is a Mac user login session. A LaunchAgent runs in that user's c
 | Agent/Listener names and validation | Reuse `src/configuration/feishu_credentials.py` and `src/config.py`. The existing credential names are `mino-feishu-agent-app-secret` and `mino-feishu-listener-app-secret`; secure mode already refuses plaintext fallback. Extend `src/config.py` for the separate `quality.read_token` Keychain lookup on Mac. |
 | Config, data, and report locations | Reuse `MINO_CONFIG_FILE`, `MINO_DATA_DIR`, and existing config readers. Use a stable, locally mounted checkout at `~/.mino/current`, config at `~/.mino/config.yaml`, state at `~/.mino/data`, and reports at `~/.mino/reports`. Do not point a login job at the current removable `/Volumes/...` checkout. |
 | Cross-process business locks | Reuse `src/process_lock.py` within business operations. For whole scheduled invocations, use native `/usr/bin/lockf -k -t 0` around the existing command, matching the Linux shared `flock` boundary without new Python lock code. |
-| `launchd` assets | Add `scripts/install_macos.py` as the macOS-only `plistlib` renderer/validator. There is no macOS owner today; do not extend `scripts/install_linux.py` or invoke `scripts/install.sh` on Mac. |
+| `launchd` assets | Add `scripts/install_macos.py` as the macOS-only `plistlib` renderer/validator. Do not extend `scripts/install_linux.py` for launchd; `scripts/install.sh` is the shared cross-platform program-only installer (never registers systemd or launchd). |
 | Keychain lookup | Extend the existing credential owner, not `src/config.py` callers, with an explicit macOS Keychain backend. No new credential store, plaintext file, or secret-bearing plist/env/argv. |
 | Futu SDK | `requirements.txt` does not include `futu-api`. On this Mac, global Python imported `futu` version `10.06.6608` with normal permissions, but `.venv` is absent. This is evidence for the global interpreter only. |
 
@@ -68,7 +68,7 @@ The launcher must force secure mode and backend after any shared non-secret envi
 
 ## Alternatives rejected
 
-- Running `scripts/install.sh` on Mac: it delegates to systemd and may prepare a venv before reaching that failure.
+- Running `scripts/install_linux.py` on Mac: Linux systemd deployment is Linux-only (`scripts/install.sh` is now program-only and cross-platform; launchd asset rendering belongs to `scripts/install_macos.py`).
 - LaunchDaemon at boot: user login Keychain access and GUI-session context would require a different credential architecture; this design explicitly targets a logged-in user's Mac.
 - Secret in plist, shell profile, environment file, or temporary credential file: creates plaintext at-rest or process-environment exposure and bypasses the requested Keychain boundary.
 - Cron or a custom scheduler: launchd already owns per-user timed jobs; custom replay of missed financial writes would change business behavior.
