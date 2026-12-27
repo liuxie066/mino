@@ -12,7 +12,7 @@ from src.domain.quality_artifact import EXACT_COST_POLICY_VERSION as EXACT_COST_
 
 class QualityArtifactStore:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or (config.get_data_dir() / "quality" / "status.v1.json")
+        self.path = path or (config.peek_data_dir() / "quality" / "status.v1.json")
 
     def publish(self, payload: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

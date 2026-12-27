@@ -233,9 +233,10 @@ class PartialWriteError(RuntimeError):
 class CompensationService:
     """Append, fold, inspect, and retry same-host compensation tasks."""
 
-    def __init__(self, storage=None, queue_file: Optional[Path] = None):
+    def __init__(self, storage=None, queue_file: Optional[Path] = None, *, read_only: bool = False):
         self.storage = storage
-        self.queue_file = Path(queue_file) if queue_file else (config.get_data_dir() / "compensation_tasks.jsonl")
+        self.read_only = bool(read_only)
+        self.queue_file = Path(queue_file) if queue_file else (config.peek_data_dir() / "compensation_tasks.jsonl")
 
     def _quiesce_data_dir(self) -> Path:
         return resolve_quiesce_data_dir(self.queue_file.parent)
@@ -582,8 +583,11 @@ class CompensationService:
     def _read_events(self) -> list[Dict[str, Any]]:
         if not self.queue_file.exists():
             return []
-        with process_lock(f"compensation-log:{self.queue_file.resolve()}"):
+        if self.read_only:
             lines = self.queue_file.read_text(encoding="utf-8").splitlines()
+        else:
+            with process_lock(f"compensation-log:{self.queue_file.resolve()}"):
+                lines = self.queue_file.read_text(encoding="utf-8").splitlines()
         events = []
         for line in lines:
             if not line.strip():

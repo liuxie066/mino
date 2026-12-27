@@ -14,6 +14,7 @@ from .write_client import validate_api_base_url
 
 CONFIG_FILE_ENV = "MINO_CONFIG_FILE"
 LEGACY_CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
+DEFAULT_DATA_DIR_ENV = "MINO_DEFAULT_DATA_DIR"
 
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 8767
@@ -306,6 +307,10 @@ def load_web_settings(
     data_dir_raw = _env_with_legacy(env, "MINO_DATA_DIR", "PM_DATA_DIR")
     if not data_dir_raw:
         data_dir_raw = _nested_get(config_data, "data", "dir")
+    if not data_dir_raw:
+        default_dir_env = env.get(DEFAULT_DATA_DIR_ENV)
+        if default_dir_env:
+            data_dir_raw = default_dir_env
     data_dir = (
         _resolve_path(data_dir_raw, repo_root=root)
         if data_dir_raw

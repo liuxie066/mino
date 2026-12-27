@@ -4009,3 +4009,435 @@ def test_install_linux_standalone_import_without_pydantic_and_deploy_doc_uses_ve
     assert any("--json" in cmd for cmd in venv_invocations)
     assert any("--apply" in cmd and "--enable-lynx-api" in cmd for cmd in venv_invocations)
     assert any("--apply" in cmd and "--enable-sqlite-backup-timer" in cmd for cmd in venv_invocations)
+
+
+def test_r43_reinstall_env_config_yaml_data_dir_conflict_and_default_data_dir_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R43 P1-4 & P1-5:
+    - Reinstall rejects conflicting --data-dir when existing mino.env only sets MINO_CONFIG_FILE
+      whose YAML configures data.dir / storage.data.dir / paths.data_dir (zero writes).
+    - render_launcher and render_api_service_unit emit MINO_DEFAULT_DATA_DIR (not MINO_DATA_DIR)
+      so Feishu installs with a stale portfolio.sqlite3 never silently flip to sqlite.
+    """
+    monkeypatch.setattr(install_linux.subprocess, "run", lambda command, check: None)
+
+    app_dir = tmp_path / "app"
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    dir_a = tmp_path / "data_a"
+    dir_b = tmp_path / "data_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    def _make_args(data_dir: Path, *, apply: bool = False):
+        argv = [
+            "--app-dir", str(app_dir),
+            "--config-dir", str(etc_dir),
+            "--data-dir", str(data_dir),
+            "--reports-dir", str(tmp_path / "reports"),
+            "--systemd-dir", str(tmp_path / "systemd"),
+            "--launcher", str(tmp_path / "bin" / "mino"),
+            "--run-user", "portfolio",
+            "--options-monitor-env-file", str(tmp_path / "options-monitor.env"),
+        ]
+        if apply:
+            argv.append("--apply")
+        return install_linux.build_parser().parse_args(argv)
+
+    # Case 1: existing mino.env has only MINO_CONFIG_FILE pointing to YAML with data.dir = dir_a
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  backend: sqlite\ndata:\n  dir: {dir_a}\nnotifications:\n  feishu:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    env_file = etc_dir / "mino.env"
+    env_file.write_text(f"MINO_CONFIG_FILE={cfg_file}\n", encoding="utf-8")
+
+    side_effects: list[object] = []
+    monkeypatch.setattr(install_linux, "_mkdirs", lambda ps: side_effects.append(("mkdirs", ps)))
+    monkeypatch.setattr(
+        install_linux,
+        "_prepare_runtime_ownership",
+        lambda *a, **k: side_effects.append("chown"),
+    )
+    monkeypatch.setattr(
+        install_linux,
+        "_write_text",
+        lambda path, content, **kwargs: side_effects.append(("write", str(path))),
+    )
+
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args(dir_b))
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(dir_b, apply=True))
+    assert side_effects == []
+
+    # Matching --data-dir succeeds
+    ok_plan = install_linux.build_plan(_make_args(dir_a))
+    assert ok_plan["success"] is True
+
+    # Case 2: YAML uses relative paths.data_dir resolved against app_dir
+    cfg_file.write_text(
+        "storage:\n  backend: sqlite\npaths:\n  data_dir: rel_data\nnotifications:\n  feishu:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args(dir_b))
+    ok_rel_plan = install_linux.build_plan(_make_args(app_dir / "rel_data"))
+    assert ok_rel_plan["success"] is True
+
+    # Case 3: P1-5 rendered launcher & API unit emit MINO_DEFAULT_DATA_DIR (never MINO_DATA_DIR)
+    paths = install_linux.build_paths(_make_args(dir_a))
+    launcher_text = install_linux.render_launcher(paths)
+    assert f'export MINO_DEFAULT_DATA_DIR="{paths.data_dir}"' in launcher_text
+    assert "export MINO_DATA_DIR=" not in launcher_text
+    api_unit_text = install_linux.render_api_service_unit(
+        paths, run_user="portfolio", require_feishu_agent=False
+    )
+    assert f"Environment=MINO_DEFAULT_DATA_DIR={paths.data_dir}" in api_unit_text
+    assert "Environment=MINO_DATA_DIR=" not in api_unit_text
+
+
+def test_r44_existing_config_yaml_without_env_rejects_conflicting_data_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R44 P1-1: Existing config.yaml with data.dir=A and NO mino.env rejects --data-dir B
+    in both build_plan and apply_install with zero writes, and accepts matching --data-dir A."""
+    monkeypatch.setattr(install_linux.subprocess, "run", lambda command, check: None)
+
+    app_dir = tmp_path / "app"
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    dir_a = tmp_path / "A"
+    dir_b = tmp_path / "B"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  backend: sqlite\ndata:\n  dir: {dir_a}\nnotifications:\n  feishu:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    env_file = etc_dir / "mino.env"
+    assert not env_file.exists()
+
+    def _make_args(data_dir: Path, *, apply: bool = False):
+        argv = [
+            "--app-dir", str(app_dir),
+            "--config-dir", str(etc_dir),
+            "--data-dir", str(data_dir),
+            "--reports-dir", str(tmp_path / "reports"),
+            "--systemd-dir", str(tmp_path / "systemd"),
+            "--launcher", str(tmp_path / "bin" / "mino"),
+            "--run-user", "portfolio",
+            "--options-monitor-env-file", str(tmp_path / "options-monitor.env"),
+        ]
+        if apply:
+            argv.append("--apply")
+        return install_linux.build_parser().parse_args(argv)
+
+    side_effects: list[object] = []
+    monkeypatch.setattr(install_linux, "_mkdirs", lambda ps: side_effects.append(("mkdirs", ps)))
+    monkeypatch.setattr(
+        install_linux,
+        "_prepare_runtime_ownership",
+        lambda *a, **k: side_effects.append("chown"),
+    )
+    monkeypatch.setattr(
+        install_linux,
+        "_write_text",
+        lambda path, content, **kwargs: side_effects.append(("write", str(path))),
+    )
+
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args(dir_b))
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(dir_b, apply=True))
+    assert side_effects == []
+    assert not env_file.exists()
+
+    # Matching --data-dir A passes cleanly
+    ok_plan = install_linux.build_plan(_make_args(dir_a))
+    assert ok_plan["success"] is True
+
+
+def test_r45_yaml_trailing_whitespace_and_comment_only_env_conflict_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R45 P1-2 & P2-1:
+    - YAML `data.dir` with trailing whitespace (`"/R45/A "`) is compared verbatim without `.strip()`,
+      rejecting `--data-dir /R45/A` in both `build_plan` and `apply_install` with zero writes.
+    - Existing comment-only `mino.env` (`# existing`) without `MINO_CONFIG_FILE` still validates
+      default `paths.config_file`'s YAML `data.dir`, rejecting conflicting `--data-dir B`.
+    """
+    monkeypatch.setattr(install_linux.subprocess, "run", lambda command, check: None)
+
+    app_dir = tmp_path / "app"
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    dir_a = tmp_path / "A"
+    dir_b = tmp_path / "B"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    def _make_args(data_dir: Path, *, apply: bool = False):
+        argv = [
+            "--app-dir", str(app_dir),
+            "--config-dir", str(etc_dir),
+            "--data-dir", str(data_dir),
+            "--reports-dir", str(tmp_path / "reports"),
+            "--systemd-dir", str(tmp_path / "systemd"),
+            "--launcher", str(tmp_path / "bin" / "mino"),
+            "--run-user", "portfolio",
+            "--options-monitor-env-file", str(tmp_path / "options-monitor.env"),
+        ]
+        if apply:
+            argv.append("--apply")
+        return install_linux.build_parser().parse_args(argv)
+
+    side_effects: list[object] = []
+    monkeypatch.setattr(install_linux, "_mkdirs", lambda ps: side_effects.append(("mkdirs", ps)))
+    monkeypatch.setattr(
+        install_linux,
+        "_prepare_runtime_ownership",
+        lambda *a, **k: side_effects.append("chown"),
+    )
+    monkeypatch.setattr(
+        install_linux,
+        "_write_text",
+        lambda path, content, **kwargs: side_effects.append(("write", str(path))),
+    )
+
+    # Case 1 (P1-2): no mino.env, YAML data.dir has trailing space `"{dir_a} "` vs `--data-dir {dir_a}`
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        f'storage:\n  backend: sqlite\ndata:\n  dir: "{dir_a} "\nnotifications:\n  feishu:\n    enabled: false\n',
+        encoding="utf-8",
+    )
+    env_file = etc_dir / "mino.env"
+    assert not env_file.exists()
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args(dir_a))
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(dir_a, apply=True))
+    assert side_effects == []
+
+    # Case 2 (P2-1): comment-only mino.env (`# existing`), default config.yaml pins dir_a, `--data-dir dir_b` rejected
+    cfg_file.write_text(
+        f"storage:\n  backend: sqlite\ndata:\n  dir: {dir_a}\nnotifications:\n  feishu:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    env_file.write_text("# existing\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args(dir_b))
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(dir_b, apply=True))
+    assert side_effects == []
+
+    # Matching `--data-dir dir_a` succeeds
+    ok_plan = install_linux.build_plan(_make_args(dir_a))
+    assert ok_plan["success"] is True
+
+
+def test_r46_whitespace_only_yaml_data_dir_rejected_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R46 P2-2: YAML `data.dir: "   "` (whitespace-only non-empty string) is rejected in both
+    `build_plan` and `apply_install` with zero writes."""
+    monkeypatch.setattr(install_linux.subprocess, "run", lambda command, check: None)
+
+    app_dir = tmp_path / "app"
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    dir_a = tmp_path / "A"
+    dir_a.mkdir()
+
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        'storage:\n  backend: sqlite\ndata:\n  dir: "   "\nnotifications:\n  feishu:\n    enabled: false\n',
+        encoding="utf-8",
+    )
+
+    def _make_args(*, apply: bool = False):
+        argv = [
+            "--app-dir", str(app_dir),
+            "--config-dir", str(etc_dir),
+            "--data-dir", str(dir_a),
+            "--reports-dir", str(tmp_path / "reports"),
+            "--systemd-dir", str(tmp_path / "systemd"),
+            "--launcher", str(tmp_path / "bin" / "mino"),
+            "--run-user", "portfolio",
+            "--options-monitor-env-file", str(tmp_path / "options-monitor.env"),
+        ]
+        if apply:
+            argv.append("--apply")
+        return install_linux.build_parser().parse_args(argv)
+
+    side_effects: list[object] = []
+    monkeypatch.setattr(install_linux, "_mkdirs", lambda ps: side_effects.append(("mkdirs", ps)))
+    monkeypatch.setattr(
+        install_linux,
+        "_prepare_runtime_ownership",
+        lambda *a, **k: side_effects.append("chown"),
+    )
+    monkeypatch.setattr(
+        install_linux,
+        "_write_text",
+        lambda path, content, **kwargs: side_effects.append(("write", str(path))),
+    )
+
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.build_plan(_make_args())
+    with pytest.raises(RuntimeError, match="conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(apply=True))
+    assert side_effects == []
+
+
+@pytest.mark.parametrize(
+    "env_line",
+    [
+        "MINO_DEFAULT_DATA_DIR=\n",
+        'MINO_DEFAULT_DATA_DIR="   "\n',
+        "MINO_DATA_DIR=\n",
+        "PM_DATA_DIR=   \n",
+    ],
+)
+def test_r47_empty_data_dir_env_assignment_rejected_zero_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_line: str
+) -> None:
+    """R47 P2-1: Existing mino.env explicitly clearing MINO_DEFAULT_DATA_DIR / MINO_DATA_DIR /
+    PM_DATA_DIR with empty or whitespace-only value is rejected in both build_plan and apply_install
+    with zero writes."""
+    monkeypatch.setattr(install_linux.subprocess, "run", lambda command, check: None)
+
+    app_dir = tmp_path / "app"
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    dir_a = tmp_path / "A"
+    dir_a.mkdir()
+
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        "storage:\n  backend: sqlite\nnotifications:\n  feishu:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+    env_file = etc_dir / "mino.env"
+    env_file.write_text(env_line, encoding="utf-8")
+
+    def _make_args(*, apply: bool = False):
+        argv = [
+            "--app-dir", str(app_dir),
+            "--config-dir", str(etc_dir),
+            "--data-dir", str(dir_a),
+            "--reports-dir", str(tmp_path / "reports"),
+            "--systemd-dir", str(tmp_path / "systemd"),
+            "--launcher", str(tmp_path / "bin" / "mino"),
+            "--run-user", "portfolio",
+            "--options-monitor-env-file", str(tmp_path / "options-monitor.env"),
+        ]
+        if apply:
+            argv.append("--apply")
+        return install_linux.build_parser().parse_args(argv)
+
+    side_effects: list[object] = []
+    monkeypatch.setattr(install_linux, "_mkdirs", lambda ps: side_effects.append(("mkdirs", ps)))
+    monkeypatch.setattr(
+        install_linux,
+        "_prepare_runtime_ownership",
+        lambda *a, **k: side_effects.append("chown"),
+    )
+    monkeypatch.setattr(
+        install_linux,
+        "_write_text",
+        lambda path, content, **kwargs: side_effects.append(("write", str(path))),
+    )
+
+    with pytest.raises(RuntimeError, match="is empty and conflicts with --data-dir"):
+        install_linux.build_plan(_make_args())
+    with pytest.raises(RuntimeError, match="is empty and conflicts with --data-dir"):
+        install_linux.apply_install(_make_args(apply=True))
+    assert side_effects == []
+
+
+def test_r48_all_service_units_inject_default_data_dir_and_launcher_file_identity(
+    tmp_path: Path,
+) -> None:
+    """R48 P1-3:
+    - Every same-instance systemd service unit rendered by install_linux injects
+      `Environment=MINO_DEFAULT_DATA_DIR={paths.data_dir}` before `EnvironmentFile`.
+    - `render_launcher` compares `MINO_CONFIG_FILE` / `PORTFOLIO_CONFIG_FILE` via both string
+      equality and Bash file identity (`-ef`), so equivalent paths like `/R48/etc/./config.yaml`
+      and symlinks still export `MINO_DEFAULT_DATA_DIR`, while genuinely different config files do not.
+    """
+    app_dir = tmp_path / "app"
+    (app_dir / "scripts").mkdir(parents=True)
+    etc_dir = tmp_path / "etc"
+    etc_dir.mkdir(parents=True)
+    data_dir = tmp_path / "A"
+    data_dir.mkdir(parents=True)
+    web_dir = tmp_path / "web"
+    web_dir.mkdir(parents=True)
+    cfg_file = etc_dir / "config.yaml"
+    cfg_file.write_text(
+        f"storage:\n  backend: sqlite\nnotifications:\n  feishu:\n    enabled: false\nweb:\n  state_dir: {web_dir}\n",
+        encoding="utf-8",
+    )
+    symlink_cfg = etc_dir / "config-link.yaml"
+    symlink_cfg.symlink_to(cfg_file)
+    other_cfg = tmp_path / "other.yaml"
+    other_cfg.write_text("storage:\n  backend: sqlite\n", encoding="utf-8")
+
+    probe_py = tmp_path / "probe_py.sh"
+    probe_py.write_text('#!/usr/bin/env bash\nprintf "DEFAULT=%s\\n" "${MINO_DEFAULT_DATA_DIR:-}"\n', encoding="utf-8")
+    probe_py.chmod(0o755)
+
+    paths = install_linux.InstallPaths(
+        app_dir=app_dir,
+        config_dir=etc_dir,
+        config_file=cfg_file,
+        env_file=etc_dir / "mino.env",
+        data_dir=data_dir,
+        reports_dir=tmp_path / "reports",
+        systemd_dir=tmp_path / "systemd",
+        python_bin=probe_py,
+        launcher_path=tmp_path / "bin" / "mino",
+    )
+
+    expected_env = f"Environment=MINO_DEFAULT_DATA_DIR={paths.data_dir}"
+    rendered_units = {
+        "morning": install_linux.render_service_unit(paths, run_user="portfolio", mode="morning", require_feishu_agent=False),
+        "evening": install_linux.render_service_unit(paths, run_user="portfolio", mode="evening", require_feishu_agent=False),
+        "cash_flow": install_linux.render_cash_flow_service_unit(paths, run_user="portfolio", require_feishu_agent=False),
+        "api": install_linux.render_api_service_unit(paths, run_user="portfolio", require_feishu_agent=False),
+        "web": install_linux.render_web_service_unit(paths, run_user="portfolio"),
+        "quality": install_linux.render_quality_service_unit(paths, run_user="portfolio", require_feishu_agent=False),
+        "receipt": install_linux.render_receipt_service_unit(paths, run_user="portfolio", require_feishu_agent=False),
+        "sqlite_backup": install_linux.render_sqlite_backup_service_unit(paths, run_user="portfolio"),
+        "holdings_event": install_linux.render_holdings_event_service_unit(paths, run_user="portfolio"),
+        "preflight_feishu": install_linux.render_feishu_preflight_service_unit(paths, run_user="portfolio", storage_backend="feishu"),
+        "preflight_sqlite": install_linux.render_feishu_preflight_service_unit(paths, run_user="portfolio", storage_backend="sqlite", feishu_notifications_enabled=False),
+    }
+    for name, unit_text in rendered_units.items():
+        assert expected_env in unit_text, f"{name} unit missing MINO_DEFAULT_DATA_DIR"
+        assert unit_text.index(expected_env) < unit_text.index(f"EnvironmentFile={paths.env_file}"), (
+            f"{name} unit must set MINO_DEFAULT_DATA_DIR before EnvironmentFile"
+        )
+
+    launcher_file = tmp_path / "mino_launcher.sh"
+    launcher_file.write_text(install_linux.render_launcher(paths), encoding="utf-8")
+    launcher_file.chmod(0o755)
+
+    def _run_launcher(extra_env: dict[str, str]) -> str:
+        import os as _os
+
+        env = {"PATH": _os.environ.get("PATH", "/usr/bin:/bin")}
+        env.update(extra_env)
+        proc = subprocess.run([str(launcher_file)], env=env, capture_output=True, text=True, check=True)
+        return proc.stdout.strip()
+
+    # Equivalent non-canonical path (`/etc/./config.yaml`) and symlink both export MINO_DEFAULT_DATA_DIR
+    assert _run_launcher({"MINO_CONFIG_FILE": f"{etc_dir}/./config.yaml"}) == f"DEFAULT={paths.data_dir}"
+    assert _run_launcher({"PORTFOLIO_CONFIG_FILE": str(symlink_cfg)}) == f"DEFAULT={paths.data_dir}"
+    # Genuinely different config file does NOT inherit this instance's MINO_DEFAULT_DATA_DIR
+    assert _run_launcher({"MINO_CONFIG_FILE": str(other_cfg)}) == "DEFAULT="

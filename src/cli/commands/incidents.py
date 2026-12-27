@@ -15,7 +15,11 @@ from src.service.client import (
 )
 
 from ..formatting import render_csv, render_table
-from ..runtime import CliError
+from ..runtime import (
+    CliError,
+    has_client_storage_env_override,
+    has_explicit_cli_path_override,
+)
 from ..schema import CommandSchema, ParameterSpec, SchemaRegistry
 from . import CommandResult
 
@@ -33,12 +37,15 @@ _INCIDENT_CSV_HEADERS: tuple[str, ...] = (
     "source",
     "summary",
     "suggested_readback_cmd",
+    "app_version",
+    "state",
+    "error_reason",
 )
 
 
 def _render_incidents_table(envelope: Mapping[str, Any]) -> str:
     incidents = (envelope.get("data") or {}).get("incidents") or []
-    headers = ("SEVERITY", "ERROR_CODE", "ACCOUNT", "OCCURRED_AT", "COUNT", "SUMMARY")
+    headers = ("SEVERITY", "ERROR_CODE", "ACCOUNT", "OCCURRED_AT", "COUNT", "SUMMARY", "STATE")
     rows = [
         [
             item.get("severity"),
@@ -47,6 +54,7 @@ def _render_incidents_table(envelope: Mapping[str, Any]) -> str:
             item.get("occurred_at"),
             item.get("occurrence_count"),
             item.get("summary"),
+            item.get("state"),
         ]
         for item in incidents
     ]
@@ -60,13 +68,6 @@ def _render_incidents_csv(envelope: Mapping[str, Any]) -> str:
         for item in incidents
     ]
     return render_csv(_INCIDENT_CSV_HEADERS, rows)
-
-
-def _has_explicit_cli_path_override(args: argparse.Namespace) -> bool:
-    return any(
-        getattr(args, attr, None) is not None
-        for attr in ("config", "data_dir", "db_path")
-    )
 
 
 def _has_explicit_service_url(args: argparse.Namespace) -> bool:
@@ -94,15 +95,22 @@ def _cmd_incidents_list(args: argparse.Namespace, service: Any) -> CommandResult
             exit_code=2,
         )
     since = args.since
+    include_resolved = bool(getattr(args, "include_resolved", False))
+    call_kwargs: dict[str, Any] = {"since": since, "limit": limit}
+    if include_resolved:
+        call_kwargs["include_resolved"] = True
     transport = "direct_readonly"
 
+    has_cli_override = has_explicit_cli_path_override(args)
+    has_env_override = has_client_storage_env_override()
+
     if service is not None:
-        raw_payload = dict(service.list_incidents(since=since, limit=limit))
+        raw_payload = dict(service.list_incidents(**call_kwargs))
         transport = "direct_readonly"
     elif bool(args.no_service) or (
-        _has_explicit_cli_path_override(args) and not getattr(args, "service_url", None)
+        (has_cli_override or has_env_override) and not getattr(args, "service_url", None)
     ):
-        raw_payload = dict(PortfolioService().list_incidents(since=since, limit=limit))
+        raw_payload = dict(PortfolioService().list_incidents(**call_kwargs))
         transport = "direct_readonly"
     else:
         client = PortfolioServiceClient(
@@ -110,15 +118,15 @@ def _cmd_incidents_list(args: argparse.Namespace, service: Any) -> CommandResult
             timeout=float(getattr(args, "service_timeout", 0.5)),
         )
         try:
-            raw_payload = dict(client.list_incidents(since=since, limit=limit))
+            raw_payload = dict(client.list_incidents(**call_kwargs))
             transport = "http_service"
         except PortfolioServiceUnavailable:
-            raw_payload = dict(PortfolioService().list_incidents(since=since, limit=limit))
+            raw_payload = dict(PortfolioService().list_incidents(**call_kwargs))
             transport = "direct_fallback_unavailable"
         except PortfolioServiceResponseError as exc:
             if exc.status_code == 404:
                 if not _has_explicit_service_url(args) and _is_mino_service_available(client):
-                    raw_payload = dict(PortfolioService().list_incidents(since=since, limit=limit))
+                    raw_payload = dict(PortfolioService().list_incidents(**call_kwargs))
                     transport = "direct_fallback_http_404"
                 else:
                     raise CliError(
@@ -131,7 +139,35 @@ def _cmd_incidents_list(args: argparse.Namespace, service: Any) -> CommandResult
             else:
                 raise
 
-    warnings = tuple(raw_payload.pop("warnings", ()) or ())
+    warnings_list = list(raw_payload.pop("warnings", ()) or ())
+    if transport == "http_service" and (has_cli_override or has_env_override):
+        if not any(
+            isinstance(w, Mapping) and w.get("code") == "CLIENT_STORAGE_ENV_MAY_DIFFER_FROM_SERVICE"
+            for w in warnings_list
+        ):
+            warnings_list.append({
+                "code": "CLIENT_STORAGE_ENV_MAY_DIFFER_FROM_SERVICE",
+                "source": "incidents",
+                "message": (
+                    "Local storage path overrides are set in the client while querying an HTTP "
+                    "Mino service; local suggested_readback_cmd executions may target a different "
+                    "state store than the HTTP service."
+                ),
+            })
+    elif has_cli_override and not any(
+        isinstance(w, Mapping) and w.get("code") == "READBACK_REQUIRES_SAME_INSTANCE_ENV"
+        for w in warnings_list
+    ):
+        warnings_list.append({
+            "code": "READBACK_REQUIRES_SAME_INSTANCE_ENV",
+            "source": "incidents",
+            "message": (
+                "Explicit CLI path override (--config/--data-dir/--db-path) is active; run "
+                "suggested_readback_cmd with the same flags or instance environment variables "
+                "to query the same state store."
+            ),
+        })
+    warnings = tuple(warnings_list)
     raw_payload.pop("success", None)
 
     return CommandResult(
@@ -179,6 +215,14 @@ def _register_schemas(registry: SchemaRegistry) -> None:
                     required=False,
                     default=DEFAULT_INCIDENTS_LIMIT,
                     description=f"Maximum incidents returned per call (1..{MAX_INCIDENTS_LIMIT}).",
+                ),
+                ParameterSpec(
+                    "include_resolved",
+                    ("--include-resolved",),
+                    "boolean",
+                    required=False,
+                    default=False,
+                    description="Include resolved lifecycle transitions for sources that record recovery history.",
                 ),
                 ParameterSpec(
                     "no_service",
@@ -255,6 +299,12 @@ def register_incidents_resource(
         type=int,
         default=DEFAULT_INCIDENTS_LIMIT,
         help=f"Maximum incidents returned per call (1..{MAX_INCIDENTS_LIMIT}).",
+    )
+    p_list.add_argument(
+        "--include-resolved",
+        action="store_true",
+        default=False,
+        help="Include resolved lifecycle transitions for sources with recovery history.",
     )
     p_list.add_argument(
         "--no-service",

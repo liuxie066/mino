@@ -226,7 +226,7 @@ def _as_path(value: str | Path) -> Path:
 def build_paths(args) -> InstallPaths:
     app_dir = _as_path(args.app_dir)
     config_dir = _as_path(args.config_dir)
-    data_dir = _as_path(args.data_dir)
+    data_dir = Path(os.path.abspath(str(_as_path(args.data_dir))))
     reports_dir = _as_path(args.reports_dir)
     systemd_dir = _as_path(args.systemd_dir)
     config_file = _as_path(args.config_file) if args.config_file else config_dir / "config.yaml"
@@ -975,12 +975,28 @@ def render_env_file(
 
 def render_launcher(paths: InstallPaths) -> str:
     config_file_abs = _absolute_config_file(paths.config_file)
+    data_dir_abs = str(paths.data_dir)
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 unset PYTHONHOME
 export PYTHONPATH="{paths.app_dir}"
-export MINO_CONFIG_FILE="${{MINO_CONFIG_FILE:-{config_file_abs}}}"
+_explicit_cfg=0
+if [[ -n "${{MINO_CONFIG_FILE:-}}" && "${{MINO_CONFIG_FILE}}" != "{config_file_abs}" && ! "${{MINO_CONFIG_FILE}}" -ef "{config_file_abs}" ]] || [[ -n "${{PORTFOLIO_CONFIG_FILE:-}}" && "${{PORTFOLIO_CONFIG_FILE}}" != "{config_file_abs}" && ! "${{PORTFOLIO_CONFIG_FILE}}" -ef "{config_file_abs}" ]]; then
+  _explicit_cfg=1
+else
+  for _arg in "$@"; do
+    case "$_arg" in
+      --config|--config=*|--data-dir|--data-dir=*) _explicit_cfg=1; break ;;
+    esac
+  done
+fi
+if [[ -z "${{MINO_CONFIG_FILE:-}}" && -z "${{PORTFOLIO_CONFIG_FILE:-}}" ]]; then
+  export MINO_CONFIG_FILE="{config_file_abs}"
+fi
+if [[ "$_explicit_cfg" == "0" && -z "${{MINO_DATA_DIR:-}}" && -z "${{PM_DATA_DIR:-}}" && -z "${{MINO_DEFAULT_DATA_DIR:-}}" ]]; then
+  export MINO_DEFAULT_DATA_DIR="{data_dir_abs}"
+fi
 exec "{paths.python_bin}" "{paths.app_dir / "scripts" / "mino.py"}" "$@"
 """
 
@@ -1091,6 +1107,10 @@ def render_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description={description}
 Wants=network-online.target
@@ -1102,6 +1122,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 Environment=APP_DIR={paths.app_dir}
 Environment=PYTHON_BIN={paths.python_bin}
 Environment=MINO_BIN={paths.launcher_path}
@@ -1131,6 +1152,10 @@ def render_cash_flow_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino Cash Flow effect discovery
 Wants=network-online.target
@@ -1142,6 +1167,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}{cred_block}
 ExecStart={exec_cmd}
 """
@@ -1184,6 +1210,10 @@ def render_api_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino loopback HTTP API
 Wants=network-online.target
@@ -1195,6 +1225,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}{cred_block}
 ExecStart={exec_cmd}
 Restart=on-failure
@@ -1209,9 +1240,11 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
     from src.web.config import load_web_settings
 
     payload = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) if paths.config_file.exists() else {}
-    env = {} if paths.env_file.exists() else {"MINO_DATA_DIR": str(paths.data_dir)}
+    env = {"MINO_DEFAULT_DATA_DIR": str(paths.data_dir)}
+    if not paths.env_file.exists():
+        env["MINO_DATA_DIR"] = str(paths.data_dir)
     keys = {
-        "MINO_DATA_DIR", "MINO_SQLITE_DB_PATH", "MINO_CASH_FLOW_EFFECTS_DB_PATH", "MINO_OPERATION_STATE_DB_PATH",
+        "MINO_DATA_DIR", "MINO_DEFAULT_DATA_DIR", "MINO_SQLITE_DB_PATH", "MINO_CASH_FLOW_EFFECTS_DB_PATH", "MINO_OPERATION_STATE_DB_PATH",
         "MINO_WEB_LISTEN_HOST", "MINO_WEB_PORT", "MINO_WEB_ALLOWED_CIDRS", "MINO_WEB_STATE_DIR", "MINO_WEB_API_BASE_URL",
         "PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
         "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR", "PM_WEB_API_BASE_URL",
@@ -1296,6 +1329,7 @@ def render_web_service_unit(paths: InstallPaths, *, run_user: str, settings=None
 
     protect_home = "no" if any(map(in_home, writes)) else "read-only" if any(map(in_home, reads)) else "yes"
     config_line = _format_systemd_env_line("MINO_CONFIG_FILE", str(_absolute_config_file(paths.config_file)))
+    default_data_dir_line = _format_systemd_env_line("MINO_DEFAULT_DATA_DIR", str(paths.data_dir))
     return f"""[Unit]
 Description=Mino read-only Web dashboard
 Wants=network-online.target
@@ -1307,6 +1341,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}
 ExecStart={paths.python_bin} {paths.app_dir / 'scripts/serve_web.py'}
 Restart=on-failure
@@ -1350,6 +1385,10 @@ def render_quality_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino quality artifact refresh
 Wants=network-online.target
@@ -1361,6 +1400,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}{cred_block}
 ExecStart={exec_cmd}
 RuntimeMaxSec=300
@@ -1388,6 +1428,10 @@ def render_receipt_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino durable receipt dispatcher
 Wants=network-online.target
@@ -1399,6 +1443,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}{cred_block}
 ExecStart={exec_cmd}
 RuntimeMaxSec=60
@@ -1421,6 +1466,10 @@ def render_sqlite_backup_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino SQLite consistent recovery backup
 Wants=network-online.target
@@ -1432,6 +1481,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 Environment=APP_DIR={paths.app_dir}
 Environment=PYTHON_BIN={paths.python_bin}
 Environment=MINO_BIN={paths.launcher_path}
@@ -1448,6 +1498,10 @@ def render_holdings_event_service_unit(paths: InstallPaths, *, run_user: str) ->
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     return f"""[Unit]
 Description=Mino Feishu holdings and cash-flow event listener
 Wants=network-online.target
@@ -1459,6 +1513,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}
 {_render_feishu_credential_directives("agent", "listener")}
 ExecStart={_secure_feishu_exec(f"{paths.launcher_path} admin audit events listen --confirm --json", unit_name=HOLDINGS_EVENT_SERVICE_NAME)}
@@ -1483,6 +1538,10 @@ def render_feishu_preflight_service_unit(
         "MINO_CONFIG_FILE",
         str(_absolute_config_file(paths.config_file)),
     )
+    default_data_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_DATA_DIR",
+        str(paths.data_dir),
+    )
     if storage_backend == "feishu" and not enable_lynx_api:
         return f"""[Unit]
 Description=Mino local Feishu credential preflight
@@ -1493,6 +1552,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}
 {_render_feishu_credential_directives("agent", "listener")}
 ExecStart={_secure_feishu_exec(f"{paths.launcher_path} admin config doctor --require-secure-feishu --json", unit_name=FEISHU_PREFLIGHT_SERVICE_NAME)}
@@ -1540,6 +1600,7 @@ User={run_user}
 WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_env_line}
+{default_data_dir_line}
 EnvironmentFile={paths.env_file}{cred_block}
 {exec_block}
 """
@@ -2210,6 +2271,163 @@ def _validate_install_args(args) -> None:
         )
 
 
+def _extract_yaml_configured_data_dir(config_path: Path) -> str | None:
+    """Read an explicit data directory from YAML (data.dir / storage.data.dir / paths.data_dir)."""
+    if not config_path.is_file():
+        return None
+    try:
+        payload = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    candidates = [
+        ("data", "dir"),
+        ("storage", "data", "dir"),
+        ("paths", "data_dir"),
+    ]
+    for path_keys in candidates:
+        node: object = payload
+        for key in path_keys:
+            if isinstance(node, dict) and key in node:
+                node = node[key]
+            else:
+                node = None
+                break
+        if isinstance(node, str) and node != "":
+            return node
+    return None
+
+
+def _resolve_relative_install_path(raw: str, *, app_dir: Path) -> Path:
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = app_dir / candidate
+    return Path(os.path.abspath(str(candidate)))
+
+
+def _paths_match(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except OSError:
+        return a == b
+
+
+def _verify_existing_env_data_dir_matches(paths: InstallPaths) -> None:
+    """Fail closed if an existing config YAML or preserved mino.env conflicts with --data-dir."""
+    if not paths.env_file.is_file():
+        # Fresh mino.env will pin MINO_DATA_DIR={paths.data_dir}; reject if an existing config
+        # YAML already pins a conflicting data.dir (which would split API vs launcher).
+        existing_cfg = _absolute_config_file(paths.config_file)
+        yaml_dir_raw = _extract_yaml_configured_data_dir(existing_cfg)
+        if yaml_dir_raw:
+            yaml_dir_path = _resolve_relative_install_path(yaml_dir_raw, app_dir=paths.app_dir)
+            if not yaml_dir_raw.strip() or not _paths_match(yaml_dir_path, paths.data_dir):
+                raise RuntimeError(
+                    f"data.dir in existing {existing_cfg} conflicts with --data-dir; "
+                    f"pass matching --data-dir or update {existing_cfg} "
+                    "before applying installation assets"
+                )
+        return
+    raw_mino_dir: str | None = None
+    raw_pm_dir: str | None = None
+    raw_default_dir: str | None = None
+    raw_mino_cfg: str | None = None
+    raw_pm_cfg: str | None = None
+    with paths.env_file.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            key = key.strip()
+            if key.startswith("export "):
+                key = key[len("export "):].strip()
+            if key not in {
+                "MINO_DATA_DIR",
+                "PM_DATA_DIR",
+                "MINO_DEFAULT_DATA_DIR",
+                "MINO_CONFIG_FILE",
+                "PORTFOLIO_CONFIG_FILE",
+            }:
+                continue
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+                val = val[1:-1]
+            if key == "MINO_DATA_DIR":
+                raw_mino_dir = val
+            elif key == "PM_DATA_DIR":
+                raw_pm_dir = val
+            elif key == "MINO_DEFAULT_DATA_DIR":
+                raw_default_dir = val
+            elif key == "MINO_CONFIG_FILE":
+                raw_mino_cfg = val.strip() or None
+            elif key == "PORTFOLIO_CONFIG_FILE":
+                raw_pm_cfg = val.strip() or None
+
+    for dir_key, dir_val in (
+        ("MINO_DATA_DIR", raw_mino_dir),
+        ("PM_DATA_DIR", raw_pm_dir),
+        ("MINO_DEFAULT_DATA_DIR", raw_default_dir),
+    ):
+        if dir_val is not None and not dir_val.strip():
+            raise RuntimeError(
+                f"{dir_key} in existing {paths.env_file} is empty and conflicts with --data-dir; "
+                f"set a matching path or remove {dir_key} in {paths.env_file} "
+                "before applying installation assets"
+            )
+
+    raw_cfg = raw_mino_cfg or raw_pm_cfg
+    effective_cfg_path = (
+        _resolve_relative_install_path(raw_cfg, app_dir=paths.app_dir)
+        if raw_cfg
+        else _absolute_config_file(paths.config_file)
+    )
+
+    raw_dir = raw_mino_dir or raw_pm_dir
+    if raw_dir:
+        existing_path = _resolve_relative_install_path(raw_dir, app_dir=paths.app_dir)
+        if not _paths_match(existing_path, paths.data_dir):
+            conflict_key = "MINO_DATA_DIR" if raw_mino_dir else "PM_DATA_DIR"
+            raise RuntimeError(
+                f"{conflict_key} in existing {paths.env_file} conflicts with --data-dir; "
+                f"pass matching --data-dir or update {paths.env_file} "
+                "before applying installation assets"
+            )
+        # Guard against split where mino.env pins MINO_DATA_DIR=A (API) while YAML data.dir=X
+        # would win over launcher's MINO_DEFAULT_DATA_DIR=A.
+        yaml_dir_raw = _extract_yaml_configured_data_dir(effective_cfg_path)
+        if yaml_dir_raw:
+            yaml_dir_path = _resolve_relative_install_path(yaml_dir_raw, app_dir=paths.app_dir)
+            if not yaml_dir_raw.strip() or not _paths_match(yaml_dir_path, paths.data_dir):
+                raise RuntimeError(
+                    f"data.dir in {effective_cfg_path} conflicts with --data-dir / existing {paths.env_file}; "
+                    f"align {effective_cfg_path} and {paths.env_file} before applying installation assets"
+                )
+        return
+
+    if raw_default_dir:
+        existing_default = _resolve_relative_install_path(raw_default_dir, app_dir=paths.app_dir)
+        if not _paths_match(existing_default, paths.data_dir):
+            raise RuntimeError(
+                f"MINO_DEFAULT_DATA_DIR in existing {paths.env_file} conflicts with --data-dir; "
+                f"pass matching --data-dir or update {paths.env_file} "
+                "before applying installation assets"
+            )
+
+    # When existing mino.env does not pin MINO_DATA_DIR/PM_DATA_DIR (whether or not it pins
+    # MINO_CONFIG_FILE), verify the effective config YAML's data.dir matches --data-dir.
+    yaml_dir_raw = _extract_yaml_configured_data_dir(effective_cfg_path)
+    if yaml_dir_raw:
+        yaml_dir_path = _resolve_relative_install_path(yaml_dir_raw, app_dir=paths.app_dir)
+        if not yaml_dir_raw.strip() or not _paths_match(yaml_dir_path, paths.data_dir):
+            raise RuntimeError(
+                f"data.dir in {effective_cfg_path} (effective with existing {paths.env_file}) "
+                "conflicts with --data-dir; pass matching --data-dir or update configuration "
+                "before applying installation assets"
+            )
+
+
 def _resolve_plan_flags(args, paths: InstallPaths) -> dict[str, object]:
     _validate_install_args(args)
     _load_install_web_settings(paths, enable=args.enable_web_service)
@@ -2224,6 +2442,7 @@ def _resolve_plan_flags(args, paths: InstallPaths) -> dict[str, object]:
         env_file=paths.env_file,
         app_dir=paths.app_dir,
     )
+    _verify_existing_env_data_dir_matches(paths)
     storage_backend = str(profile["storage_backend"])
     feishu_notifications_enabled = bool(profile["feishu_notifications_enabled"])
     lynx_api_enabled = bool(getattr(args, "enable_lynx_api", False)) or bool(

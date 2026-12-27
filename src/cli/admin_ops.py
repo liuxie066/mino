@@ -218,8 +218,24 @@ def _print_daily_job(payload):
         print(f"  - {account}: {status}{suffix}")
 
 
-def _service_or_fallback(args, service_call, fallback_call, *, allow_fallback):
-    if not bool(getattr(args, "no_service", False)):
+def _service_or_fallback(
+    args,
+    service_call,
+    fallback_call,
+    *,
+    allow_fallback,
+    bypass_on_local_storage_override: bool = False,
+):
+    from src.cli.runtime import has_client_storage_env_override, has_explicit_cli_path_override
+
+    bypass_service = bool(getattr(args, "no_service", False)) or (
+        allow_fallback
+        and bypass_on_local_storage_override
+        and not bool(getattr(args, "require_service", False))
+        and not getattr(args, "service_url", None)
+        and (has_explicit_cli_path_override(args) or has_client_storage_env_override())
+    )
+    if not bypass_service:
         from src.service.client import (
             PortfolioServiceClient,
             PortfolioServiceOutcomeUnknown,
@@ -332,19 +348,34 @@ def cmd_holdings_reconcile(args):
 
 
 def cmd_holdings_cases(args):
-    from src.app.holdings_workflow_service import HoldingsWorkflowService
-    from src.service.application import PortfolioService
+    from src.app.operation_state_store import OperationStateStore
 
-    workflow = HoldingsWorkflowService(storage=PortfolioService().storage)
+    db_path = OperationStateStore.resolve_db_path_read_only()
+    OperationStateStore.assert_no_unmigrated_legacy_db(db_path)
     case_key = getattr(args, "case_key", None)
-    result = (
-        workflow.show_case(case_key)
-        if case_key
-        else workflow.list_cases(
+    if not db_path.exists():
+        if case_key:
+            raise KeyError(f"holding case not found: {case_key}")
+        result = {"success": True, "count": 0, "cases": []}
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    store = OperationStateStore(db_path=db_path, read_only=True)
+    if case_key:
+        case = store.get_holding_case(case_key)
+        if not case:
+            raise KeyError(f"holding case not found: {case_key}")
+        result = {
+            "success": True,
+            "case": case,
+            "events": store.list_holding_case_events(case_key),
+        }
+    else:
+        cases = store.list_holding_cases(
             account=getattr(args, "account", None),
             state=getattr(args, "state", None),
         )
-    )
+        result = {"success": True, "count": len(cases), "cases": cases}
     _dump(result, bool(getattr(args, "json", False)))
     return result
 
@@ -1217,14 +1248,43 @@ def cmd_cash_flow_effects_scan(args):
 
 def cmd_cash_flow_effects_list(args):
     def direct():
-        _, _, service = _cash_flow_effect_components()
-        return {
+        from src import config
+        from src.app.cash_flow_effect_service import CashFlowEffectService
+        from src.app.cash_flow_effect_store import CashFlowEffectStore
+        from src.domain.incidents import sanitize_error_reason, sanitize_scan_scope
+
+        db_path = CashFlowEffectStore.resolve_db_path()
+        if not db_path.exists():
+            return {"success": True, "effects": [], "scan_runs": []}
+        store = CashFlowEffectStore(db_path=db_path, read_only=True)
+        configured_cutover = config.get("cash_flow.effects.cutover_date")
+        if configured_cutover not in (None, ""):
+            store.assert_cutover(configured_cutover)
+        service = CashFlowEffectService(storage=None, store=store)
+        req_account = getattr(args, "account", None)
+        effects, warnings = service.list_effects_offline_readonly(
+            account=req_account,
+            latest_only=not bool(args.all_versions),
+        )
+        scan_runs = [
+            {
+                "scan_run_id": row.get("scan_run_id"),
+                "scope": sanitize_scan_scope(row.get("scope")),
+                "status": row.get("status"),
+                "started_at": row.get("started_at"),
+                "completed_at": row.get("completed_at"),
+                "error_reason": sanitize_error_reason(row.get("error")),
+            }
+            for row in store.list_recent_scans(limit=10, account=req_account)
+        ]
+        payload: dict[str, Any] = {
             "success": True,
-            "effects": service.list_effects(
-                account=getattr(args, "account", None),
-                latest_only=not bool(args.all_versions),
-            ),
+            "effects": effects,
+            "scan_runs": scan_runs,
         }
+        if warnings:
+            payload["warnings"] = warnings
+        return payload
 
     result = _call_backend(args, direct)
     _dump(result, args.json)
@@ -1430,7 +1490,11 @@ def cmd_cash_flow_effects_audit_timestamp(args):
 def cmd_compensation_list(args):
     from src.app.compensation_service import CompensationService
 
-    tasks = CompensationService().list_tasks(include_resolved=bool(args.include_resolved))
+    try:
+        service = CompensationService(read_only=True)
+    except TypeError:
+        service = CompensationService()
+    tasks = service.list_tasks(include_resolved=bool(args.include_resolved))
     result = {"success": True, "count": len(tasks), "tasks": tasks}
     _dump(result, args.json)
     return result
@@ -1611,7 +1675,13 @@ def cmd_nav_duplicates(args):
 
         return PortfolioService().audit_nav_history_duplicates(account=getattr(args, "account", None))
 
-    res = _service_or_fallback(args, via_service, direct, allow_fallback=True)
+    res = _service_or_fallback(
+        args,
+        via_service,
+        direct,
+        allow_fallback=True,
+        bypass_on_local_storage_override=True,
+    )
     _dump(res, args.json)
     return res
 

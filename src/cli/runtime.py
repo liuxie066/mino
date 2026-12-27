@@ -176,6 +176,68 @@ def apply_runtime_env_overrides(args: Any) -> dict[str, Optional[str]]:
     return _apply_env_and_cli_overrides(args)
 
 
+def has_explicit_cli_path_override(args: Any) -> bool:
+    """Return True if the CLI invocation specifies an explicit config/data/db path flag."""
+    return any(
+        getattr(args, attr, None) is not None
+        for attr in ("config", "data_dir", "db_path")
+    )
+
+
+def has_client_storage_env_override() -> bool:
+    """Single source of truth for local client storage env overrides that should bypass default HTTP service.
+
+    Returns True when the client environment sets a custom per-store DB path, a ``MINO_DATA_DIR`` /
+    ``PM_DATA_DIR`` diverging from the configured/default baseline, or a ``MINO_STORAGE_BACKEND`` /
+    ``PM_STORAGE_BACKEND`` diverging from the configured YAML backend.
+    """
+    for env_key in (
+        "MINO_OPERATION_STATE_DB_PATH",
+        "PM_OPERATION_STATE_DB_PATH",
+        "MINO_CASH_FLOW_EFFECTS_DB_PATH",
+        "PM_CASH_FLOW_EFFECTS_DB_PATH",
+        "MINO_SQLITE_DB_PATH",
+        "PM_SQLITE_DB_PATH",
+    ):
+        if os.environ.get(env_key):
+            return True
+
+    env_backend = os.environ.get("MINO_STORAGE_BACKEND") or os.environ.get("PM_STORAGE_BACKEND")
+    if env_backend:
+        file_backend, found_backend = config._get_from_file("storage.backend", None)
+        baseline_backend = (
+            str(file_backend).strip().lower()
+            if (found_backend and file_backend not in (None, ""))
+            else "feishu"
+        )
+        if str(env_backend).strip().lower() != baseline_backend:
+            return True
+
+    env_data_dir = os.environ.get("MINO_DATA_DIR") or os.environ.get("PM_DATA_DIR")
+    if env_data_dir:
+        env_path = Path(str(env_data_dir)).expanduser()
+        if not env_path.is_absolute():
+            env_path = config._PROJECT_ROOT / env_path
+        file_dir, found = config._get_from_file("data.dir", None)
+        if found and file_dir not in (None, ""):
+            baseline_path = Path(str(file_dir)).expanduser()
+            if not baseline_path.is_absolute():
+                baseline_path = config._PROJECT_ROOT / baseline_path
+        elif os.environ.get(config.DEFAULT_DATA_DIR_ENV):
+            baseline_path = Path(os.environ[config.DEFAULT_DATA_DIR_ENV]).expanduser()
+            if not baseline_path.is_absolute():
+                baseline_path = config._PROJECT_ROOT / baseline_path
+        else:
+            baseline_path = config.default_data_dir()
+        try:
+            if env_path.resolve() != baseline_path.resolve():
+                return True
+        except OSError:
+            if env_path != baseline_path:
+                return True
+    return False
+
+
 def restore_runtime_env_overrides(previous: Mapping[str, Optional[str]]) -> None:
     """Restore env vars mutated by CLI flag overrides so in-process callers stay isolated."""
     if not previous:
@@ -255,12 +317,7 @@ def check_legacy_migration_guard(data_dir: Path, db_path: Path) -> None:
 
 def _peek_data_dir() -> Path:
     """Resolve configured data.dir without creating any directories on disk."""
-    configured = config.get("data.dir")
-    repo_root = Path(__file__).resolve().parents[2]
-    data_dir = Path(str(configured)).expanduser() if configured else config.default_data_dir()
-    if not data_dir.is_absolute():
-        data_dir = repo_root / data_dir
-    return data_dir
+    return config.peek_data_dir()
 
 
 def create_portfolio_service(args: Any) -> PortfolioService:

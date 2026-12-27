@@ -183,8 +183,12 @@ class PortfolioServiceClient:
         *,
         since: Optional[str] = None,
         limit: int = 100,
+        include_resolved: bool = False,
     ) -> Dict[str, Any]:
-        return self._get("/incidents", {"since": since, "limit": limit})
+        params: Dict[str, Any] = {"since": since, "limit": limit}
+        if include_resolved:
+            params["include_resolved"] = "true"
+        return self._get("/incidents", params)
 
     def quality_status(self) -> Dict[str, Any]:
         token = self.quality_read_token or str(config.get("quality.read_token") or "")

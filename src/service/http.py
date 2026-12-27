@@ -695,11 +695,19 @@ def create_app(
         request: Request,
         since: Optional[str] = Query(None, description="Opaque incremental cursor from prior next_cursor."),
         limit: int = Query(100, ge=1, le=500),
+        include_resolved: bool = Query(
+            False,
+            description="Include resolved lifecycle transitions for sources that record recovery history.",
+        ),
     ):
         from src.domain.incidents import IncidentCursorError
 
         try:
-            payload = _service(request).list_incidents(since=since, limit=limit)
+            payload = _service(request).list_incidents(
+                since=since,
+                limit=limit,
+                include_resolved=include_resolved,
+            )
         except IncidentCursorError as exc:
             return JSONResponse(
                 status_code=400,

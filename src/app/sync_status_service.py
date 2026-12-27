@@ -252,7 +252,7 @@ class SyncStatusService:
     def _load_unresolved_compensation_tasks(self) -> list[dict[str, Any]]:
         comp = self.compensation
         if comp is None:
-            comp = CompensationService(storage=self.storage)
+            comp = CompensationService(storage=self.storage, read_only=True)
         if not comp.queue_file.exists():
             return []
         return list(comp.list_tasks(include_resolved=False))

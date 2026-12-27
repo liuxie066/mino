@@ -163,8 +163,9 @@ def _cmd_sync_status(args: argparse.Namespace, service: Any) -> CommandResult:
     if not request_id:
         raise CliError("INVALID_ARGUMENTS", "--request-id is required", exit_code=2)
 
-    # Strictly read-only: NEVER create pm_operation_state.sqlite3 if absent!
+    # Strictly read-only: NEVER create mino_operation_state.sqlite3 if absent!
     db_path = OperationStateStore.resolve_db_path_read_only()
+    OperationStateStore.assert_no_unmigrated_legacy_db(db_path)
     if not db_path.exists():
         raise CliError(
             "SYNC_REQUEST_NOT_FOUND",
@@ -317,4 +318,4 @@ def register_sync_resource(
     p_st = sub.add_parser("status", parents=[shared_parent], help="Query durable sync request status (read-only).")
     add_write_account_arg(p_st, required=True)
     p_st.add_argument("--request-id", required=True, help="Sync request ID.")
-    p_st.set_defaults(handler=_cmd_sync_status)
+    p_st.set_defaults(handler=_cmd_sync_status, needs_service=False)
