@@ -90,6 +90,16 @@ def suppress_stdout(*, debug: bool = False) -> Iterator[None]:
             sys.stdout = old_stdout
 
 
+def _anchor_config_path_preserving_leaf(raw: str | Path) -> str:
+    """Anchor a config path against caller CWD resolving symlink/.. in parent without dereferencing leaf."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if path.name and path.name not in (".", ".."):
+        return str(path.parent.resolve(strict=False) / path.name)
+    return str(path.resolve(strict=False))
+
+
 def _apply_env_and_cli_overrides(args: Any) -> dict[str, Optional[str]]:
     """Honor optional CLI path flags (using canonical MINO_* env vars) before loading config/storage."""
     changed = False
@@ -115,7 +125,7 @@ def _apply_env_and_cli_overrides(args: Any) -> dict[str, Optional[str]]:
     is_admin = getattr(args, "resource", None) == "admin"
 
     if cli_config:
-        _set_env("MINO_CONFIG_FILE", str(Path(cli_config).expanduser()))
+        _set_env("MINO_CONFIG_FILE", _anchor_config_path_preserving_leaf(cli_config))
         _unset_env("PORTFOLIO_CONFIG_FILE")
     if cli_data_dir:
         _set_env("MINO_DATA_DIR", str(Path(cli_data_dir).expanduser()))

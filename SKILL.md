@@ -98,38 +98,73 @@ printf '%s\n' 'asset_id,asset_name,asset_type,quantity,currency' 'ABC,示例股�
 
 任何写入超时、断连或部分成功，先回原实例查回执或业务状态，保留原标识、已完成部分和待修复项。不能假定每条命令都幂等。`retryable=true` 也不证明上次未写入。结果不明时明确报告未知，不盲重发。
 
-## 首次安装和建账
+## 首次安装、建账与本机网站
 
-只有用户明确授权目标主机和安装范围后，才引导并执行以下步骤。先检查是否有旧安装、配置、数据或迁移标记，已在运行或正在切库时不得冷初始化。服务启停、调度及通知启用需在授权范围内。
+只有用户明确授权目标主机和安装范围后，才按目标组合以下独立模块（只装程序执行 1；CLI 管组合执行 1→2；打开本机网站执行 1→2→3）。先检查是否有旧安装、配置、数据或迁移标记，已在运行或正在切库时不得冷初始化。
 
-1. **准备程序**。取得并校验指定正式版本的 Mino 运行包，解压到新目录。普通本地安装在包根执行下列命令。受管部署按[Linux 手册](docs/deploy-linux.md)或 [macOS 手册](docs/deploy-macos-operations.md)使用对应安装器和运行身份。
+个人默认目录分区为 `~/.mino/`：`current/`（程序与 `.venv`）、`config.yaml`（业务配置）、`data/`（账本与业务数据）、`web/`（登录认证与网站状态，严禁放入 `data/`）、`logs/`（运行日志）。已有部署沿用原路径，不自动迁移。
+
+1. **准备程序（macOS / Linux 共用 `scripts/install.sh`）**。用户提前准备 Python 3.12+ 及 venv 支持。`scripts/install.sh` 仅安装官方正式 Release（校验非草稿、非预发布与 `SHA256SUMS`）到 `~/.mino/current`（或 `--dir`），完成 `.venv`、`pip check`、`./mino --version` 与 `./mino --schema` 后即结束。遇已有或残缺目录立即停止，不自动修复、覆盖或删除；失败保留现场。不写配置、不建库、不注册系统服务。
 
    ```bash
-   python3.12 -m venv .venv
-   ./.venv/bin/python -m pip install -r requirements.txt
-   ./mino --version
-   ./mino admin config init --json
+   bash scripts/install.sh [--dir ~/.mino/current] [--ref vX.Y.Z] [--json]
    ```
 
-2. **建立配置**。核对预览目标后用 `./mino admin config init --apply --confirm --json` 创建配置，不覆盖已有文件。默认 `~/.mino/config.yaml` 和 `~/.mino/data`，检查 `MINO_CONFIG_FILE`、`MINO_DATA_DIR`、后端及库路径环境覆盖。按实际组合修改模板中的 `account`、`nav.accounts` 等范围。纯手工模式将 `futu.profiles` 设为 `{}`，不启用飞书通知。需富途时单独核对显式账户映射，不猜账户号。
-3. **设置起算日**。新装选 `storage.backend: sqlite`，在已有 `cash_flow.effects` 下把空的 `cutover_date` 填为双方核定的日期，如 `"2026-07-01"`。初始化后不得随意改变。先检查配置，再预览三库路径。配置检查通过不代表库已创建。
+   受管系统部署使用独立入口：[Linux systemd 手册](docs/deploy-linux.md)（`scripts/install_linux.py`）或 [macOS launchd 手册](docs/deploy-macos-operations.md)（`scripts/install_macos.py`）。
+
+2. **建立配置与冻结起算日**。默认新建组合「我的投资组合」、人民币（CNY）、手工维护（`futu.profiles: {}`），现金流起算日使用计划中冻结的北京时间日期（跨午夜不重算）。先预览，核对目标路径、已有库/残缺库/迁移标记状态后再确认，永不覆盖已有文件：
 
    ```bash
+   ./mino admin config init --account main --cutover-date 2026-07-01 --manual-only --json
+   ./mino admin config init --account main --cutover-date 2026-07-01 --manual-only --apply --confirm --json
    ./mino admin config doctor --json
-   ./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --json
    ```
 
-4. **建库**。仅在空数据目录、没有旧库、遗留账务队列或证据，且参数与配置日期完全一致时，对上条建库命令追加 `--confirm`（无 `--apply`）。核对 `confirmed=true`、`portfolio_write_seq=0` 和三库 `portfolio.sqlite3`、`cash_flow_effects.sqlite3`、`mino_operation_state.sqlite3`。普通启动不会代建库。
-5. **建组合并核验**。再跑配置检查，核对 `sqlite_db_exists` 和库路径。先查 `account list`，不要把不可见或查询失败当成空库。若确需首个组合，预演 `./mino account create --account demo --display-name 示例组合 --json`，核对后追加 `--apply --confirm`。回读 `account get`，运行 `./mino quality check --account demo --json`，核对库可读、`quick_check` 和阻断项。新组合可能还没有历史数据。
+   （无额外参数执行 `./mino admin config init` 会原样复制 `config.example.yaml` 模板。）
 
-密码、令牌和密钥由用户本人通过私密终端或受管凭据入口输入，不经聊天、参数、日志、YAML 或仓库。需要 Web 登录时本人在终端执行 `./mino admin auth init`，不重置已有身份。飞书 Agent 应用负责表读写和消息，Listener 仅监听；Linux 生产密钥沿用 systemd 加密凭据。
+3. **建库**。仅在空数据目录、没有旧库、遗留账务队列或证据，且参数与配置起算日完全一致时，先预览再确认建库（无 `--apply`）。已有完整库跳过建库，禁止重设起算日；部分库/不可读数据必须停止。
+
+   ```bash
+   ./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --json
+   ./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --confirm --json
+   ```
+
+   核对 `confirmed=true`、`portfolio_write_seq=0` 和三库 `portfolio.sqlite3`、`cash_flow_effects.sqlite3`、`mino_operation_state.sqlite3`。
+
+4. **建组合并回读**。先查 `./mino account list --json`，已有目标组合时只读核验并返回，不重置。确需新建时预演、确认并用 `account get` 与空持仓查询回读：
+
+   ```bash
+   ./mino account create --account main --display-name 我的投资组合 --base-currency CNY --sync-mode manual --json
+   ./mino account create --account main --display-name 我的投资组合 --base-currency CNY --sync-mode manual --apply --confirm --json
+   ./mino account get --account main --json
+   ./mino holding list --account main --json
+   ```
+
+5. **本机网站启用（独立可选）**。仅监听安装主机的回环地址，核对账本与 `web.visible_accounts`（发现既有配置不匹配先说明差异，未经授权不改动）。先只读检查认证状态，未设密时由本人在本机私密终端设密（不重置已有账号，认证库异常立即停止）：
+
+   ```bash
+   ./mino admin auth status --json
+   # 仅本人私密终端交互设密（不在聊天中收密码）：
+   ./mino admin auth init
+   ```
+
+   认证就绪后按需独立启动或复查本机后台 API 与 Web（关闭启动终端后继续运行，主机重启后手动启动，默认不注册系统服务；端口被其他实例占用时不停止或替换；Web 写路径经 `/internal/web/v2` 与三库指纹强绑定，跨库自动拒写，API 未启动时提示保存能力未就绪而只读不受影响）：
+
+   ```bash
+   ./mino admin service api start --json
+   ./mino admin service web start --check-account main --json
+   ./mino admin service api status --json
+   ./mino admin service web status --check-account main --json
+   ```
+
+   交付时诚实区分状态：未设密报「待本人设密」；本地已启动但本人未登录报「待登录确认」；云端 Linux 主机侧回环核验通过后注明「远程访问和浏览器登录未验证」；未实际保存过持仓时注明「写入尚未实测」。
 
 **已有数据另走迁移**。旧版 `portfolio-management` 先按授权停禁旧服务和定时器，备份并用 `./mino admin migrate-legacy --preview --json` 核对源、目标和阻断项。获迁移授权后将 `--preview` 换为 `--apply --confirm`，核对回执。飞书转 SQLite 或已有 SQLite 的恢复按[迁移说明](docs/migrations.md)和[运行手册](docs/runbook.md)办理，不能用新装覆盖。
 
 ## 升级与维护
 
 - **不自动升级**。另取目标实例、已发布版本和变更范围的明确授权。用 `./mino --version`、`./mino admin ls --json` 和配置检查核对当前版本、路径、后端和部署方式。先保全配置、凭据引用和回退版本。SQLite 用 `admin storage backup --mode consistent-recovery` 指定 `--out` 空目录和 `--quiesce-mode`，核验清单及恢复可用性。`maintenance` 需停写维护窗，`online` 需已开启在线静默且服务在线。单库导出不能替代一致恢复集。
-- **按部署方式执行**。仅对符合[Linux 升级条件](docs/deploy-linux.md)的稳定链接和双常驻服务实例，按手册准备已校验版本，再用 `./mino admin service upgrade` 指定 `--current-link`、`--release-dir`、`--config-dir`、`--runtime-dir` 和 `--json` 预览。检查前序版本、重启、定时器及清理范围。有超范围副作用就停止。用原参数追加 `--apply --confirm --expected-plan-sha256` 并传入本次 `plan_sha256`，漂移后重做预览。其他布局按对应部署手册处理。
+- **按部署方式执行**。版本准备统一使用独立入口 `bash scripts/prepare_release.sh --ref vX.Y.Z --dir <未使用绝对目录> [--wheel-dir <wheels>]`（与 `scripts/install.sh` 共用程序准备与校验逻辑，绝不触碰配置、账本或系统服务）。仅对符合[Linux 升级条件](docs/deploy-linux.md)的稳定链接和双常驻服务实例，再用 `./mino admin service upgrade` 指定 `--current-link`、`--release-dir`、`--config-dir`、`--runtime-dir` 和 `--json` 预览。检查前序版本、重启、定时器及清理范围。有超范围副作用就停止。用原参数追加 `--apply --confirm --expected-plan-sha256` 并传入本次 `plan_sha256`，漂移后重做预览。其他布局按对应部署手册处理。
 - **验收与回退**。核对升级回执、实际运行版本、配置检查、对应预检、服务健康、只读业务结果和原调度状态。中断先查回执。按部署流程核验回退条件和恢复结果，代码回退不会撤销业务写入或已发消息。补偿未通过时保留现场，报告缺口，不宣称已恢复。
 - **净值维护**。只在获准的维护范围内使用 `admin job nav-record`，指定 `--account` 和 `--nav-date` 预演。历史修订先展示原值、拟变更值及依据并确认。实际写入用 `--write --confirm`，已有同日记录默认不覆盖，明确修订且流程允许才用 `--overwrite`。不得绕过日历、估值证据及未解决现金影响的阻断。完整富途同步独立于 `admin job daily-job`。
 

@@ -1,11 +1,113 @@
-"""Bounded, loopback-only single-writer transport; never expose upstream diagnostics."""
+"""Bounded, loopback-only single-writer transport and 3-DB ledger identity helpers.
+
+Uses Python stdlib only; never exposes upstream diagnostics.
+"""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
+import os
+from pathlib import Path
 import re
+import sqlite3
 from urllib.parse import urlsplit
+
+
+LEDGER_FINGERPRINT_HEADER = "X-Mino-Ledger-Fingerprint"
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def canonical_path_str(path: str | Path) -> str:
+    """Return a symlink-resolved absolute path string safe for cross-process equality."""
+    expanded = os.path.expanduser(str(path))
+    return os.path.realpath(os.path.abspath(expanded))
+
+
+def is_valid_ledger_fingerprint(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX64_RE.fullmatch(value))
+
+
+def read_sqlite_database_id(sqlite_db_path: str | Path) -> str:
+    """Read immutable `db_meta.database_id` from a SQLite primary DB in strict read-only mode."""
+    resolved = Path(canonical_path_str(sqlite_db_path))
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SQLite primary database not found: {resolved}")
+    conn = sqlite3.connect(
+        f"{resolved.as_uri()}?mode=ro",
+        uri=True,
+        timeout=5.0,
+        isolation_level=None,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(
+            "SELECT value FROM db_meta WHERE key = 'database_id'"
+        ).fetchone()
+        if row is None or not str(row["value"] or "").strip():
+            raise ValueError(f"SQLite database missing db_meta.database_id: {resolved}")
+        return str(row["value"]).strip()
+    finally:
+        conn.close()
+
+
+def compute_ledger_fingerprint(
+    *,
+    database_id: str,
+    sqlite_db_path: str | Path,
+    effects_db_path: str | Path,
+    operation_state_db_path: str | Path,
+) -> str:
+    """Return an ASCII-safe 64-hex SHA-256 binding primary database_id and all 3 DB paths."""
+    clean_id = str(database_id or "").strip()
+    if not clean_id:
+        raise ValueError("database_id must be non-empty")
+    payload = {
+        "database_id": clean_id,
+        "sqlite_db_path": canonical_path_str(sqlite_db_path),
+        "effects_db_path": canonical_path_str(effects_db_path),
+        "operation_state_db_path": canonical_path_str(operation_state_db_path),
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def resolve_ledger_identity(
+    *,
+    sqlite_db_path: str | Path,
+    effects_db_path: str | Path,
+    operation_state_db_path: str | Path,
+    data_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Read live SQLite database_id and return canonical 3-DB identity + fingerprint."""
+    database_id = read_sqlite_database_id(sqlite_db_path)
+    canon_sqlite = canonical_path_str(sqlite_db_path)
+    canon_effects = canonical_path_str(effects_db_path)
+    canon_op = canonical_path_str(operation_state_db_path)
+    fingerprint = compute_ledger_fingerprint(
+        database_id=database_id,
+        sqlite_db_path=canon_sqlite,
+        effects_db_path=canon_effects,
+        operation_state_db_path=canon_op,
+    )
+    out: dict[str, str] = {
+        "storage_backend": "sqlite",
+        "database_id": database_id,
+        "sqlite_db_path": canon_sqlite,
+        "effects_db_path": canon_effects,
+        "operation_state_db_path": canon_op,
+        "ledger_fingerprint": fingerprint,
+    }
+    if data_dir is not None:
+        out["data_dir"] = canonical_path_str(data_dir)
+    return out
 
 
 def validate_api_base_url(value: str, web_port: int) -> str:
@@ -35,6 +137,7 @@ def mapped_error(status, code, *, holding=False):
                           holding and code in {'NUMERIC_PRECISION_EXCEEDED', 'CASH_PRECISION_EXCEEDED', 'INVALID_REQUEST'}):
         return WriteError(422, code, '持仓填写内容不符合要求，请核对券商、代码、类型、币种、数量、成本与合约乘数')
     groups = [
+        ({'LEDGER_MISMATCH'}, 409, 'LEDGER_MISMATCH', 'Web 与写入 API 指向不同账本，已拒绝写入；只读页面不受影响'),
         ({'LEGACY_ASSET_ID_CONFLICT'}, 409, 'LEGACY_ASSET_ID_CONFLICT', '该券商下已存在旧格式同标的代码，请先清理或迁移旧记录后再新增'),
         ({'RESERVED_FUTU_ASSET'}, 422, 'RESERVED_FUTU_ASSET', '富途在途资产为只读，无法手工维护'),
         ({'EFFECT_PREVIEW_STALE', 'HOLDING_MUTATION_CONFLICT'}, 409, 'EFFECT_PREVIEW_STALE', '预览依据已变化，请刷新后重新预览'),
@@ -75,22 +178,80 @@ def mapped_error(status, code, *, holding=False):
 
 
 class WriteClient:
-    def __init__(self, api_base_url, web_port):
+    def __init__(
+        self,
+        api_base_url,
+        web_port,
+        *,
+        sqlite_db_path: str | Path | None = None,
+        effects_db_path: str | Path | None = None,
+        operation_state_db_path: str | Path | None = None,
+        ledger_fingerprint: str | None = None,
+    ):
         self.url = urlsplit(validate_api_base_url(api_base_url, web_port))
+        self.sqlite_db_path = Path(sqlite_db_path) if sqlite_db_path is not None else None
+        self.effects_db_path = Path(effects_db_path) if effects_db_path is not None else None
+        self.operation_state_db_path = Path(operation_state_db_path) if operation_state_db_path is not None else None
+        self._static_ledger_fingerprint = ledger_fingerprint
+
+    def _current_ledger_fingerprint(self) -> str:
+        if self.sqlite_db_path is not None and self.effects_db_path is not None and self.operation_state_db_path is not None:
+            try:
+                identity = resolve_ledger_identity(
+                    sqlite_db_path=self.sqlite_db_path,
+                    effects_db_path=self.effects_db_path,
+                    operation_state_db_path=self.operation_state_db_path,
+                )
+                return str(identity['ledger_fingerprint'])
+            except Exception:
+                raise WriteError(409, 'LEDGER_MISMATCH', '无法核验本地账本身份，已拒绝写入；只读页面不受影响') from None
+        if is_valid_ledger_fingerprint(self._static_ledger_fingerprint):
+            return str(self._static_ledger_fingerprint)
+        raise WriteError(409, 'LEDGER_MISMATCH', '缺少本地账本身份绑定，已拒绝写入；只读页面不受影响')
+
+    def fetch_ledger_identity(self, *, timeout: float = 2.0) -> dict | None:
+        """Query loopback `/internal/web/v2/ledger-identity` without proxies or redirects."""
+        connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=timeout)
+        try:
+            connection.connect()
+            connection.sock.settimeout(timeout)
+            connection.request('GET', '/internal/web/v2/ledger-identity')
+            response = connection.getresponse()
+            raw = response.read(65537)
+            if response.status != 200 or len(raw) > 65536:
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict) or data.get('success') is not True:
+                return None
+            return data
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+        finally:
+            connection.close()
 
     def request(self, method, path, payload, username):
         # http.client connects directly: no environment proxies, DNS or redirect following.
         if (
             any(seg in {'.', '..'} for seg in path.split('/'))
-            or not re.fullmatch(r'/internal/web/v1/accounts/[a-z0-9_-]+/(?:cash-flows|holdings)(?:/reconcile-fx|/[A-Za-z0-9_.:-]+(?:/delete-preview)?|/effects/[A-Za-z0-9_.:-]+/(?:preview|confirm))?', path)
+            or not re.fullmatch(r'/internal/web/v2/accounts/[a-z0-9_-]+/(?:cash-flows|holdings)(?:/reconcile-fx|/[A-Za-z0-9_.:-]+(?:/delete-preview)?|/effects/[A-Za-z0-9_.:-]+/(?:preview|confirm))?', path)
         ):
             raise WriteError(422, 'INVALID_REQUEST', '请求参数格式不正确')
+        ledger_fingerprint = self._current_ledger_fingerprint()
         actor = 'mino_web:' + re.sub(r'[^A-Za-z0-9_.@-]', '_', username)[:64]
         connection = http.client.HTTPConnection(self.url.hostname, self.url.port, timeout=3)
         try:
             connection.connect()
             connection.sock.settimeout(15)
-            connection.request(method, path, json.dumps(payload), {'Content-Type': 'application/json', 'X-Mino-Actor': actor})
+            connection.request(
+                method,
+                path,
+                json.dumps(payload),
+                {
+                    'Content-Type': 'application/json',
+                    'X-Mino-Actor': actor,
+                    LEDGER_FINGERPRINT_HEADER: ledger_fingerprint,
+                },
+            )
             response = connection.getresponse()
             raw = response.read(1048577)
             if len(raw) > 1048576:
@@ -99,6 +260,8 @@ class WriteClient:
             if not isinstance(data, dict):
                 raise WriteError()
             if not 200 <= response.status < 300 or data.get('success') is False:
+                if response.status == 404 and data.get('error_code') is None and data.get('code') is None:
+                    raise WriteError(409, 'LEDGER_MISMATCH', '写入 API 不支持账本身份核验，已拒绝写入；只读页面不受影响')
                 raise mapped_error(response.status, data.get('error_code') or data.get('code'), holding='/holdings' in path)
             # Remove optional internal discovery diagnostics even on successful writes.
             return response.status, {k: v for k, v in data.items() if k not in {'discovery_error', 'error', 'message'}}

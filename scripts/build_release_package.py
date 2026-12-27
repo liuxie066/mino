@@ -28,7 +28,7 @@ def build(root: Path, output_dir: Path, *, ref: str = "HEAD") -> tuple[Path, Pat
         paths = {member.name.removeprefix(prefix) for member in source if member.isfile()}
     required = {
         "mino", "VERSION", "LICENSE", "requirements.txt", "config.example.yaml", "SKILL.md",
-        "scripts/install.sh", "scripts/mino.py", "scripts/serve.py",
+        "scripts/install.sh", "scripts/prepare_release.sh", "scripts/mino.py", "scripts/serve.py",
         "scripts/serve_web.py",
         "scripts/install_linux.py", "scripts/install_macos.py",
         "scripts/mino_scheduled_job.sh", "scripts/macos_preflight.sh",

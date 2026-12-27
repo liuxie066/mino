@@ -81,6 +81,8 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
         "scripts/mino_scheduled_job.sh",
         "src/cli/main.py",
         "src/maintenance/legacy_migration.py",
+        "scripts/install.sh",
+        "scripts/prepare_release.sh",
         "scripts/serve_web.py",
         "src/storage/sqlite/storage.py",
         "src/storage/sqlite/backup.py",
@@ -135,6 +137,7 @@ def bootstrap(package, tmp_path):
     tools.mkdir()
     curl = tools / "curl"
     curl.write_text(f"""#!{sys.executable}
+import json
 import os
 from pathlib import Path
 import shutil
@@ -142,12 +145,27 @@ import sys
 args = sys.argv[1:]
 with open(os.environ['DOWNLOAD_LOG'], 'a') as log:
     log.write(repr(args) + '\\n')
-if '%{{url_effective}}' in args:
-    print('https://github.com/example/runtime/releases/tag/v' + os.environ['PACKAGE_VERSION'], end='')
+url = next(arg for arg in args if arg.startswith('http://') or arg.startswith('https://'))
+out = Path(args[args.index('-o') + 1])
+ver = os.environ['PACKAGE_VERSION']
+tag = 'v' + ver
+archive_name = f'mino-{{ver}}.tar.gz'
+if url.endswith('/releases/latest') or '/releases/tags/' in url:
+    requested_tag = url.rsplit('/', 1)[-1] if '/releases/tags/' in url else tag
+    payload = {{
+        'tag_name': os.environ.get('RELEASE_TAG_OVERRIDE', requested_tag),
+        'draft': os.environ.get('RELEASE_DRAFT', '0') == '1',
+        'prerelease': os.environ.get('RELEASE_PRERELEASE', '0') == '1',
+        'assets': [
+            {{'name': archive_name, 'browser_download_url': f'https://example.invalid/download/{{tag}}/{{archive_name}}'}},
+            {{'name': 'SHA256SUMS', 'browser_download_url': f'https://example.invalid/download/{{tag}}/SHA256SUMS'}},
+        ],
+    }}
+    out.write_text(json.dumps(payload), encoding='utf-8')
+elif url.endswith('.tar.gz'):
+    shutil.copyfile(os.environ['PACKAGE_ARCHIVE'], out)
 else:
-    url = next(arg for arg in args if arg.startswith('https://'))
-    source = os.environ['PACKAGE_ARCHIVE'] if url.endswith('.tar.gz') else os.environ['PACKAGE_CHECKSUMS']
-    shutil.copyfile(source, args[args.index('-o') + 1])
+    shutil.copyfile(os.environ['PACKAGE_CHECKSUMS'], out)
 """)
     curl.chmod(0o755)
     python = tools / "bootstrap-python"
@@ -156,19 +174,21 @@ import json
 import os
 from pathlib import Path
 import sys
-if sys.argv[1:3] == ['-m', 'venv']:
-    binary = Path(sys.argv[3]) / 'bin/python'
+args = [a for a in sys.argv[1:] if a != '-I']
+if args[:2] == ['-m', 'venv']:
+    binary = Path(args[2]) / 'bin/python'
     binary.parent.mkdir(parents=True, exist_ok=True)
     (binary.parent.parent / 'pyvenv.cfg').write_text('home = fixture')
     if not binary.exists():
         binary.symlink_to(Path(__file__).resolve())
-elif sys.argv[1:3] == ['-m', 'pip']:
+elif '-m' in args and args[args.index('-m') + 1] == 'pip':
+    idx = args.index('pip')
     with open(os.environ['PIP_LOG'], 'a') as log:
-        log.write(json.dumps(sys.argv[3:]) + '\\n')
-    if 'install' in sys.argv and os.environ.get('FAIL_PIP'):
+        log.write(json.dumps(args[idx + 1:]) + '\\n')
+    if 'install' in args and os.environ.get('FAIL_PIP'):
         raise SystemExit(1)
-elif sys.argv[1].endswith('/scripts/install_linux.py'):
-    Path(os.environ['ASSET_LOG']).write_text(json.dumps(sys.argv[1:]))
+elif len(args) > 0 and args[0].endswith('/scripts/install_linux.py'):
+    Path(os.environ['ASSET_LOG']).write_text(json.dumps(args))
 else:
     os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """)
@@ -179,35 +199,43 @@ else:
                    "DOWNLOAD_LOG": str(tmp_path / "downloads"), "ASSET_LOG": str(tmp_path / "assets"),
                    "PIP_LOG": str(tmp_path / "pip")}
     for name in list(environment):
-        if name.startswith("PORTFOLIO_"):
+        if name.startswith(("PORTFOLIO_", "MINO_", "PM_")):
             environment.pop(name)
     app = tmp_path / "installed"
 
-    def invoke(*extra):
+    def invoke(*extra, script: str = "scripts/install.sh"):
         return subprocess.run(
-            ["bash", str(ROOT / "scripts/install.sh"), "--dir", str(app),
+            ["bash", str(ROOT / script), "--dir", str(app),
              "--python", str(python), *extra], cwd=tmp_path,
             env=environment, capture_output=True, text=True, check=False,
         )
     return invoke, app, environment
 
 
-def test_default_installer_downloads_verified_runtime_and_preserves_local_files(bootstrap):
+def test_default_installer_downloads_verified_runtime_and_stops_on_existing(bootstrap):
     invoke, app, environment = bootstrap
-    result = invoke()
+    result = invoke("--json")
     assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["success"] is True
+    assert payload["mode"] == "program_install"
+    assert payload["version"] == environment["PACKAGE_VERSION"]
+    assert payload["cli_path"] == str(app / "mino")
+    assert payload["skill_path"] == str(app / "SKILL.md")
     assert not (app / ".git").exists()
     assert not (app / "tests").exists()
     assert not (app / "docs/gateflow").exists()
     assert (app / "scripts/serve.py").is_file()
-    assert Path(environment["ASSET_LOG"]).is_file()
-    (app / "config.yaml").write_text("operator configuration\n")
-    (app / ".data").mkdir()
-    (app / ".data/state").write_text("operator state\n")
-    result = invoke("--ref", "v" + environment["PACKAGE_VERSION"])
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (app / "config.yaml").read_text() == "operator configuration\n"
-    assert (app / ".data/state").read_text() == "operator state\n"
+    assert (app / "scripts/prepare_release.sh").is_file()
+    assert not Path(environment["ASSET_LOG"]).exists()
+    # Second run on existing installation must stop before downloading or mutating.
+    before_dl = Path(environment["DOWNLOAD_LOG"]).read_text()
+    repeat = invoke("--ref", "v" + environment["PACKAGE_VERSION"], "--json")
+    assert repeat.returncode != 0
+    repeat_payload = json.loads(repeat.stdout)
+    assert repeat_payload["error_code"] == "EXISTING_INSTALLATION_FOUND"
+    assert environment["PACKAGE_VERSION"] in repeat_payload["message"]
+    assert Path(environment["DOWNLOAD_LOG"]).read_text() == before_dl
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -217,8 +245,12 @@ def test_offline_preparation_never_applies_services(bootstrap, tmp_path, missing
     wheels.mkdir()
     if missing:
         environment["FAIL_PIP"] = "1"
-    result = invoke("--ref", "v" + environment["PACKAGE_VERSION"], "--prepare-offline", str(wheels))
-    assert (result.returncode != 0) is missing, result.stderr
+    result = invoke(
+        "--ref", "v" + environment["PACKAGE_VERSION"],
+        "--wheel-dir", str(wheels),
+        script="scripts/prepare_release.sh",
+    )
+    assert (result.returncode != 0) is missing, result.stdout + result.stderr
     assert not Path(environment["ASSET_LOG"]).exists()
     calls = [json.loads(line) for line in Path(environment["PIP_LOG"]).read_text().splitlines()]
     assert "--no-index" in calls[0] and "--only-binary=:all:" in calls[0]
@@ -234,7 +266,11 @@ def test_offline_preparation_never_applies_services(bootstrap, tmp_path, missing
         assert receipt["venv_config_sha256"] == hashlib.sha256((app / ".venv/pyvenv.cfg").read_bytes()).hexdigest()
     else:
         assert json.loads((app / ".mino-prepared-release.json").read_text())["status"] == "source_verified"
-    repeat = invoke("--ref", "v" + environment["PACKAGE_VERSION"], "--prepare-offline", str(wheels))
+    repeat = invoke(
+        "--ref", "v" + environment["PACKAGE_VERSION"],
+        "--wheel-dir", str(wheels),
+        script="scripts/prepare_release.sh",
+    )
     assert repeat.returncode != 0
     assert not Path(environment["ASSET_LOG"]).exists()
 
@@ -257,17 +293,17 @@ def test_runtime_mode_refuses_source_checkout_without_mutation(bootstrap):
     (app / ".git").mkdir()
     result = invoke()
     assert result.returncode != 0
-    assert "--source explicitly" in result.stderr
+    assert "EXISTING_GIT_CHECKOUT" in result.stderr
     assert not Path(environment["DOWNLOAD_LOG"]).exists()
 
 
-def test_full_source_checkout_requires_explicit_source_option(package, bootstrap):
+def test_retired_source_option_is_explicitly_rejected(package, bootstrap):
     repository, _, _ = package
     invoke, app, environment = bootstrap
     result = invoke("--source", "--repo", str(repository), "--ref", "main")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (app / ".git").is_dir()
-    assert (app / "tests").is_dir()
+    assert result.returncode == 2
+    assert "Retired option '--source'" in result.stderr
+    assert not app.exists()
     assert not Path(environment["DOWNLOAD_LOG"]).exists()
 
 

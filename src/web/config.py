@@ -15,12 +15,19 @@ from .write_client import validate_api_base_url
 CONFIG_FILE_ENV = "MINO_CONFIG_FILE"
 LEGACY_CONFIG_FILE_ENV = "PORTFOLIO_CONFIG_FILE"
 DEFAULT_DATA_DIR_ENV = "MINO_DEFAULT_DATA_DIR"
+DEFAULT_WEB_STATE_DIR_ENV = "MINO_DEFAULT_WEB_STATE_DIR"
 
 DEFAULT_LISTEN_HOST = "127.0.0.1"
 DEFAULT_PORT = 8767
 DEFAULT_ALLOWED_CIDRS: tuple[str, ...] = ("127.0.0.1/32", "::1/128")
-DEFAULT_STATE_DIR = Path("/var/lib/mino/web")
+LEGACY_MANAGED_STATE_DIR = Path("/var/lib/mino/web")
+DEFAULT_STATE_DIR = LEGACY_MANAGED_STATE_DIR
 DEFAULT_SESSION_TTL_SECONDS = 43200
+
+
+def default_web_state_dir() -> Path:
+    """Return the dynamic personal default web state directory (~/.mino/web)."""
+    return Path.home() / ".mino" / "web"
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 900
 DEFAULT_RATE_LIMIT_MAX_FAILURES = 10
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300
@@ -329,16 +336,31 @@ def load_web_settings(
     effects_raw = _env_with_legacy(env, "MINO_CASH_FLOW_EFFECTS_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH")
     if not effects_raw:
         effects_raw = _nested_get(config_data, "cash_flow", "effects", "db_path")
-    effects_db_path = (
-        _resolve_path(effects_raw, repo_root=root)
-        if effects_raw
-        else (data_dir / "cash_flow_effects.sqlite3")
-    )
+    if effects_raw:
+        effects_candidate = Path(effects_raw).expanduser()
+        effects_db_path = (
+            effects_candidate
+            if effects_candidate.is_absolute()
+            else (data_dir / effects_candidate)
+        )
+    else:
+        effects_db_path = data_dir / "cash_flow_effects.sqlite3"
 
     state_dir_raw = _env_with_legacy(env, "MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR")
     if not state_dir_raw:
         state_dir_raw = web_section.get("state_dir")
-    state_dir = _resolve_path(state_dir_raw, repo_root=root) if state_dir_raw else DEFAULT_STATE_DIR
+    if not state_dir_raw:
+        default_web_env = env.get(DEFAULT_WEB_STATE_DIR_ENV)
+        if default_web_env:
+            state_dir_raw = default_web_env
+    if state_dir_raw:
+        state_dir = _resolve_path(state_dir_raw, repo_root=root)
+    elif env.get(DEFAULT_DATA_DIR_ENV):
+        # Preserve legacy pre-#152 managed Linux units/launchers that export
+        # MINO_DEFAULT_DATA_DIR without MINO_DEFAULT_WEB_STATE_DIR or YAML web.state_dir.
+        state_dir = LEGACY_MANAGED_STATE_DIR
+    else:
+        state_dir = default_web_state_dir()
 
     resolved_state = state_dir.resolve(strict=False)
     resolved_data = data_dir.resolve(strict=False)
@@ -377,3 +399,67 @@ def load_web_settings(
         futu_listener_enabled=tuple(a for a, p in listener_profiles.items()
                                     if isinstance(p, dict) and p.get('realtime_listener_enabled', True) is True),
     )
+
+
+def detect_ambiguous_managed_web_state_dir(
+    config_path: Path | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    repo_root: Path | None = None,
+    legacy_managed_state_dir: Path | None = None,
+) -> dict[str, str] | None:
+    """Detect ambiguous managed Linux auth state_dir resolution before creating/reading auth.
+
+    Returns diagnostic details only when ALL of the following hold:
+    - Neither explicit env (`MINO_WEB_STATE_DIR`/`PM_WEB_STATE_DIR`), YAML `web.state_dir`,
+      `MINO_DEFAULT_WEB_STATE_DIR`, nor `MINO_DEFAULT_DATA_DIR` bound `state_dir`;
+    - Active config file or data_dir lies outside the user's personal `~/.mino`;
+    - A legacy managed auth database already exists at `/var/lib/mino/web/auth/auth.sqlite3`
+      (or `legacy_managed_state_dir`), while default resolution would point elsewhere.
+    """
+    env = os.environ if environ is None else environ
+    root = _default_repo_root() if repo_root is None else Path(repo_root)
+    legacy_dir = LEGACY_MANAGED_STATE_DIR if legacy_managed_state_dir is None else Path(legacy_managed_state_dir)
+
+    if _env_with_legacy(env, "MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR"):
+        return None
+    if env.get(DEFAULT_WEB_STATE_DIR_ENV) or env.get(DEFAULT_DATA_DIR_ENV):
+        return None
+
+    config_data = _load_yaml_config(config_path, env=env, repo_root=root)
+    web_section = _validate_web_mapping(config_data.get("web"))
+    if web_section.get("state_dir"):
+        return None
+
+    settings = load_web_settings(config_path, environ=env, repo_root=root)
+    resolved_state = settings.state_dir.resolve(strict=False)
+    resolved_legacy = legacy_dir.resolve(strict=False)
+    if resolved_state == resolved_legacy:
+        return None
+
+    legacy_auth_db = legacy_dir / "auth" / "auth.sqlite3"
+    if not os.path.lexists(legacy_auth_db):
+        return None
+
+    personal_root = (Path.home() / ".mino").resolve(strict=False)
+    env_cfg = _env_with_legacy(env, CONFIG_FILE_ENV, LEGACY_CONFIG_FILE_ENV)
+    active_cfg = (
+        Path(config_path).expanduser().resolve(strict=False)
+        if config_path is not None
+        else Path(env_cfg).expanduser().resolve(strict=False)
+        if env_cfg
+        else (personal_root / "config.yaml")
+    )
+    resolved_data = settings.data_dir.resolve(strict=False)
+    cfg_outside_personal = active_cfg != personal_root and personal_root not in active_cfg.parents
+    data_outside_personal = resolved_data != personal_root and personal_root not in resolved_data.parents
+    if not (cfg_outside_personal or data_outside_personal):
+        return None
+
+    return {
+        "resolved_state_dir": str(settings.state_dir),
+        "legacy_managed_state_dir": str(legacy_dir),
+        "legacy_auth_db_path": str(legacy_auth_db),
+        "active_config_file": str(active_cfg),
+        "active_data_dir": str(settings.data_dir),
+    }

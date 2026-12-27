@@ -1274,17 +1274,29 @@ def test_install_shell_help_is_available():
         text=True,
     )
 
-    assert "Mino installer" in result.stdout
-    assert "--enable-timer" in result.stdout
-    assert "--enable-api-service" in result.stdout
-    assert "--enable-quality-timer" in result.stdout
-    assert "--enable-holdings-event-listener" in result.stdout
-    assert "receipt timers" in result.stdout
-    assert "--sync-futu-cash-mmf" not in result.stdout
-    assert "mino admin migrate-legacy --preview" in result.stdout
-    assert "mino-feishu-agent-app-secret" in result.stdout
-    assert "mino-feishu-listener-app-secret" in result.stdout
-    assert "the installer never copies, decrypts, or prints secrets." in result.stdout
+    assert "Mino program installer" in result.stdout
+    assert "scripts/install_linux.py" in result.stdout
+    assert "scripts/install_macos.py" in result.stdout
+    assert "scripts/prepare_release.sh" in result.stdout
+    assert "mino admin service upgrade" in result.stdout
+
+    # Retired deployment, upgrade-prep, and --source flags must fail closed with exit 2.
+    for retired, pointer in (
+        ("--apply", "scripts/install_linux.py"),
+        ("--enable-timer", "scripts/install_linux.py"),
+        ("--enable-api-service", "scripts/install_linux.py"),
+        ("--enable-web-service", "scripts/install_linux.py"),
+        ("--prepare-offline", "scripts/prepare_release.sh"),
+        ("--source", "official verified Releases"),
+    ):
+        rejected = subprocess.run(
+            ["bash", "scripts/install.sh", retired],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert rejected.returncode == 2, (retired, rejected.stdout, rejected.stderr)
+        assert pointer in rejected.stderr, (retired, rejected.stderr)
 
 
 def test_install_linux_direct_entrypoint_imports_runtime_contract_outside_repo_cwd(

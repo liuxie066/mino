@@ -8,15 +8,22 @@ older Python/Skill callers.
 
 ## Run
 
+Personal loopback background services (no system service registration; survives closing the launching terminal; manual start after host reboot):
+
 ```bash
-mino admin config doctor --json
-python scripts/service.py start
-python scripts/service.py status
-python scripts/service.py stop
+./mino admin config doctor --json
+./mino admin service api start --json
+./mino admin service api status --json
+./mino admin service web start --json      # requires initialized auth (`./mino admin auth init`) and readable SQLite ledger
+./mino admin service web status --json
+./mino admin service web stop --json
+./mino admin service api stop --json
 curl http://127.0.0.1:8765/health
 ```
 
-Default URL: `http://127.0.0.1:8765`.
+`scripts/service.py {start,status,stop,restart}` delegates to the same shared controller (`src/maintenance/local_services.py`) for the local loopback API. Logs reside under `~/.mino/logs/` (`MINO_LOGS_DIR`), Web state and auth under `~/.mino/web/` (`MINO_WEB_STATE_DIR` / `web.state_dir`), and PID metadata is scoped per instance fingerprint without polluting `data/`. Personal `api start` rejects any non-loopback endpoint (including `service.lynx_api.enabled` binding a private IP); use managed `scripts/serve.py` / `scripts/install_linux.py` for dual-socket Lynx deployments.
+
+Default URLs: API `http://127.0.0.1:8765`, Web `http://127.0.0.1:8767/login`. Delivery states follow Protocol 03: report `待本人设密` before `mino admin auth init`, `待登录确认` until local browser login is confirmed, `远程访问和浏览器登录未验证` for cloud Linux host-only verification, and `写入尚未实测` when no holding has been saved.
 
 ## Local holdings change observation
 
@@ -71,10 +78,11 @@ so there is only one `lifespan` and one `FutuRefreshWorker`.
 
 
 For a long-running Linux loopback service, render and explicitly enable the
-systemd unit:
+systemd unit via the dedicated Linux deployment entrypoint:
 
 ```bash
-sudo scripts/install.sh --apply --enable-api-service
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-api-service
 systemctl status mino-api.service
 ```
 
@@ -567,7 +575,9 @@ stdlib transport ignores environment proxies, never follows redirects and uses
 
 Authenticated `POST /api/accounts/{account}/cash-flows`, `PATCH` / `DELETE` on
 `/{record_id}`, and `POST /effects/{effect_id}/preview` / `confirm` forward only to
-loopback `/internal/web/v1/accounts/{account_id}/cash-flows` routes. These internal
+loopback `/internal/web/v2/accounts/{account_id}/cash-flows` routes with a required
+ASCII `X-Mino-Ledger-Fingerprint` header binding primary `database_id` and all three
+canonical SQLite DB paths (no fallback to legacy `/internal/web/v1`). These internal
 routes are excluded from OpenAPI and retain loopback admission and backup-quiesce
 protection. Web applies peer, Host, session, Origin/JSON/64-KiB/CSRF and account
 visibility checks before forwarding; account mismatches are 404. Decimal values
@@ -618,8 +628,8 @@ environment override fails closed.
 富途数据源、全部富途券商别名、富途在途资产及归档账户均不可手工维护。
 
 同路径 `POST` 新增、`PATCH /{record_id}` 编辑、`DELETE /{record_id}` 删除，
-沿用会话、Origin、CSRF、JSON 与体积门禁及账户白名单，转发至隐藏的
-`/internal/web/v1/accounts/{account}/holdings` 单写者路由，不改变公开 OpenAPI。
+沿用会话、Origin、CSRF、JSON 与体积门禁、账户白名单及三库 `X-Mino-Ledger-Fingerprint` 校验，转发至隐藏的
+`/internal/web/v2/accounts/{account}/holdings` 单写者路由（不回退旧 `v1`），不改变公开 OpenAPI。
 数值仅接受有限十进制字符串；编辑禁止更换代码，编辑和删除必须提交正整数
 `expected_row_version`，删除另需 `confirm: true`。跨账户记录统一视为不存在。
 正常清仓可编辑数量为 `"0"`；误录可物理删除，事务内留完整 `manual_delete`

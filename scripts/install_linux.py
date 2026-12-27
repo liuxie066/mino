@@ -213,6 +213,7 @@ class InstallPaths:
     systemd_dir: Path
     python_bin: Path
     launcher_path: Path
+    web_state_dir: Path = Path("/var/lib/mino/web")
 
 
 def _default_user() -> str:
@@ -221,6 +222,38 @@ def _default_user() -> str:
 
 def _as_path(value: str | Path) -> Path:
     return Path(value).expanduser()
+
+
+def _read_existing_installed_web_state_dir(
+    web_unit_path: Path,
+    launcher_path: Path,
+) -> Path | None:
+    """Preserve a previously configured MINO_DEFAULT_WEB_STATE_DIR across plain --apply re-renders."""
+    if web_unit_path.is_file():
+        try:
+            text = web_unit_path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("Environment="):
+                continue
+            rhs = stripped[len("Environment="):].strip()
+            if len(rhs) >= 2 and rhs[0] == '"' and rhs[-1] == '"':
+                rhs = rhs[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            if rhs.startswith("MINO_DEFAULT_WEB_STATE_DIR="):
+                value = rhs[len("MINO_DEFAULT_WEB_STATE_DIR="):].strip()
+                if value:
+                    return Path(os.path.abspath(str(_as_path(value))))
+    if launcher_path.is_file():
+        try:
+            text = launcher_path.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        match = re.search(r'export\s+MINO_DEFAULT_WEB_STATE_DIR="([^"]+)"', text)
+        if match and match.group(1).strip():
+            return Path(os.path.abspath(str(_as_path(match.group(1).strip()))))
+    return None
 
 
 def build_paths(args) -> InstallPaths:
@@ -233,6 +266,15 @@ def build_paths(args) -> InstallPaths:
     env_file = _as_path(args.env_file) if args.env_file else config_dir / "mino.env"
     python_bin = _as_path(args.python) if args.python else app_dir / ".venv" / "bin" / "python"
     launcher_path = _as_path(args.launcher)
+    explicit_web_state = getattr(args, "web_state_dir", None)
+    if explicit_web_state:
+        web_state_dir = Path(os.path.abspath(str(_as_path(explicit_web_state))))
+    else:
+        existing_web_state = _read_existing_installed_web_state_dir(
+            systemd_dir / WEB_SERVICE_NAME,
+            launcher_path,
+        )
+        web_state_dir = existing_web_state or Path("/var/lib/mino/web")
     return InstallPaths(
         app_dir=app_dir,
         config_dir=config_dir,
@@ -243,6 +285,7 @@ def build_paths(args) -> InstallPaths:
         systemd_dir=systemd_dir,
         python_bin=python_bin,
         launcher_path=launcher_path,
+        web_state_dir=web_state_dir,
     )
 
 
@@ -973,21 +1016,48 @@ def render_env_file(
     return existing_content
 
 
-def render_launcher(paths: InstallPaths) -> str:
+def _env_file_overrides_web_state_dir(paths: InstallPaths) -> bool:
+    """Return True when the managed EnvironmentFile explicitly sets MINO_WEB_STATE_DIR or PM_WEB_STATE_DIR."""
+    overrides = _read_target_env_deployment_overrides(
+        paths.env_file,
+        keys={"MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR"},
+    )
+    return bool(overrides.get("MINO_WEB_STATE_DIR") or overrides.get("PM_WEB_STATE_DIR"))
+
+
+def render_launcher(
+    paths: InstallPaths,
+    *,
+    effective_web_state_dir: Path | None = None,
+    force_env_web_state: bool = False,
+) -> str:
     config_file_abs = _absolute_config_file(paths.config_file)
     data_dir_abs = str(paths.data_dir)
+    web_state_dir_abs = str(
+        Path(os.path.abspath(str(effective_web_state_dir)))
+        if effective_web_state_dir is not None
+        else paths.web_state_dir
+    )
+    web_state_export = (
+        f'  export MINO_WEB_STATE_DIR="{web_state_dir_abs}"\n'
+        f'  export MINO_DEFAULT_WEB_STATE_DIR="{web_state_dir_abs}"'
+        if force_env_web_state
+        else f'  export MINO_DEFAULT_WEB_STATE_DIR="{web_state_dir_abs}"'
+    )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 
 unset PYTHONHOME
 export PYTHONPATH="{paths.app_dir}"
 _explicit_cfg=0
+_explicit_web_state=0
 if [[ -n "${{MINO_CONFIG_FILE:-}}" && "${{MINO_CONFIG_FILE}}" != "{config_file_abs}" && ! "${{MINO_CONFIG_FILE}}" -ef "{config_file_abs}" ]] || [[ -n "${{PORTFOLIO_CONFIG_FILE:-}}" && "${{PORTFOLIO_CONFIG_FILE}}" != "{config_file_abs}" && ! "${{PORTFOLIO_CONFIG_FILE}}" -ef "{config_file_abs}" ]]; then
   _explicit_cfg=1
 else
   for _arg in "$@"; do
     case "$_arg" in
-      --config|--config=*|--data-dir|--data-dir=*) _explicit_cfg=1; break ;;
+      --config|--config=*|--data-dir|--data-dir=*) _explicit_cfg=1 ;;
+      --state-dir|--state-dir=*) _explicit_web_state=1 ;;
     esac
   done
 fi
@@ -996,6 +1066,9 @@ if [[ -z "${{MINO_CONFIG_FILE:-}}" && -z "${{PORTFOLIO_CONFIG_FILE:-}}" ]]; then
 fi
 if [[ "$_explicit_cfg" == "0" && -z "${{MINO_DATA_DIR:-}}" && -z "${{PM_DATA_DIR:-}}" && -z "${{MINO_DEFAULT_DATA_DIR:-}}" ]]; then
   export MINO_DEFAULT_DATA_DIR="{data_dir_abs}"
+fi
+if [[ "$_explicit_cfg" == "0" && "$_explicit_web_state" == "0" && -z "${{MINO_WEB_STATE_DIR:-}}" && -z "${{PM_WEB_STATE_DIR:-}}" && -z "${{MINO_DEFAULT_WEB_STATE_DIR:-}}" ]]; then
+{web_state_export}
 fi
 exec "{paths.python_bin}" "{paths.app_dir / "scripts" / "mino.py"}" "$@"
 """
@@ -1240,11 +1313,14 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
     from src.web.config import load_web_settings
 
     payload = yaml.safe_load(paths.config_file.read_text(encoding="utf-8")) if paths.config_file.exists() else {}
-    env = {"MINO_DEFAULT_DATA_DIR": str(paths.data_dir)}
+    env = {
+        "MINO_DEFAULT_DATA_DIR": str(paths.data_dir),
+        "MINO_DEFAULT_WEB_STATE_DIR": str(paths.web_state_dir),
+    }
     if not paths.env_file.exists():
         env["MINO_DATA_DIR"] = str(paths.data_dir)
     keys = {
-        "MINO_DATA_DIR", "MINO_DEFAULT_DATA_DIR", "MINO_SQLITE_DB_PATH", "MINO_CASH_FLOW_EFFECTS_DB_PATH", "MINO_OPERATION_STATE_DB_PATH",
+        "MINO_DATA_DIR", "MINO_DEFAULT_DATA_DIR", "MINO_DEFAULT_WEB_STATE_DIR", "MINO_SQLITE_DB_PATH", "MINO_CASH_FLOW_EFFECTS_DB_PATH", "MINO_OPERATION_STATE_DB_PATH",
         "MINO_WEB_LISTEN_HOST", "MINO_WEB_PORT", "MINO_WEB_ALLOWED_CIDRS", "MINO_WEB_STATE_DIR", "MINO_WEB_API_BASE_URL",
         "PM_DATA_DIR", "PM_SQLITE_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH", "PM_OPERATION_STATE_DB_PATH",
         "PM_WEB_LISTEN_HOST", "PM_WEB_PORT", "PM_WEB_ALLOWED_CIDRS", "PM_WEB_STATE_DIR", "PM_WEB_API_BASE_URL",
@@ -1264,7 +1340,7 @@ def _load_install_web_settings(paths: InstallPaths, *, enable: bool = False):
 def _verify_web_auth(settings, *, run_user: str) -> None:
     from src.web.auth import _resolve_safe_auth_paths
 
-    hint = f'sudo -u "{run_user}" mino admin auth init'
+    hint = f'sudo -u "{run_user}" mino admin auth init --state-dir "{settings.state_dir}"'
     try:
         uid = pwd.getpwnam(run_user).pw_uid
         _, auth, db = _resolve_safe_auth_paths(settings.auth_db_path, check_file=True)
@@ -1330,6 +1406,10 @@ def render_web_service_unit(paths: InstallPaths, *, run_user: str, settings=None
     protect_home = "no" if any(map(in_home, writes)) else "read-only" if any(map(in_home, reads)) else "yes"
     config_line = _format_systemd_env_line("MINO_CONFIG_FILE", str(_absolute_config_file(paths.config_file)))
     default_data_dir_line = _format_systemd_env_line("MINO_DEFAULT_DATA_DIR", str(paths.data_dir))
+    default_web_state_dir_line = _format_systemd_env_line(
+        "MINO_DEFAULT_WEB_STATE_DIR",
+        str(Path(os.path.abspath(str(settings.state_dir)))),
+    )
     return f"""[Unit]
 Description=Mino read-only Web dashboard
 Wants=network-online.target
@@ -1342,6 +1422,7 @@ WorkingDirectory={paths.app_dir}
 Environment=TZ=Asia/Shanghai
 {config_line}
 {default_data_dir_line}
+{default_web_state_dir_line}
 EnvironmentFile={paths.env_file}
 ExecStart={paths.python_bin} {paths.app_dir / 'scripts/serve_web.py'}
 Restart=on-failure
@@ -3017,7 +3098,16 @@ def apply_install(args) -> dict:
     pending_writes: list[tuple[Path, str, int, bool]] = [
         (units["web_service"], render_web_service_unit(paths, run_user=args.run_user, settings=web_settings), 0o644, True),
         (paths.env_file, rendered_env, 0o600, False),
-        (paths.launcher_path, render_launcher(paths), 0o755, True),
+        (
+            paths.launcher_path,
+            render_launcher(
+                paths,
+                effective_web_state_dir=web_settings.state_dir,
+                force_env_web_state=_env_file_overrides_web_state_dir(paths),
+            ),
+            0o755,
+            True,
+        ),
         (
             units["morning_service"],
             render_service_unit(
@@ -3317,6 +3407,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--data-dir", default="/var/lib/mino/data", help="runtime state/cache directory")
+    parser.add_argument(
+        "--web-state-dir",
+        default=None,
+        help="default managed Web state directory (preserves existing installed setting or defaults to /var/lib/mino/web)",
+    )
     parser.add_argument("--reports-dir", default="/var/lib/mino/reports", help="report output directory")
     parser.add_argument("--systemd-dir", default="/etc/systemd/system", help="systemd unit directory")
     parser.add_argument("--python", default=None, help="Python interpreter for systemd job")

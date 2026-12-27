@@ -8,6 +8,7 @@
 /scripts/diagnose_pricing.py -export-ignore
 /scripts/generate_daily_report_html.py -export-ignore
 /scripts/install.sh -export-ignore
+/scripts/prepare_release.sh -export-ignore
 /scripts/install_linux.py -export-ignore
 /scripts/install_macos.py -export-ignore
 /scripts/macos_preflight.sh -export-ignore

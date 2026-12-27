@@ -6,8 +6,10 @@ import threading
 from fastapi.testclient import TestClient
 import pytest
 
-from src.web.write_client import WriteClient, WriteError
+from src.web.write_client import LEDGER_FINGERPRINT_HEADER, WriteClient, WriteError
 from tests.test_web_login_ui import _make_app, _PeerASGI
+
+_TEST_FP = 'a' * 64
 
 
 def logged_client(tmp_path):
@@ -69,7 +71,11 @@ def test_transport_redacts_and_never_redirects(status, body, expected, monkeypat
     monkeypatch.setenv('HTTP_PROXY', 'http://8.8.8.8:1')
     try:
         with pytest.raises(WriteError) as error:
-            WriteClient(f'http://127.0.0.1:{server.server_port}', 8767).request('POST', '/internal/web/v1/accounts/lx/cash-flows', {}, 'user\r\n')
+            WriteClient(
+                f'http://127.0.0.1:{server.server_port}',
+                8767,
+                ledger_fingerprint=_TEST_FP,
+            ).request('POST', '/internal/web/v2/accounts/lx/cash-flows', {}, 'user\r\n')
         assert error.value.code == expected
         assert 'private' not in str(error.value) and '8765' not in str(error.value)
         assert calls == ['mino_web:user__']
@@ -90,16 +96,25 @@ def test_transport_redacts_and_never_redirects(status, body, expected, monkeypat
     ('estimated non-Futu cash target cannot be negative', 422, 'NEGATIVE_CASH_BALANCE', 'NEGATIVE_CASH_BALANCE'),
     ('Futu cash flow requires its broker posting reference and timestamp', 422, 'INVALID_EFFECT_INPUT', 'INVALID_EFFECT_INPUT'),
 ])
-def test_r2_effect_errors_are_business_errors(error, status, code, web_code):
+def test_r2_effect_errors_are_business_errors(error, status, code, web_code, monkeypatch):
     from types import SimpleNamespace
+    import src.service.web_internal_http as web_internal_http
     from src.service.web_internal_http import _call
     from src.web.write_client import mapped_error
     from src.domain.holding_mutations import HoldingMutationConflictError
     from src.app.cash_flow_effect_store import EffectApplyingProtectedError
+    monkeypatch.setattr(
+        web_internal_http,
+        '_resolve_server_ledger_identity',
+        lambda _svc: {'ledger_fingerprint': _TEST_FP},
+    )
     exceptions = {'holding': HoldingMutationConflictError('private-path'), 'applying': EffectApplyingProtectedError('private-path'), 'missing': KeyError('private-path')}
     def fail(_svc):
         raise exceptions.get(error, ValueError(error))
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(portfolio_service=SimpleNamespace(cash_flow_api_service=lambda: None))))
+    request = SimpleNamespace(
+        headers={LEDGER_FINGERPRINT_HEADER: _TEST_FP},
+        app=SimpleNamespace(state=SimpleNamespace(portfolio_service=SimpleNamespace(cash_flow_api_service=lambda: None))),
+    )
     result = _call(request, fail, effect_operation=True)
     assert result.status_code == status
     payload = json.loads(result.body)
@@ -170,12 +185,21 @@ def test_r2_holding_validation_errors_have_holding_guidance(code):
     assert '汇率证据' not in error.message
 
 
-def test_p1b_internal_http_replay_and_409_compensation_sanitized():
+def test_p1b_internal_http_replay_and_409_compensation_sanitized(monkeypatch):
     from types import SimpleNamespace
+    import src.service.web_internal_http as web_internal_http
     from src.service.web_internal_http import _call
     from src.web.write_client import mapped_error
 
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(portfolio_service=SimpleNamespace(cash_flow_api_service=lambda: None))))
+    monkeypatch.setattr(
+        web_internal_http,
+        '_resolve_server_ledger_identity',
+        lambda _svc: {'ledger_fingerprint': _TEST_FP},
+    )
+    request = SimpleNamespace(
+        headers={LEDGER_FINGERPRINT_HEADER: _TEST_FP},
+        app=SimpleNamespace(state=SimpleNamespace(portfolio_service=SimpleNamespace(cash_flow_api_service=lambda: None))),
+    )
 
     # 1. Confirm passes through already_applied, idempotent_replay, and sanitized latest_effect outcome
     replay_resp = _call(request, lambda _svc: {
@@ -265,8 +289,12 @@ def test_p1b_transport_preserves_202_pending_scan():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        status, data = WriteClient(f'http://127.0.0.1:{server.server_port}', 8767).request(
-            'POST', '/internal/web/v1/accounts/lx/cash-flows', {}, 'user'
+        status, data = WriteClient(
+            f'http://127.0.0.1:{server.server_port}',
+            8767,
+            ledger_fingerprint=_TEST_FP,
+        ).request(
+            'POST', '/internal/web/v2/accounts/lx/cash-flows', {}, 'user'
         )
         assert status == 202
         assert data['discovery_status'] == 'pending_scan'
@@ -290,11 +318,12 @@ def test_r1_proxy_dot_segment_rejection_error_mappings_v8_routes_and_password_ra
         for ch in ('(', ')', '（', '）'):
             assert ch not in mapped.message
 
-    wc = WriteClient('http://127.0.0.1:9', 8767)
+    wc = WriteClient('http://127.0.0.1:9', 8767, ledger_fingerprint=_TEST_FP)
     for bad_path in (
-        '/internal/web/v1/accounts/../other/cash-flows',
-        '/internal/web/v1/accounts/./lx/cash-flows',
-        '/internal/web/v1/accounts/lx/%2e%2e/cash-flows',
+        '/internal/web/v2/accounts/../other/cash-flows',
+        '/internal/web/v2/accounts/./lx/cash-flows',
+        '/internal/web/v2/accounts/lx/%2e%2e/cash-flows',
+        '/internal/web/v1/accounts/lx/cash-flows',
     ):
         with pytest.raises(WriteError) as exc:
             wc.request('POST', bad_path, {}, 'user')

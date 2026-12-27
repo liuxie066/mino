@@ -1,7 +1,7 @@
 """Activate a verified, prepared Linux release; maintain history after acceptance.
 
-Package download/dependency installation belong to install.sh. This owner never
-changes deployment assets, credentials, configuration, ledgers or timer definitions.
+Package download/dependency installation belong to scripts/prepare_release.sh. This owner
+never changes deployment assets, credentials, configuration, ledgers or timer definitions.
 """
 from __future__ import annotations
 

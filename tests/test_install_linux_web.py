@@ -144,18 +144,14 @@ def test_enable_only_web_and_custom_paths(installation):
 
 
 def test_shell_option_parsing_and_forwarding():
-    script = Path('scripts/install.sh').read_text()
-    help_result = subprocess.run(['bash', 'scripts/install.sh', '--enable-web-service', '--help'], capture_output=True, text=True)
-    assert help_result.returncode == 0 and '--enable-web-service' in help_result.stdout
-    # Execute the actual forwarding function with a fake interpreter, never the bootstrap body.
-    function = script.split('run_asset_installer() {', 1)[1].split('\n}', 1)[0]
-    shell = 'set -u\nAPP_DIR=/fake\nCONFIG_DIR=/etc/pm\nDATA_DIR=/data\nREPORTS_DIR=/reports\nSYSTEMD_DIR=/units\nLAUNCHER=/bin/pm\nRUN_USER=pm\n'
-    for flag in ('APPLY', 'ENABLE_TIMER', 'ENABLE_API_SERVICE', 'ENABLE_QUALITY_TIMER', 'ENABLE_HOLDINGS_EVENT_LISTENER', 'OVERWRITE_CONFIG', 'ENABLE_WEB_SERVICE'):
-        shell += f'{flag}=' + ('true' if flag == 'ENABLE_WEB_SERVICE' else 'false') + '\n'
-    shell += 'function /fake/.venv/bin/python() { printf "%s\\n" "$@"; }\n' + function
-    result = subprocess.run(['bash', '-c', shell], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    assert '--enable-web-service' in result.stdout.splitlines()
+    # scripts/install.sh is now program-only and rejects retired deployment flags explicitly.
+    rejected = subprocess.run(['bash', 'scripts/install.sh', '--enable-web-service'], capture_output=True, text=True)
+    assert rejected.returncode == 2
+    assert 'scripts/install_linux.py' in rejected.stderr
+    help_result = subprocess.run(['python3', 'scripts/install_linux.py', '--help'], capture_output=True, text=True)
+    assert help_result.returncode == 0
+    assert '--enable-web-service' in help_result.stdout
+    assert '--web-state-dir' in help_result.stdout
 
 
 @pytest.mark.parametrize('installed,active', [(False, 'inactive'), (True, 'inactive'), (True, 'active')])
@@ -399,13 +395,12 @@ def test_first_enable_prepares_state_before_auth(installation):
     AuthStore.initialize(state / 'auth/auth.sqlite3', 'offline-test-password')
     args.enable_web_service = True
     install.apply_install(args)
-    for filename, variable in [('scripts/install.sh', '$RUN_USER'), ('docs/deploy-linux.md', '${PM_RUN_USER}')]:
-        text = Path(filename).read_text()
-        text = text[text.index('To enable the read-only Web dashboard'):] if filename.endswith('.sh') else text[text.index('## 可选只读 Web 服务'):]
-        prepare = text.index('--apply')
-        init = text.index(f'sudo -u "{variable}"')
-        enable = text.index('--apply --enable-web-service')
-        assert prepare < init < enable
+    text = Path('docs/deploy-linux.md').read_text(encoding='utf-8')
+    section = text[text.index('## 可选只读 Web 服务'):]
+    prepare = section.index('scripts/install_linux.py --apply')
+    init = section.index('sudo -u "${PM_RUN_USER}" mino admin auth init --state-dir')
+    enable = section.index('scripts/install_linux.py --apply --enable-web-service')
+    assert prepare < init < enable
 
 
 def test_installer_read_text_always_explicit_utf8():

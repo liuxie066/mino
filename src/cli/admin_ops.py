@@ -1799,27 +1799,499 @@ def cmd_ls(args):
     return result
 
 
+def _anchor_cli_path(raw: str | Path) -> Path:
+    """Anchor a CLI path against caller CWD resolving symlink/.. in parent without dereferencing leaf."""
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if path.name and path.name not in (".", ".."):
+        return path.parent.resolve(strict=False) / path.name
+    return path.resolve(strict=False)
+
+
+def _resolve_repo_path(raw: str | Path) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = REPO_ROOT / path
+    return path.resolve(strict=False)
+
+
+def _beijing_today_iso() -> str:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+
+_INHERITED_ENV_ALIAS_PAIRS = (
+    ("MINO_CONFIG_FILE", "PORTFOLIO_CONFIG_FILE"),
+    ("MINO_DATA_DIR", "PM_DATA_DIR"),
+    ("MINO_SQLITE_DB_PATH", "PM_SQLITE_DB_PATH"),
+    ("MINO_CASH_FLOW_EFFECTS_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH"),
+    ("MINO_OPERATION_STATE_DB_PATH", "PM_OPERATION_STATE_DB_PATH"),
+    ("MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR"),
+)
+
+
+def _check_inherited_env_alias_conflicts(base_env: dict[str, str] | os._Environ) -> str | None:
+    """Enforce the exact raw-value MINO_*/PM_* dual-alias conflict rule from src/config.py."""
+    for canonical_key, legacy_key in _INHERITED_ENV_ALIAS_PAIRS:
+        c_val = base_env.get(canonical_key)
+        l_val = base_env.get(legacy_key)
+        if c_val not in (None, "") and l_val not in (None, "") and c_val != l_val:
+            return (
+                f"Conflicting environment variables {canonical_key}={c_val!r} and "
+                f"{legacy_key}={l_val!r}; unset the legacy alias or align both values exactly."
+            )
+    return None
+
+
+def _env_pair_raw(base_env: dict[str, str] | os._Environ, canonical_key: str, legacy_key: str) -> str:
+    c_val = base_env.get(canonical_key)
+    if c_val not in (None, ""):
+        return str(c_val)
+    l_val = base_env.get(legacy_key)
+    if l_val not in (None, ""):
+        return str(l_val)
+    return ""
+
+
+def _build_personal_config_contents(
+    *,
+    account: str,
+    cutover_date: str | None,
+    manual_only: bool,
+    data_dir: str | None,
+    web_state_dir: str | None,
+    web_port: int | None,
+    cli_db_path: str | None = None,
+    inherited_env: dict[str, str] | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    import yaml
+    from src.app.account_group_service import validate_account_slug
+    from src.app.cash_flow_effect_store import parse_strict_iso_date
+    from src.web.config import DEFAULT_PORT
+
+    slug = validate_account_slug(account)
+    if cutover_date is not None and str(cutover_date).strip() != "":
+        parsed_date = parse_strict_iso_date(cutover_date, label="cutover_date")
+    else:
+        parsed_date = parse_strict_iso_date(_beijing_today_iso(), label="cutover_date")
+    parsed_cutover = parsed_date.isoformat()
+    start_year = parsed_date.year
+
+    # Evaluate against the caller's inherited environment (which remains active after this CLI exits),
+    # preserving exact raw path strings (including trailing spaces and symlink/.. traversal semantics).
+    base_env = os.environ if inherited_env is None else inherited_env
+    env_data_dir = _env_pair_raw(base_env, "MINO_DATA_DIR", "PM_DATA_DIR")
+    env_web_state = _env_pair_raw(base_env, "MINO_WEB_STATE_DIR", "PM_WEB_STATE_DIR")
+
+    cli_data_dir = str(data_dir) if data_dir not in (None, "") else ""
+    cli_web_state = str(web_state_dir) if web_state_dir not in (None, "") else ""
+
+    raw_data_dir = cli_data_dir if cli_data_dir != "" else env_data_dir
+    raw_web_state = cli_web_state if cli_web_state != "" else env_web_state
+
+    if raw_data_dir != "":
+        anchored_data = _resolve_repo_path(raw_data_dir)
+        yaml_data_dir = str(anchored_data)
+        custom_data_dir: str | None = str(anchored_data)
+    else:
+        anchored_data = _anchor_cli_path("~/.mino/data")
+        yaml_data_dir = "~/.mino/data"
+        custom_data_dir = None
+
+    if raw_web_state != "":
+        anchored_web = _resolve_repo_path(raw_web_state)
+        yaml_web_state = str(anchored_web)
+        custom_web_state_dir: str | None = str(anchored_web)
+    else:
+        anchored_web = _anchor_cli_path("~/.mino/web")
+        yaml_web_state = "~/.mino/web"
+        custom_web_state_dir = None
+
+    resolved_data = anchored_data.resolve(strict=False)
+    resolved_web = anchored_web.resolve(strict=False)
+    if resolved_web == resolved_data or resolved_data in resolved_web.parents:
+        raise ValueError("web.state_dir 不得等于或位于业务数据目录 data.dir 内部")
+
+    eff_port = DEFAULT_PORT if web_port is None else int(web_port)
+    if isinstance(web_port, bool) or not (1 <= eff_port <= 65535):
+        raise ValueError("web.port 必须为 1..65535 的整数")
+
+    env_db_overrides: dict[str, str] = {}
+    override_conflicts: list[str] = []
+
+    # Active MINO_DATA_DIR / PM_DATA_DIR / MINO_WEB_STATE_DIR / PM_WEB_STATE_DIR in inherited env
+    # remain active after config init exits and override YAML data.dir / web.state_dir at runtime!
+    effective_runtime_data = anchored_data
+    if env_data_dir != "":
+        resolved_env_data = _resolve_repo_path(env_data_dir)
+        effective_runtime_data = resolved_env_data
+        if cli_data_dir != "" and resolved_env_data != resolved_data:
+            env_db_overrides["data_dir"] = str(resolved_env_data)
+            override_conflicts.append(
+                f"当前环境变量 MINO_DATA_DIR/PM_DATA_DIR={resolved_env_data} 会覆盖写入 config.yaml 的 data.dir={anchored_data}；"
+                "请先清理该环境变量或改用一致目录，避免新配置仍命中旧数据目录"
+            )
+    if env_web_state != "":
+        resolved_env_web = _resolve_repo_path(env_web_state)
+        if cli_web_state != "" and resolved_env_web != resolved_web:
+            env_db_overrides["web_state_dir"] = str(resolved_env_web)
+            override_conflicts.append(
+                f"当前环境变量 MINO_WEB_STATE_DIR/PM_WEB_STATE_DIR={resolved_env_web} 会覆盖写入 config.yaml 的 web.state_dir={anchored_web}；"
+                "请先清理该环境变量或改用一致目录"
+            )
+
+    # Resolve actual effective 3-DB paths honoring inherited env DB overrides against effective_runtime_data
+    env_sqlite = _env_pair_raw(base_env, "MINO_SQLITE_DB_PATH", "PM_SQLITE_DB_PATH")
+    env_effects = _env_pair_raw(base_env, "MINO_CASH_FLOW_EFFECTS_DB_PATH", "PM_CASH_FLOW_EFFECTS_DB_PATH")
+    env_op = _env_pair_raw(base_env, "MINO_OPERATION_STATE_DB_PATH", "PM_OPERATION_STATE_DB_PATH")
+
+    eff_sqlite_path = _resolve_repo_path(env_sqlite) if env_sqlite != "" else (effective_runtime_data / "portfolio.sqlite3")
+    if env_effects != "":
+        eff_cand = Path(env_effects).expanduser()
+        eff_effects_path = (
+            eff_cand.resolve(strict=False)
+            if eff_cand.is_absolute()
+            else (effective_runtime_data / eff_cand).resolve(strict=False)
+        )
+    else:
+        eff_effects_path = effective_runtime_data / "cash_flow_effects.sqlite3"
+    eff_op_path = _resolve_repo_path(env_op) if env_op != "" else (effective_runtime_data / "mino_operation_state.sqlite3")
+
+    if env_sqlite != "":
+        env_db_overrides["sqlite_db_path"] = str(eff_sqlite_path)
+        if eff_sqlite_path != (anchored_data / "portfolio.sqlite3").resolve(strict=False):
+            override_conflicts.append(
+                f"检测到外部主库覆盖 MINO_SQLITE_DB_PATH/PM_SQLITE_DB_PATH={eff_sqlite_path}，与待写入配置目录 {anchored_data} 不一致"
+            )
+    if cli_db_path not in (None, ""):
+        resolved_cli_db = _resolve_repo_path(str(cli_db_path))
+        if resolved_cli_db != (anchored_data / "portfolio.sqlite3").resolve(strict=False):
+            if env_sqlite == "":
+                eff_sqlite_path = resolved_cli_db
+            env_db_overrides["cli_db_path"] = str(resolved_cli_db)
+            override_conflicts.append(
+                f"全局 --db-path={resolved_cli_db} 与待写入配置默认主库 {anchored_data / 'portfolio.sqlite3'} 不一致；请移除 --db-path 或保持路径一致"
+            )
+    if env_effects != "":
+        env_db_overrides["effects_db_path"] = str(eff_effects_path)
+        if eff_effects_path != (anchored_data / "cash_flow_effects.sqlite3").resolve(strict=False):
+            override_conflicts.append(
+                f"检测到外部 effects 库覆盖 MINO_CASH_FLOW_EFFECTS_DB_PATH/PM_CASH_FLOW_EFFECTS_DB_PATH={eff_effects_path}，与待写入配置目录 {anchored_data} 不一致"
+            )
+    if env_op != "":
+        env_db_overrides["operation_state_db_path"] = str(eff_op_path)
+        if eff_op_path != (anchored_data / "mino_operation_state.sqlite3").resolve(strict=False):
+            override_conflicts.append(
+                f"检测到无法持久化到 config.yaml 的覆盖 MINO_OPERATION_STATE_DB_PATH/PM_OPERATION_STATE_DB_PATH={eff_op_path}；请先清理该环境变量或改用统一 data_dir"
+            )
+
+    payload: dict[str, Any] = {
+        "account": slug,
+        "initial_value": 0,
+        "start_year": start_year,
+        "data": {"dir": yaml_data_dir},
+        "storage": {
+            "backend": "sqlite",
+            "sqlite": {"path": ""},
+        },
+        "notifications": {
+            "feishu": {"enabled": False},
+        },
+        "nav": {
+            "accounts": [slug],
+            "disable_runtime_validation": False,
+        },
+        "service": {
+            "host": "127.0.0.1",
+            "port": 8765,
+            "url": "",
+            "backup_quiesce": {"enabled": False},
+            "lynx_api": {
+                "enabled": False,
+                "bind_host": "",
+                "bind_port": 8766,
+                "allowed_cidrs": [
+                    "127.0.0.1/32",
+                    "::1/128",
+                    "100.64.0.0/10",
+                ],
+            },
+        },
+        "quality": {
+            "read_token": "",
+            "instance_id": "mino-local",
+            "accounts": [slug],
+            "onboarded": False,
+        },
+        "report": {
+            "account_label": slug,
+            "reports_dir": "reports",
+            "publish_root": "../prototypes",
+            "sync_futu_cash_mmf": False,
+            "sync_futu_dry_run": True,
+            "disable_nav_runtime_validation": False,
+        },
+        "futu": {
+            "listener": {"mode": "off"},
+            "profiles": {},
+        },
+        "holdings": {
+            "change_monitor": {
+                "enabled": False,
+                "accounts": [],
+                "coalesce_seconds": 2,
+                "reconcile_interval_seconds": 60,
+                "stale_seconds": 120,
+            },
+        },
+        "cash_flow": {
+            "effects": {
+                "cutover_date": parsed_cutover,
+                "db_path": "cash_flow_effects.sqlite3",
+            },
+        },
+        "web": {
+            "listen_host": "127.0.0.1",
+            "port": eff_port,
+            "allowed_cidrs": ["127.0.0.1/32", "::1/128"],
+            "state_dir": yaml_web_state,
+            "visible_accounts": [slug],
+            "default_account": slug,
+        },
+        "finnhub_api_key": "",
+        "feishu": {
+            "agent": {"app_id": "", "open_id": ""},
+            "listener": {"app_id": ""},
+            "app_token": "",
+            "connect_timeout": 5,
+            "read_timeout": 30,
+            "tables": {
+                "holdings": "",
+                "transactions": "",
+                "nav_history": "",
+                "cash_flow": "",
+                "holdings_snapshot": "",
+                "compensation_tasks": "",
+                "schema_version": "",
+            },
+        },
+    }
+    rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode("utf-8")
+    summary = {
+        "account": slug,
+        "cutover_date": parsed_cutover,
+        "manual_only": bool(manual_only or True),
+        "storage_backend": "sqlite",
+        "data_dir": str(anchored_data),
+        "custom_data_dir": custom_data_dir,
+        "sqlite_db_path": str(eff_sqlite_path),
+        "effects_db_path": str(eff_effects_path),
+        "operation_state_db_path": str(eff_op_path),
+        "web_state_dir": str(anchored_web),
+        "custom_web_state_dir": custom_web_state_dir,
+        "web_visible_accounts": [slug],
+        "web_default_account": slug,
+        "web_port": eff_port,
+        "futu_profiles": {},
+        "env_db_overrides": env_db_overrides,
+        "override_conflicts": override_conflicts,
+    }
+    return rendered, summary
+
+
 def cmd_config_init(args):
+    import shlex
     from src import config
 
-    target = config.get_config_file()
+    try:
+        target = _anchor_cli_path(config.get_config_file())
+    except config.ConfigEnvConflictError as exc:
+        result = {"success": False, "code": exc.code, "status": "env_conflict", "error": str(exc)}
+        _dump(result, args.json)
+        return result
+
+    inherited_env = getattr(args, "_inherited_path_env", None)
+    alias_conflict = _check_inherited_env_alias_conflicts(
+        os.environ if inherited_env is None else inherited_env
+    )
+    if alias_conflict is not None:
+        result = {
+            "success": False,
+            "code": "CONFLICTING_ENV_CONFIGURATION",
+            "status": "env_conflict",
+            "config_file": str(target),
+            "error": alias_conflict,
+        }
+        _dump(result, args.json)
+        return result
+
     template = REPO_ROOT / "config.example.yaml"
+    account_opt = getattr(args, "account", None)
+    cutover_opt = getattr(args, "cutover_date", None)
+    manual_only = bool(getattr(args, "manual_only", False))
+    data_dir_opt = getattr(args, "init_data_dir", None)
+    global_data_dir_opt = getattr(args, "data_dir", None)
+    global_db_path_opt = getattr(args, "db_path", None)
+    web_state_opt = getattr(args, "web_state_dir", None)
+    web_port_opt = getattr(args, "web_port", None)
+
+    if data_dir_opt and global_data_dir_opt:
+        if _resolve_repo_path(data_dir_opt).resolve(strict=False) != _resolve_repo_path(global_data_dir_opt).resolve(strict=False):
+            result = {
+                "success": False,
+                "code": "INVALID_CONFIG_INIT_ARGS",
+                "status": "invalid_arguments",
+                "config_file": str(target),
+                "error": (
+                    f"同时传入了不一致的 --init-data-dir={data_dir_opt!r} 与全局 --data-dir={global_data_dir_opt!r}；"
+                    "请只传一个或保持两者一致"
+                ),
+            }
+            _dump(result, args.json)
+            return result
+
+    parameterized = any(
+        val is not None and val is not False
+        for val in (
+            account_opt,
+            cutover_opt,
+            manual_only,
+            data_dir_opt,
+            global_data_dir_opt,
+            global_db_path_opt,
+            web_state_opt,
+            web_port_opt,
+        )
+    )
+
+    planned_summary: dict[str, Any] | None = None
+    rendered_contents: bytes | None = None
+    if parameterized:
+        try:
+            rendered_contents, planned_summary = _build_personal_config_contents(
+                account=str(account_opt or "main"),
+                cutover_date=cutover_opt,
+                manual_only=manual_only,
+                data_dir=data_dir_opt or global_data_dir_opt,
+                web_state_dir=web_state_opt,
+                web_port=web_port_opt,
+                cli_db_path=global_db_path_opt,
+                inherited_env=inherited_env,
+            )
+        except Exception as exc:
+            result = {
+                "success": False,
+                "code": getattr(exc, "code", "INVALID_CONFIG_INIT_ARGS"),
+                "status": "invalid_arguments",
+                "config_file": str(target),
+                "error": str(exc),
+            }
+            _dump(result, args.json)
+            return result
+
+    default_personal_cfg = _anchor_cli_path("~/.mino/config.yaml")
+    include_config_flag = bool(
+        getattr(args, "config", None)
+        or os.environ.get("MINO_CONFIG_FILE")
+        or os.environ.get("PORTFOLIO_CONFIG_FILE")
+        or target.resolve(strict=False) != default_personal_cfg.resolve(strict=False)
+    )
+
+    def _inspect_effective_existing_state(summary: dict[str, Any]) -> dict[str, Any]:
+        eff_triplet = (
+            ("portfolio_db", Path(summary["sqlite_db_path"])),
+            ("effects_db", Path(summary["effects_db_path"])),
+            ("operation_db", Path(summary["operation_state_db_path"])),
+        )
+        existing_dbs = [str(p) for _, p in eff_triplet if p.exists()]
+        existing_labels = [label for label, p in eff_triplet if p.exists()]
+        data_dir_path = Path(summary["data_dir"])
+        legacy_op = (data_dir_path / "pm_operation_state.sqlite3").exists()
+        conflicts = list(summary.get("override_conflicts") or ())
+        return {
+            "existing_dbs": existing_dbs,
+            "existing_db_roles": existing_labels,
+            "existing_ledger_detected": bool(existing_dbs),
+            "partial_sqlite_state": bool(existing_dbs) and len(existing_dbs) < 3,
+            "legacy_operation_state_db_detected": legacy_op,
+            "env_db_overrides": dict(summary.get("env_db_overrides") or {}),
+            "override_conflict": bool(conflicts),
+            "conflict_reasons": conflicts,
+        }
+
+    _INTERNAL_SUMMARY_KEYS = {
+        "custom_data_dir",
+        "custom_web_state_dir",
+        "env_db_overrides",
+        "override_conflicts",
+    }
+
     if target.exists() or target.is_symlink():
         result = {"success": True, "status": "unchanged", "config_file": str(target)}
     elif not args.apply:
-        result = {
-            "success": True,
-            "status": "preview",
-            "config_file": str(target),
-            "template": str(template),
-            "next_step": "mino admin config init --apply --confirm",
-        }
+        base_parts = ["mino"]
+        if include_config_flag:
+            base_parts.extend(["--config", str(target)])
+        base_parts.extend(["admin", "config", "init"])
+        if planned_summary is not None:
+            existing_state = _inspect_effective_existing_state(planned_summary)
+            cmd_parts = list(base_parts)
+            cmd_parts.extend(["--account", str(planned_summary["account"])])
+            cmd_parts.extend(["--cutover-date", str(planned_summary["cutover_date"])])
+            if manual_only:
+                cmd_parts.append("--manual-only")
+            if planned_summary.get("custom_data_dir"):
+                cmd_parts.extend(["--init-data-dir", str(planned_summary["custom_data_dir"])])
+            if planned_summary.get("custom_web_state_dir"):
+                cmd_parts.extend(["--web-state-dir", str(planned_summary["custom_web_state_dir"])])
+            if web_port_opt is not None:
+                cmd_parts.extend(["--web-port", str(planned_summary["web_port"])])
+            cmd_parts.extend(["--apply", "--confirm"])
+            public_planned = {
+                k: v for k, v in planned_summary.items()
+                if k not in _INTERNAL_SUMMARY_KEYS
+            }
+            result = {
+                "success": not existing_state["override_conflict"],
+                "status": "override_conflict" if existing_state["override_conflict"] else "preview",
+                "config_file": str(target),
+                "template": str(template),
+                "next_step": " ".join(shlex.quote(p) for p in cmd_parts),
+                "planned": public_planned,
+                "logs_dir": str(_resolve_repo_path(config.peek_logs_dir())),
+                "existing_state": existing_state,
+            }
+            if existing_state["override_conflict"]:
+                result["code"] = "DB_OVERRIDE_CONFLICT"
+                result["error"] = "; ".join(existing_state["conflict_reasons"])
+        else:
+            base_parts.extend(["--apply", "--confirm"])
+            result = {
+                "success": True,
+                "status": "preview",
+                "config_file": str(target),
+                "template": str(template),
+                "next_step": " ".join(shlex.quote(p) for p in base_parts),
+            }
     elif not args.confirm:
         result = {"success": False, "status": "confirmation_required", "config_file": str(target)}
+    elif planned_summary is not None and planned_summary.get("override_conflicts"):
+        existing_state = _inspect_effective_existing_state(planned_summary)
+        result = {
+            "success": False,
+            "code": "DB_OVERRIDE_CONFLICT",
+            "status": "override_conflict",
+            "config_file": str(target),
+            "existing_state": existing_state,
+            "error": "; ".join(existing_state["conflict_reasons"]),
+        }
     else:
         temporary = None
         try:
-            contents = template.read_bytes()
+            contents = rendered_contents if rendered_contents is not None else template.read_bytes()
             target.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
             with os.fdopen(descriptor, "wb") as stream:
@@ -1834,12 +2306,21 @@ def cmd_config_init(args):
                 _dump(result, args.json)
                 return result
             config.reload_config()
+            doctor_parts = ["mino"]
+            if include_config_flag:
+                doctor_parts.extend(["--config", str(target)])
+            doctor_parts.extend(["admin", "config", "doctor"])
             result = {
                 "success": target.read_bytes() == contents,
                 "status": "created",
                 "config_file": str(target),
-                "next_step": "mino admin config doctor",
+                "next_step": " ".join(shlex.quote(p) for p in doctor_parts),
             }
+            if planned_summary is not None:
+                result["planned"] = {
+                    k: v for k, v in planned_summary.items()
+                    if k not in _INTERNAL_SUMMARY_KEYS
+                }
         except OSError as exc:
             result = {"success": False, "status": "write_failed", "config_file": str(target), "error": exc.strerror}
         finally:

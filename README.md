@@ -60,28 +60,38 @@
 
 ## 快速开始
 
-以下步骤仅适用于全新安装。先核对实际目标路径及 `MINO_CONFIG_FILE`、`MINO_DATA_DIR`
+以下步骤仅适用于全新个人安装。先核对实际目标路径及 `MINO_CONFIG_FILE`、`MINO_DATA_DIR`
 等环境覆盖，确认没有既有配置、旧账本或待迁移数据。已有实例不要重新初始化或改填模板，
 应按下方迁移说明及对应迁移/恢复手册处理。
 
+### 1. 安装正式版程序（macOS / Linux）
+
 ```bash
-python3 -m venv .venv
-./.venv/bin/pip install -U pip
-./.venv/bin/pip install -r requirements.txt
-./mino admin config init --json
+bash scripts/install.sh
+# 默认安装到 ~/.mino/current（仅安装正式 Release 运行包并校验 CLI，不写入配置或数据）
 ```
 
-核对预演返回的目标路径，只有确认是全新配置时才执行
-`./mino admin config init --apply --confirm --json` 创建模板。
-编辑刚创建的模板：填写实际的
-`account`、`nav.accounts`，纯手工账户将 `futu.profiles` 设为 `{}`；在已有
-`cash_flow.effects.cutover_date` 填写核定起算日（下例仅为示例日期）。随后检查并预览建库：
+> 如需在本地源码仓库开发，可另行创建仓库内 `.venv` 并安装 `requirements.txt`（详见 `AGENTS.md`）。
+
+### 2. 独立初始化个人配置与 SQLite 三库
+
+先以参数化预览冻结组合名、起算日（默认冻结当日北京时间）与 `~/.mino/` 分区路径，确认后再应用：
 
 ```bash
-./mino admin config doctor --json
-./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --json
+~/.mino/current/mino admin config init --account main --cutover-date 2026-07-01 --manual-only --json
+# 核对预演输出的 config_file、data_dir、cutover_date 与 next_step 后确认写入：
+~/.mino/current/mino admin config init --account main --cutover-date 2026-07-01 --manual-only --apply --confirm --json
+```
+
+> 如需复制完整空白模板手工编辑，仍可使用无参 `./mino admin config init --json` / `--apply --confirm --json`。
+
+随后检查配置并预览、确认初始化 SQLite 三库：
+
+```bash
+~/.mino/current/mino admin config doctor --json
+~/.mino/current/mino admin storage init --backend sqlite --cutover-date 2026-07-01 --json
 # 确认配置日期与参数一致、三库目标为空后建库（此命令不用 --apply）
-./mino admin storage init --backend sqlite --cutover-date 2026-07-01 --confirm --json
+~/.mino/current/mino admin storage init --backend sqlite --cutover-date 2026-07-01 --confirm --json
 ```
 
 建库后先查 `./mino account list --json`，按实际需要预演创建首个组合，再确认并回读。
@@ -121,8 +131,8 @@ credential `mino-feishu-agent-app-secret` 和
 
 ```bash
 ./mino admin ls --json                   # 配置、账户映射与环境摘要；不连接外部服务
-./mino admin config init                 # 配置不存在时预览从 config.example.yaml 创建
-./mino admin config init --apply --confirm  # 仅首次创建；不会覆盖已有配置
+./mino admin config init --account main --manual-only --json  # 个人参数化配置预览（无参时预览复制 config.example.yaml）
+./mino admin config init --account main --cutover-date 2026-07-01 --manual-only --apply --confirm --json  # 仅首次创建；不会覆盖已有配置
 ./mino admin config inspect --json
 ./mino admin config doctor --json
 ```
@@ -325,7 +335,18 @@ curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
   -d '{"accounts":["demo"],"supplemental_codes":["NVDA"]}'
 ```
 
-`./mino` 提供本地直连业务与运维能力。Linux 上可用 `scripts/install.sh --apply --enable-api-service` 显式启用 `mino-api.service`；安装器只生成 loopback unit，不会自动启用。
+`./mino` 提供本地直连业务与运维能力。个人本机后台运行可直接独立启停 API 与 Web：
+
+```bash
+./mino admin service api start --json
+./mino admin service api status --json
+./mino admin service web start --json      # 需先由本人在本机私密终端执行 ./mino admin auth init
+./mino admin service web status --json
+./mino admin service web stop --json
+./mino admin service api stop --json
+```
+
+两者在关闭启动终端后继续运行，主机重启后手动启动，默认不注册系统服务；运行日志默认位于 `~/.mino/logs/`，网站认证与状态默认位于 `~/.mino/web/`。`python scripts/service.py {start,status,stop,restart}` 复用同一后台控制器管理本机 API。Linux 受管 systemd 部署通过独立入口 `sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-api-service` 显式启用 `mino-api.service`；安装器只生成 loopback unit，不会自动启用。
 
 HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`。单进程 `scripts/serve.py` 强制禁用代理头改写（`proxy_headers=False`），`/api/v1/*`（含 `/api/v1/agent/*`）、legacy 别名、`/health`、`/quality/status`、`/nav/record`、`/daily-nav-job`、`/report/*` 与 `/internal/*` 均严格限定 loopback（非 loopback 固定返回 `403 LOOPBACK_ONLY_ROUTE`）。启用 `service.lynx_api.enabled: true` 并配置非通配私网/Tailscale `service.lynx_api.bind_host` 后，同一进程额外绑定第二个私网套接字，仅暴露 `/api/lynx/v1/*`，并强制校验 `service.lynx_api.allowed_cidrs` 与 Bearer Token（经 systemd encrypted credential `mino-lynx-api-token` 或 macOS Keychain 交付）。
 `/analysis/valuation-evidence` 虽使用 POST 承载有界查询体，但不写持仓、NAV 或其他 portfolio 事实；它为同机 options-monitor 返回多账户非期权持仓、补充标的报价和显式 FX 证据。所有账户共享一个绝对 `price_timeout` deadline 和同一批去重行情/FX 快照；截止时返回 `success=true/status=partial` 及已完成证据，不会继续启动后续行情请求。
@@ -367,23 +388,22 @@ python scripts/publish_daily_report.py --account demo --write-nav --confirm
 /var/lib/mino/reports
 ```
 
-用户安装使用 GitHub Release 的 `mino-X.Y.Z.tar.gz` 和
-`SHA256SUMS`。运行包保留配置模板、运行时 schema、操作文档与安装/维护脚本，
-不包含测试、开发/评审记录或软件发布工具。GitHub 自动生成的源码归档使用同一
-白名单；开发请使用完整 Git checkout。
+用户程序安装使用跨平台（macOS / Linux）的 `scripts/install.sh`，默认下载最新正式 Release 的 `mino-X.Y.Z.tar.gz` 与 `SHA256SUMS`（校验非草稿、非预发布状态与摘要），安装到 `~/.mino/current`（可通过 `--dir` 指定），创建 `.venv`、安装依赖、执行 `pip check`、`./mino --version` 与 `./mino --schema` 后即结束。它**只安装程序**，不写配置、不建库、不启服、不注册系统服务；遇已有或残缺目录即停。
 
-推荐使用 bootstrap installer。它默认下载最新稳定 Release 的运行包并校验
-SHA-256，创建 `.venv`、安装依赖、生成稳定 `mino` launcher，再把 systemd/config
-写入交给 Python 安装器。可用 `--ref vX.Y.Z` 固定版本；完整源码安装或已有 Git
-部署须显式添加 `--source`，其默认 ref 为 `main`。安装器不会自动转换或清理已有
-Git 部署。`--apply` 前必须先停禁旧 `portfolio-*` 单元并配置 encrypted credentials；安装器只
-检查名称和文件元数据，不接收或生成 Secret。
+运行包保留配置模板、运行时 schema、操作文档与安装/升级准备/受管部署脚本，不包含测试、开发/评审记录或软件发布工具。GitHub 自动生成的源码归档使用同一白名单；开发请使用完整 Git checkout。
 
-以下命令在解压后的运行包根目录执行；在 Git checkout 中执行时，给安装命令加上
-`--source`。
+Linux 受管 systemd 部署与版本升级准备各使用独立入口：
+
+- Linux 受管部署：`scripts/install_linux.py`（在已准备好的应用目录使用 `./.venv/bin/python scripts/install_linux.py`）
+- macOS 受管 LaunchAgent 部署：`scripts/install_macos.py`
+- 版本升级准备（在线或离线共享 wheel）：`scripts/prepare_release.sh --ref vX.Y.Z --dir /opt/mino/releases/X.Y.Z [--wheel-dir <wheels>]`
+- 受控 Linux 版本激活与回滚：`./mino admin service upgrade`
+
+`--apply` 前必须先停禁旧 `portfolio-*` 单元并配置 encrypted credentials；安装器只检查名称和文件元数据，不接收或生成 Secret。以下命令在已准备好的应用目录（默认 `/opt/mino/current`）执行：
 
 ```bash
-sudo scripts/install.sh --apply
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply
 sudo systemctl start mino-feishu-preflight.service
 sudo systemctl status mino-nav-daily.timer mino-futu-evening.timer \
   mino-cash-flow-scan.timer
@@ -392,13 +412,14 @@ sudo systemctl status mino-nav-daily.timer mino-futu-evening.timer \
 首次运行不会自动启用 timer；确认配置后再显式启用：
 
 ```bash
-sudo scripts/install.sh --apply --enable-timer
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-timer
 
 # 如需供同机 options-monitor Copilot 读取，再独立启用 loopback API
-sudo scripts/install.sh --apply --enable-api-service
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-api-service
 
 # 独立启用每 15 分钟质量 artifact 刷新
-sudo scripts/install.sh --apply --enable-quality-timer
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-quality-timer
 ```
 
 完整步骤见 `docs/deploy-linux.md`。安装器使用版本化的
@@ -420,6 +441,8 @@ sudo scripts/install.sh --apply --enable-quality-timer
 - `MINO_CONFIG_FILE`
 - `MINO_SERVICE_URL`
 - `MINO_DATA_DIR`（默认 `~/.mino/data`）
+- `MINO_WEB_STATE_DIR`（个人默认 `~/.mino/web`；Linux 受管部署默认 `/var/lib/mino/web`）
+- `MINO_LOGS_DIR`（默认 `~/.mino/logs`）
 - `MINO_STORAGE_BACKEND`（对应 `storage.backend`，支持 `sqlite` / `feishu`，纯空白值会显式报错）
 - `MINO_SQLITE_DB_PATH`（对应 `storage.sqlite.path`，未设置时默认 `<data.dir>/portfolio.sqlite3`）
 - `MINO_FEISHU_NOTIFICATIONS_ENABLED`（对应 `notifications.feishu.enabled`，`feishu` 后端默认 `true`，`sqlite` 后端默认 `false`；关闭后跳过飞书通知发送，但不移除 `feishu` 存储后端所需凭据；非法布尔值会显式报错并拒绝发送）

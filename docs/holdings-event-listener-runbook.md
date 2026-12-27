@@ -135,7 +135,8 @@ override the shared `EnvironmentFile`; do not remove or reorder them.
 After the subscription succeeds, install or upgrade with the explicit flag:
 
 ```bash
-sudo scripts/install.sh --apply --enable-holdings-event-listener
+cd /opt/mino/current
+sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-holdings-event-listener
 systemctl status mino-holdings-event-listener.service
 journalctl -u mino-holdings-event-listener.service -n 100 --no-pager
 ```
