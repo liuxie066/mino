@@ -980,7 +980,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     notice.textContent = text || '';
     notice.classList.toggle('is-muted', Boolean(opts && opts.muted));
-    if (text && !(opts && opts.plain) && id !== 'cash-delete-notice' && id !== 'effect-notice') {
+    if (text && id !== 'cash-delete-notice' && id !== 'effect-notice') {
       notice.prepend(icon('alert', { size: 16 }));
     }
     notice.hidden = !text;
@@ -1584,10 +1584,10 @@ document.addEventListener('DOMContentLoaded', function () {
     bar.hidden = false;
   }
 
-  function renderSettingsView(accountsList = state.accounts) {
+  function renderSettingsView() {
     const futuHost = $('settings-futu-list');
     const visibleEl = $('settings-visible-accounts');
-    const list = Array.isArray(accountsList) ? accountsList : [];
+    const list = Array.isArray(state.accounts) ? state.accounts : [];
     if (visibleEl) {
       if (!state.accountsLoaded && !list.length) {
         visibleEl.textContent = settingsFutuError ? '—' : '正在读取…';
@@ -1632,25 +1632,27 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   let settingsLoadSeq = 0;
+  let accountsBootstrapped = false;
   async function loadSettingsAccounts() {
-    renderSettingsView(state.accounts);
+    renderSettingsView();
     const seq = ++settingsLoadSeq;
     const retryBtn = $('settings-futu-retry');
     if (retryBtn) retryBtn.disabled = true;
+    let data;
     try {
-      const data = await api('/api/accounts');
-      if (!data || seq !== settingsLoadSeq || state.view !== 'settings') return;
-      state.accounts = data.accounts || [];
-      state.accountsLoaded = true;
-      setSettingsFutuNotice(false);
-      renderSettingsView(state.accounts);
+      data = await api('/api/accounts');
     } catch (_err) {
-      if (seq !== settingsLoadSeq || state.view !== 'settings') return;
+      if (seq !== settingsLoadSeq) return;
       setSettingsFutuNotice(true);
-      renderSettingsView(state.accounts);
+      if (state.view === 'settings') renderSettingsView();
+      return;
     } finally {
       if (seq === settingsLoadSeq && retryBtn) retryBtn.disabled = false;
     }
+    if (!data || seq !== settingsLoadSeq) return;
+    if (state.view !== 'settings' && accountsBootstrapped) return;
+    const bootPromise = applyAccountsPayload(data);
+    if (bootPromise) void guarded(() => bootPromise)();
   }
 
   function setView(view, updateHash = true) {
@@ -1692,7 +1694,7 @@ document.addEventListener('DOMContentLoaded', function () {
       $('quality-btn').hidden = true;
       if ($('quality-meta-sep')) $('quality-meta-sep').hidden = true;
       if (state.accountsLoaded) loadSettingsAccounts();
-      else renderSettingsView(state.accounts);
+      else renderSettingsView();
     }
     if (updateHash) {
       if (state.urlHydrated) {
@@ -4101,17 +4103,6 @@ document.addEventListener('DOMContentLoaded', function () {
     if (live) live.textContent = text || '';
   }
 
-  function showCashResult(kind, text) {
-    const el = $('cash-result-notice');
-    el.classList.remove('result-info', 'result-warn', 'result-error');
-    el.textContent = text || '';
-    if (text && kind) {
-      el.classList.add('result-' + kind);
-      if (kind !== 'info') el.prepend(icon('alert'));
-    }
-    el.hidden = !text;
-  }
-
   function effectDuplicateKey(e) {
     return [e.flow_date || '', e.broker || '', e.flow_type || '', e.display_amount ?? '', e.currency || '', (e.remark || '').trim()].join('|');
   }
@@ -4378,7 +4369,6 @@ document.addEventListener('DOMContentLoaded', function () {
   function openCash(direction, row = null, triggerEl = null) {
     if (row && cashNotes.has(noteKey(state.account, row.record_id))) return;
     cashDrawerSeq += 1;
-    cashAccount = state.account;
     cashEditing = row;
     state.formDirty = false;
     cashRequestId = crypto.randomUUID
@@ -4447,7 +4437,6 @@ document.addEventListener('DOMContentLoaded', function () {
     } catch (_err) {
       const switched = isSwitched();
       const err = new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
-      err.status = response.status;
       err.code = (!allowSwitched && switched) ? 'ACCOUNT_SWITCHED' : 'NON_JSON_RESPONSE';
       err.ambiguous = true;
       err.switched = switched;
@@ -4469,7 +4458,6 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       const err = new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
-      err.status = response.status;
       err.code = 'INVALID_RESPONSE';
       err.ambiguous = true;
       err.switched = switched;
@@ -4478,7 +4466,6 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!response.ok || data.success === false) {
       const code = data.error_code || '';
       const err = new Error(data.message || '保存未完成，请重新核对');
-      err.status = response.status;
       err.code = code;
       err.switched = switched;
       err.ambiguous = response.status >= 500 && code !== 'WRITE_BACKEND_QUIESCING' && code !== 'UNSUPPORTED_STORAGE_BACKEND';
@@ -4577,26 +4564,9 @@ document.addEventListener('DOMContentLoaded', function () {
     renderCashReceipts();
 
     const refreshed = await refreshAfterCashMutation(includeHoldings);
+    if (owner !== state.account || settleGen !== state.generation) return;
     const liveNote = cashNotes.get(key);
-    const sameOp = Boolean(liveNote && liveNote.opToken === token);
-
-    if (owner !== state.account || settleGen !== state.generation) {
-      if (sameOp) {
-        liveNote.reading = false;
-        liveNote.pendingHandoff = false;
-        if (clearOnSuccess) {
-          clearCashNote(owner, recordId);
-        } else if (handoffDeletedPending) {
-          liveNote.kind = 'delete_scan';
-          liveNote.type = 'processing';
-          liveNote.label = '已删除 · 待核对';
-          liveNote.detail = '流水已删除，冲销仍待核对。请重新检查以核对冲销待办，无需再次删除。';
-        }
-        if (owner === state.account) renderCashReceipts();
-      }
-      return;
-    }
-    if (!sameOp) return;
+    if (!liveNote || liveNote.opToken !== token) return;
 
     liveNote.transientRefresh = false;
     liveNote.pendingHandoff = false;
@@ -4887,7 +4857,6 @@ document.addEventListener('DOMContentLoaded', function () {
       state.formDirty = false;
       cashRequestId = null;
     }
-    if (reqAccount === state.account) showCashResult('', '');
 
     if (status === 202 || result.discovery_status === 'pending_scan') {
       void settleCashWriteMutation({
@@ -4949,9 +4918,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const afterLabel = opts.afterLabel || '确认后余额';
     const rows = Array.isArray(targetRows) ? targetRows : [];
     let hasMissing = false;
-    let hasNegative = false;
     let hasNegativeAdjusted = false;
-    let allZeroDelta = rows.length > 0;
     for (const row of rows) {
       const target = row.target || {};
       const broker = target.broker || row.broker || '';
@@ -4960,11 +4927,9 @@ document.addEventListener('DOMContentLoaded', function () {
       const afterQty = parseOptionalDecimal(row.target_quantity);
       const actualDelta = (beforeQty !== null && afterQty !== null) ? decimalSub(afterQty, beforeQty) : null;
       if (beforeQty === null || afterQty === null || actualDelta === null) hasMissing = true;
-      if (afterQty !== null && decimalSign(afterQty) < 0) {
-        hasNegative = true;
-        if (actualDelta !== null && decimalSign(actualDelta) !== 0) hasNegativeAdjusted = true;
+      if (afterQty !== null && decimalSign(afterQty) < 0 && actualDelta !== null && decimalSign(actualDelta) !== 0) {
+        hasNegativeAdjusted = true;
       }
-      if (actualDelta === null || decimalSign(actualDelta) !== 0) allZeroDelta = false;
 
       const wrap = node('div', undefined, 'cf-target');
       const titleParts = [];
@@ -4993,7 +4958,7 @@ document.addEventListener('DOMContentLoaded', function () {
       container.append(wrap);
     }
     container.hidden = !headline && !rows.length;
-    return { valid: !hasMissing && !hasNegativeAdjusted, hasMissing, hasNegative, hasNegativeAdjusted, allZeroDelta, count: rows.length };
+    return { hasMissing, hasNegativeAdjusted };
   }
 
   /* Unified Delete + Reversal Single Modal (Preview First, One Confirmation) */
@@ -5267,7 +5232,6 @@ document.addEventListener('DOMContentLoaded', function () {
     deleteDialogSeq += 1;
     deletePreviewSeq += 1;
     holdingDeleting = null;
-    cashAccount = state.account;
     cashDeleting = row;
     deletePrevRow = null;
     deletePreviewMeta = null;
@@ -5498,7 +5462,6 @@ document.addEventListener('DOMContentLoaded', function () {
       deletePrevRow = null;
       deletePreviewMeta = null;
     }
-    if (reqAccount === state.account) showCashResult('', '');
 
     if (status === 202 && result.discovery_status === 'pending_scan') {
       const p = settleCashWriteMutation({
@@ -5853,6 +5816,7 @@ document.addEventListener('DOMContentLoaded', function () {
     } catch (_err) {
       readFailed = true;
     }
+    if (checkGen !== state.generation) return;
     const curNote = cashNotes.get(key);
     if (!curNote || curNote !== live || curNote.opToken !== token) return;
 
@@ -5960,7 +5924,7 @@ document.addEventListener('DOMContentLoaded', function () {
         : payload.external_action === 'already_reflected'
           ? '余额已包含这笔变动，本次不再调整：'
           : '请核对以下现金余额变化后确认：';
-      const check = renderBalanceRows(detail, rows, headline, { afterLabel: '确认后余额' });
+      const check = renderBalanceRows(detail, rows, headline);
       if (!rows.length && result.before && parseOptionalDecimal(result.before.quantity) !== null) {
         detail.append(node('p', '当前现金余额 ' + fmtDecimal(result.before.quantity, 2)));
       }
@@ -6044,7 +6008,6 @@ document.addEventListener('DOMContentLoaded', function () {
     holdingDeleting = null;
     deletePreviewMeta = null;
     deletePreviewAuth = null;
-    if ($('delete-retry')) $('delete-retry').disabled = false;
     setDeleteRetry('');
   });
 
@@ -6063,7 +6026,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function openEffect(effect, triggerEl = null) {
     if (cashNotes.has(noteKey(state.account, effect.record_id))) return;
-    cashAccount = state.account;
     cashEffect = effect;
     effectDialogSeq += 1;
     effectPreviewSeq += 1;
@@ -6301,7 +6263,6 @@ document.addEventListener('DOMContentLoaded', function () {
 
     const { status, data: result } = writeResp;
     if (isSameEffectDialog()) invalidateEffectPreview();
-    if (reqAccount === state.account) showCashResult('', '');
     const eff = result.latest_effect || {};
     const effId = eff.effect_id || activeEffect.effect_id;
     const effVer = eff.version ?? activeEffect.version ?? null;
@@ -6356,6 +6317,7 @@ document.addEventListener('DOMContentLoaded', function () {
       return;
     }
 
+    let doneMsg;
     if (result.idempotent_replay === true || (result.already_applied === true && eff.outcome_kind === 'balance_adjusted')) {
       const requestedAction = submittedPayload.external_action || '';
       const actionMismatch = (requestedAction === 'apply_delta' && eff.outcome_kind === 'record_only' && eff.outcome_detail === 'already_reflected')
@@ -6384,43 +6346,18 @@ document.addEventListener('DOMContentLoaded', function () {
         await p;
         return;
       }
-      const replayMsg = eff.outcome_detail === 'already_reflected'
+      doneMsg = eff.outcome_detail === 'already_reflected'
         ? '此前已确认，余额已包含'
         : '此前已确认，未重复调整';
-      const p = settleCashWriteMutation({
-        owner: reqAccount,
-        recordId: activeEffect.record_id,
-        opToken,
-        includeHoldings: true,
-        clearOnSuccess: true,
-        toastMsg: replayMsg,
-        toastKind: 'info',
-        refreshFailLabel: '已确认 · 刷新失败',
-        provenSummary: replayMsg,
-        noteSpec: {
-          effectId: effId,
-          version: effVer,
-          isDeletedEffect: isDeletedEff,
-          kind: 'refresh',
-          type: 'refresh',
-          label: '已确认 · 刷新中',
-          detail: replayMsg + '，正在刷新列表…',
-          reading: true,
-          meta,
-        },
-      });
-      if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
-      await p;
-      return;
+    } else {
+      doneMsg = eff.outcome_kind === 'balance_adjusted'
+        ? (isDeletedEff ? '核对完成，余额已冲销' : '余额已调整')
+        : eff.outcome_detail === 'already_reflected'
+          ? '余额已包含，未重复调整'
+          : eff.outcome_detail === 'futu_record_only'
+            ? '富途已核对'
+            : (isDeletedEff ? '核对完成，余额未变' : '已仅记录核对，余额未变');
     }
-
-    const doneMsg = eff.outcome_kind === 'balance_adjusted'
-      ? (isDeletedEff ? '核对完成，余额已冲销' : '余额已调整')
-      : eff.outcome_detail === 'already_reflected'
-        ? '余额已包含，未重复调整'
-        : eff.outcome_detail === 'futu_record_only'
-          ? '富途已核对'
-          : (isDeletedEff ? '核对完成，余额未变' : '已仅记录核对，余额未变');
     const p = settleCashWriteMutation({
       owner: reqAccount,
       recordId: activeEffect.record_id,
@@ -6763,14 +6700,14 @@ document.addEventListener('DOMContentLoaded', function () {
       announceCashLive(note.label + '。' + note.detail);
     };
 
-    const handoffResolved = async (includeHoldings, toastMsg, refreshFailLabel, provenSummary) => {
+    const handoffResolved = async (includeHoldings, toastMsg, refreshFailLabel) => {
       const refreshed = await refreshAfterCashMutation(includeHoldings);
       if (isStaleCall()) return;
       if (!refreshed) {
         note.kind = 'refresh';
         note.type = 'refresh';
         note.label = refreshFailLabel;
-        note.provenSummary = provenSummary;
+        note.provenSummary = toastMsg;
         note.detail = composeRefreshFailDetail(note, false);
         finishRecheck('');
         return;
@@ -6938,7 +6875,7 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         if (row.is_pending_reconcile) {
           const fxMsg = isUncertainEdit ? '已核实，修改已保存（汇率待补）' : '已保存原币，汇率待补';
-          await handoffResolved(false, fxMsg, '已核实 · 刷新失败', fxMsg);
+          await handoffResolved(false, fxMsg, '已核实 · 刷新失败');
           return;
         }
         const eff = row.latest_effect;
@@ -7002,7 +6939,7 @@ document.addEventListener('DOMContentLoaded', function () {
           } else if (eff.outcome_kind === 'balance_adjusted' || eff.outcome_kind === 'record_only') {
             scanMsg = isUncertainEdit ? '已核实修改已生效，当前记录已完成核对' : '已扫描，当前记录已完成核对';
           }
-          await handoffResolved(false, scanMsg, isUncertainEdit ? '已核实 · 刷新失败' : '已扫描 · 刷新失败', scanMsg);
+          await handoffResolved(false, scanMsg, isUncertainEdit ? '已核实 · 刷新失败' : '已扫描 · 刷新失败');
           return;
         }
         await syncStaleListIfNeeded();
@@ -7045,7 +6982,7 @@ document.addEventListener('DOMContentLoaded', function () {
       if (note.kind === 'confirm') {
         const verdict = evaluateConfirmEffectSnapshot(note, freshAll);
         if (verdict.resolved) {
-          await handoffResolved(true, verdict.msg, '已核实 · 刷新失败', verdict.msg);
+          await handoffResolved(true, verdict.msg, '已核实 · 刷新失败');
           return;
         }
         note.label = verdict.label;
@@ -7269,7 +7206,6 @@ document.addEventListener('DOMContentLoaded', function () {
     const overlapUncertain = hiddenPendingFxCount > 0 && (offFilterPendingEffectCount > 0 || offFilterLocalNoteCount > 0);
     const totalAccountPending = pendingIdSet.size + hiddenPendingFxCount;
     const effectsUnavailable = Boolean(data && data.effects_available === false);
-    const pendingUnknown = effectsUnavailable;
     const hasRefreshStale = activeNoteList.some(n => (n.type === 'refresh' && !n.reading) || n.listRefreshFailed);
 
     host.classList.toggle('is-stale', hasRefreshStale);
@@ -7291,7 +7227,7 @@ document.addEventListener('DOMContentLoaded', function () {
       { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + NBSP + '笔出金' },
       {
         label: '全部待核对',
-        value: (pendingUnknown || hasRefreshStale || overlapUncertain) ? '—' : (totalAccountPending + NBSP + '笔'),
+        value: (effectsUnavailable || hasRefreshStale || overlapUncertain) ? '—' : (totalAccountPending + NBSP + '笔'),
         sub: hasRefreshStale ? staleCard4Sub : navBlockerStatusText(navBlockers),
         offFilterCount,
         offFilterUncertain: overlapUncertain || effectsUnavailable,
@@ -7403,7 +7339,6 @@ document.addEventListener('DOMContentLoaded', function () {
         if (retryBtn.disabled || fxReconcileInFlight.has(reqAcct) || cashNotes.has(noteKey(reqAcct, reqFxId))) return;
         const opToken = nextCashRecordOpToken(reqAcct, reqFxId);
         fxReconcileInFlight.add(reqAcct);
-        cashAccount = reqAcct;
         retryBtn.disabled = true;
         retryBtn.setAttribute('aria-busy', 'true');
         retryBtn.textContent = '补汇中…';
@@ -7796,8 +7731,6 @@ document.addEventListener('DOMContentLoaded', function () {
     holdingDeleting = null;
     deletePreviewMeta = null;
     deletePreviewAuth = null;
-    if ($('cash-stale-bar')) $('cash-stale-bar').hidden = true;
-    if ($('cash-summary')) $('cash-summary').classList.remove('is-stale');
     if ($('cash-drawer-external-reject')) {
       $('cash-drawer-external-reject').replaceChildren();
       $('cash-drawer-external-reject').hidden = true;
@@ -7890,7 +7823,6 @@ document.addEventListener('DOMContentLoaded', function () {
     $('cash-table').tBodies[0].replaceChildren();
     showNotice('refresh-notice', '');
     showNotice('business-notice', '');
-    showCashResult('', '');
     if ($('cash-receipt-feed')) {
       $('cash-receipt-feed').replaceChildren();
       $('cash-receipt-feed').hidden = true;
@@ -8005,22 +7937,13 @@ document.addEventListener('DOMContentLoaded', function () {
   const initialUrlState = readInitialUrlState();
   setView(viewFromHash(), false);
 
-  guarded(async () => {
-    let data;
-    try {
-      data = await api('/api/accounts');
-    } catch (err) {
-      if (state.view === 'settings') {
-        setSettingsFutuNotice(true);
-        renderSettingsView(state.accounts);
-      }
-      throw err;
-    }
-    if (!data) return;
+  function applyAccountsPayload(data) {
     state.accounts = data.accounts || [];
     state.accountsLoaded = true;
     setSettingsFutuNotice(false);
-    renderSettingsView(state.accounts);
+    if (state.view === 'settings') renderSettingsView();
+    if (accountsBootstrapped) return null;
+    accountsBootstrapped = true;
     // Account dropdown shows ONLY account name both collapsed and expanded
     const acctId = r => r.account_id || r.account || '';
     const defaultAcct = state.accounts.some(r => acctId(r) === data.default_account)
@@ -8038,6 +7961,20 @@ document.addEventListener('DOMContentLoaded', function () {
       : defaultAcct;
     $('investment-account').value = desiredAcct;
     syncCustomSelect($('investment-account'));
-    await switchAccount(initialUrlState);
+    return switchAccount(initialUrlState);
+  }
+
+  guarded(async () => {
+    let data;
+    try {
+      data = await api('/api/accounts');
+    } catch (err) {
+      setSettingsFutuNotice(true);
+      if (state.view === 'settings') renderSettingsView();
+      throw err;
+    }
+    if (!data) return;
+    const bootPromise = applyAccountsPayload(data);
+    if (bootPromise) await bootPromise;
   })();
 });

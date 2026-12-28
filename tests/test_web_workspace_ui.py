@@ -633,7 +633,8 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         await evaluate("document.getElementById('effect-action').value='already_reflected';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('0.00')")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('余额已包含')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && (document.getElementById('mino-toast-host').lastElementChild?.textContent || '').includes('余额已包含')")
+        assert await evaluate("(() => { const t = document.getElementById('mino-toast-host').lastElementChild?.textContent || ''; return t.includes('余额已包含') && !t.includes('余额已调整'); })()")
 
         # 3. Confirm 历史期 (record_only auto-previews immediately on open!)
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('历史期')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")

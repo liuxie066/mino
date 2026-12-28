@@ -2248,8 +2248,18 @@ def test_v18_r4_fast_roundtrip_late_202_and_fx_button_recovery_chrome(tmp_path):
         await wait("typeof window.__r4b.releaseFx === 'function'")
         await roundtrip_a_b_a()
         await evaluate("window.__r4b.releaseFx();window.__r4b.releaseFx=null")
-        await wait("document.getElementById('cash-reconcile-fx-btn') !== null && !document.getElementById('cash-reconcile-fx-btn').disabled && document.getElementById('cash-pending').textContent.includes('共 1')")
-        assert await evaluate("window.__r4b.fxPostCount === 2 && document.getElementById('mino-toast-host').textContent.includes('仍有 1')") is True
+        await wait(
+            "document.getElementById('cash-reconcile-fx-btn') !== null "
+            "&& !document.getElementById('cash-reconcile-fx-btn').disabled "
+            "&& document.getElementById('cash-pending').textContent.includes('共 1') "
+            "&& document.getElementById('mino-toast-host').textContent.includes('仍有 1')"
+        )
+        assert await evaluate(
+            "window.__r4b.fxPostCount === 2 "
+            "&& !document.getElementById('cash-reconcile-fx-btn').hasAttribute('aria-busy') "
+            "&& document.getElementById('mino-toast-host').textContent.includes('已补齐本账户 1') "
+            "&& document.getElementById('mino-toast-host').textContent.includes('仍有 1')"
+        ) is True
 
         # (c) Full backfill across A->B->A: list auto-refreshes and clears FX bar cleanly!
         await evaluate("window.__r4b.fxMode='full';window.__r4b.delayFx=true;document.getElementById('cash-reconcile-fx-btn').click()")
@@ -5001,3 +5011,292 @@ def test_v18_listener_poll_notice_survives_navigation_settings_and_clears_on_acc
         assert non_get == [], f'Unexpected non-GET requests: {non_get}'
 
     run_chrome_flow(tmp_path / 'chrome-v18-listener-poll-nav', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v18_aba_late_202_and_409_reads_preserve_recheck_inflight_and_result_chrome(tmp_path):
+    """Regression for combination review Finding 01: A->B->A stale 202 pending_reconcile refresh and stale 409 protected auto-read never unlock in-flight recheck or overwrite verified '需人工复核'."""
+    import asyncio
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await evaluate("document.documentElement.dataset.theme='light';document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("document.querySelectorAll('#cash-table tbody tr').length > 0")
+
+        await evaluate("""(() => {
+            window.__origFetchF01 = window.fetch;
+            window.__f01 = {
+                delCalls: 0,
+                confirmCalls: 0,
+                delayNextPrimaryCashGet: false,
+                releaseStaleGet: null,
+                delayNextRecheckGet: false,
+                releaseRecheckGet: null,
+                deletedIds: new Set(),
+                recheckReturnsComp: new Set(),
+                rows: [
+                    { record_id: 'cf_f01_202_done', flow_date: '2026-12-11', broker: 'IBKR', flow_type: 'DEPOSIT', amount: '100', currency: 'CNY', exchange_rate: '1', cny_amount: '100', remark: 'f01-202-done', updated_at_utc: '2026-12-11T08:00:00Z', latest_effect: null, can_confirm_effect: false, can_modify: true, delete_requires_reversal_choice: false },
+                    { record_id: 'cf_f01_202_inflight', flow_date: '2026-12-12', broker: 'IBKR', flow_type: 'DEPOSIT', amount: '150', currency: 'CNY', exchange_rate: '1', cny_amount: '150', remark: 'f01-202-inflight', updated_at_utc: '2026-12-12T08:00:00Z', latest_effect: null, can_confirm_effect: false, can_modify: true, delete_requires_reversal_choice: false },
+                ],
+                confirmPending: [
+                    { effect_id: 'eff_f01_409_done', account: 'acct_primary', record_id: 'cf_f01_409_done', version: 1, state: 'pending', mode: 'apply', outcome_kind: 'pending', outcome_detail: 'pending', deleted: true, requires_external_action: true, can_confirm_effect: true, flow_date: '2026-12-13', broker: 'IBKR', flow_type: 'DEPOSIT', display_amount: '200.00', currency: 'CNY', remark: 'f01-409-done', operation_legs: [] },
+                    { effect_id: 'eff_f01_409_inflight', account: 'acct_primary', record_id: 'cf_f01_409_inflight', version: 1, state: 'pending', mode: 'apply', outcome_kind: 'pending', outcome_detail: 'pending', deleted: true, requires_external_action: true, can_confirm_effect: true, flow_date: '2026-12-14', broker: 'IBKR', flow_type: 'DEPOSIT', display_amount: '250.00', currency: 'CNY', remark: 'f01-409-inflight', operation_legs: [] },
+                ],
+            };
+            window.__f01Label = (rid) => {
+                const btn = document.getElementById('cf-check-' + rid);
+                return btn?.closest('.cf-fb-mini, .cash-pending-bar, tr')?.querySelector('.cf-fb-state')?.textContent || '';
+            };
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                if (s.includes('/api/accounts/acct_primary/cash-flows') && m === 'GET' && !s.includes('delete-preview')) {
+                    if (window.__f01.delayNextPrimaryCashGet) {
+                        window.__f01.delayNextPrimaryCashGet = false;
+                        await new Promise(res => { window.__f01.releaseStaleGet = res; });
+                    } else if (window.__f01.delayNextRecheckGet) {
+                        window.__f01.delayNextRecheckGet = false;
+                        await new Promise(res => { window.__f01.releaseRecheckGet = res; });
+                    }
+                    const items = window.__f01.rows.filter(r => !window.__f01.deletedIds.has(r.record_id));
+                    const pendings = [];
+                    for (const pe of window.__f01.confirmPending) {
+                        if (window.__f01.recheckReturnsComp.has(pe.record_id)) {
+                            pendings.push({ ...pe, state: 'compensation_pending', outcome_kind: 'failed', outcome_detail: 'compensation_pending', can_confirm_effect: false });
+                        } else {
+                            pendings.push(pe);
+                        }
+                    }
+                    for (const rid of window.__f01.recheckReturnsComp) {
+                        if (rid.startsWith('cf_f01_202_')) {
+                            const row = window.__f01.rows.find(r => r.record_id === rid);
+                            pendings.push({
+                                effect_id: 'eff_' + rid, account: 'acct_primary', record_id: rid, version: 1,
+                                state: 'compensation_pending', outcome_kind: 'failed', outcome_detail: 'compensation_pending',
+                                deleted: true, can_confirm_effect: false,
+                                flow_date: row.flow_date, broker: row.broker, flow_type: row.flow_type,
+                                display_amount: row.amount + '.00', currency: 'CNY', remark: row.remark,
+                            });
+                        }
+                    }
+                    const dep = items.reduce((a, r) => a + Number(r.cny_amount || 0), 0).toFixed(2);
+                    return new Response(JSON.stringify({
+                        account: 'acct_primary', account_status: 'active', available_years: [2026], known_brokers: ['IBKR'],
+                        items, pending_effects: pendings, effects_available: true,
+                        summary: { net_cny: dep, total_deposit_cny: dep, total_withdraw_cny: '0.00', pending_reconcile_count: 0 },
+                        nav_blockers: { nav_paused: pendings.length > 0, total_blocker_count: pendings.length, pending_effect_count: pendings.length, pending_fx_count: 0, fx_gap_count: 0, effects_available: true },
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/delete-preview') && m === 'POST') {
+                    const rid = s.split('/cash-flows/')[1].split('/')[0];
+                    const row = window.__f01.rows.find(r => r.record_id === rid);
+                    return new Response(JSON.stringify({
+                        success: true, record_id: rid, will_create_effect: true,
+                        requires_reversal_choice: false, mode: 'record_only', target_rows: [],
+                        updated_at_utc: row.updated_at_utc,
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/cash-flows/cf_f01_202_') && m === 'DELETE') {
+                    const rid = s.split('/cash-flows/')[1];
+                    window.__f01.delCalls += 1;
+                    window.__f01.deletedIds.add(rid);
+                    window.__f01.delayNextPrimaryCashGet = true;
+                    return new Response(JSON.stringify({ success: true, deleted: true, discovery_status: 'pending_reconcile' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/effects/eff_f01_409_') && s.endsWith('/preview') && m === 'POST') {
+                    return new Response(JSON.stringify({
+                        success: true, preview_hash: 'ph_f01_409', mode: 'apply',
+                        target_rows: [{ broker: 'IBKR', currency: 'CNY', before: { quantity: '500.00' }, target_quantity: '300.00' }],
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/effects/eff_f01_409_') && s.endsWith('/confirm') && m === 'POST') {
+                    window.__f01.confirmCalls += 1;
+                    window.__f01.delayNextPrimaryCashGet = true;
+                    return new Response(JSON.stringify({ success: false, error_code: 'EFFECT_IN_PROGRESS', message: '正在处理中' }), { status: 409, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchF01(url, opts);
+            };
+        })()""")
+
+        await evaluate("document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.querySelector('tr[data-record-id=\"cf_f01_202_done\"]') !== null")
+
+        async def bounce_a_b_a():
+            await evaluate("(() => { const s = document.getElementById('investment-account'); s.value = 'acct_secondary'; s.dispatchEvent(new Event('change')); })()")
+            await wait("document.getElementById('investment-account').value === 'acct_secondary'")
+            await asyncio.sleep(0.2)
+            await evaluate("(() => { const s = document.getElementById('investment-account'); s.value = 'acct_primary'; s.dispatchEvent(new Event('change')); })()")
+            await wait("document.getElementById('investment-account').value === 'acct_primary' && document.querySelectorAll('#cash-pending .cash-pending-bar').length >= 1")
+            await asyncio.sleep(0.15)
+
+        # Path A1: 202 pending_reconcile -> A->B->A -> recheck completes -> stale 202 refresh settles
+        await evaluate("document.querySelector('tr[data-record-id=\"cf_f01_202_done\"] button[data-action=\"delete\"]').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
+        await evaluate("document.getElementById('cash-delete-submit').click()")
+        await wait("!document.getElementById('delete-confirm-dialog').open && typeof window.__f01.releaseStaleGet === 'function'")
+        await bounce_a_b_a()
+        await wait("document.getElementById('cf-check-cf_f01_202_done') !== null && !document.getElementById('cf-check-cf_f01_202_done').disabled")
+        await evaluate("window.__f01.recheckReturnsComp.add('cf_f01_202_done'); document.getElementById('cf-check-cf_f01_202_done').click()")
+        await wait("window.__f01Label('cf_f01_202_done') === '需人工复核'")
+        await evaluate("window.__f01.releaseStaleGet(); window.__f01.releaseStaleGet = null")
+        await asyncio.sleep(0.25)
+        assert await evaluate("window.__f01Label('cf_f01_202_done') === '需人工复核' && window.__f01.delCalls === 1") is True
+
+        # Path A2: 202 pending_reconcile -> A->B->A -> recheck in-flight -> stale 202 refresh settles -> recheck completes
+        await evaluate("document.querySelector('tr[data-record-id=\"cf_f01_202_inflight\"] button[data-action=\"delete\"]').click()")
+        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
+        await evaluate("document.getElementById('cash-delete-submit').click()")
+        await wait("!document.getElementById('delete-confirm-dialog').open && typeof window.__f01.releaseStaleGet === 'function'")
+        await bounce_a_b_a()
+        await wait("document.getElementById('cf-check-cf_f01_202_inflight') !== null && !document.getElementById('cf-check-cf_f01_202_inflight').disabled")
+        await evaluate("window.__f01.recheckReturnsComp.add('cf_f01_202_inflight'); window.__f01.delayNextRecheckGet = true; document.getElementById('cf-check-cf_f01_202_inflight').click()")
+        await wait("typeof window.__f01.releaseRecheckGet === 'function'")
+        await evaluate("window.__f01.releaseStaleGet(); window.__f01.releaseStaleGet = null")
+        await asyncio.sleep(0.25)
+        assert await evaluate("document.getElementById('cf-check-cf_f01_202_inflight')?.disabled === true") is True
+        await evaluate("window.__f01.releaseRecheckGet(); window.__f01.releaseRecheckGet = null")
+        await wait("window.__f01Label('cf_f01_202_inflight') === '需人工复核'")
+        assert await evaluate("window.__f01.delCalls === 2") is True
+
+        # Path B1: 409 protected auto-read -> A->B->A -> recheck completes -> stale 409 read settles
+        await evaluate("document.querySelector('#cash-pending button[data-effect-id=\"eff_f01_409_done\"]').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("typeof window.__f01.releaseStaleGet === 'function'")
+        await evaluate("document.querySelector('[data-close=effect-confirm-dialog]').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open")
+        await bounce_a_b_a()
+        await wait("document.getElementById('cf-check-cf_f01_409_done') !== null && !document.getElementById('cf-check-cf_f01_409_done').disabled")
+        await evaluate("window.__f01.recheckReturnsComp.add('cf_f01_409_done'); document.getElementById('cf-check-cf_f01_409_done').click()")
+        await wait("window.__f01Label('cf_f01_409_done') === '需人工复核'")
+        await evaluate("window.__f01.releaseStaleGet(); window.__f01.releaseStaleGet = null")
+        await asyncio.sleep(0.25)
+        assert await evaluate("window.__f01Label('cf_f01_409_done') === '需人工复核' && window.__f01.confirmCalls === 1") is True
+
+        # Path B2: 409 protected auto-read -> A->B->A -> recheck in-flight -> stale 409 read settles -> recheck completes
+        await evaluate("document.querySelector('#cash-pending button[data-effect-id=\"eff_f01_409_inflight\"]').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled")
+        await evaluate("document.getElementById('effect-confirm').click()")
+        await wait("typeof window.__f01.releaseStaleGet === 'function'")
+        await evaluate("document.querySelector('[data-close=effect-confirm-dialog]').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open")
+        await bounce_a_b_a()
+        await wait("document.getElementById('cf-check-cf_f01_409_inflight') !== null && !document.getElementById('cf-check-cf_f01_409_inflight').disabled")
+        await evaluate("window.__f01.recheckReturnsComp.add('cf_f01_409_inflight'); window.__f01.delayNextRecheckGet = true; document.getElementById('cf-check-cf_f01_409_inflight').click()")
+        await wait("typeof window.__f01.releaseRecheckGet === 'function'")
+        await evaluate("window.__f01.releaseStaleGet(); window.__f01.releaseStaleGet = null")
+        await asyncio.sleep(0.25)
+        assert await evaluate("document.getElementById('cf-check-cf_f01_409_inflight')?.disabled === true") is True
+        await evaluate("window.__f01.releaseRecheckGet(); window.__f01.releaseRecheckGet = null")
+        await wait("window.__f01Label('cf_f01_409_inflight') === '需人工复核'")
+        assert await evaluate("window.__f01.confirmCalls === 2") is True
+
+        await evaluate("window.fetch = window.__origFetchF01")
+
+    run_chrome_flow(tmp_path / 'chrome-v18-aba-stale-reads', flow, expected_network_statuses=(401, 409))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v18_initial_accounts_503_settings_retry_recovers_workspace_and_preserves_initialized_state_chrome(tmp_path):
+    """Regression for combination review Finding 02: initial /api/accounts 503 never causes fake loading in Settings, retry recovers workspace honoring URL account, and already-initialized Settings retry never resets user's account or URL."""
+    import asyncio
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        origin = await evaluate("location.origin")
+
+        # 1. Deep-link /?account=acct_secondary#settings, 1st /api/accounts 503 -> Retry 200 -> Back to working workspace
+        reg_a = await send('Page.addScriptToEvaluateOnNewDocument', {'source': """(() => {
+            window.__f02Reqs = [];
+            window.__f02FailCount = 1;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                window.__f02Reqs.push([m, s]);
+                if (s.endsWith('/api/accounts') && m === 'GET' && window.__f02FailCount > 0) {
+                    window.__f02FailCount -= 1;
+                    return new Response(JSON.stringify({ error: { code: 'UPSTREAM', message: 'busy' } }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+        })()"""})
+        await send('Page.navigate', {'url': f'{origin}/?account=acct_secondary#settings'})
+        await send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': reg_a['identifier']})
+        await wait("document.body && document.body.dataset.page === 'workspace' && !document.getElementById('settings-view').hidden && !document.getElementById('settings-futu-notice').hidden")
+        await evaluate("document.getElementById('settings-futu-retry').click()")
+        await wait("document.getElementById('settings-futu-notice').hidden && document.querySelectorAll('#settings-futu-list .settings-sync-row').length === 2")
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && document.querySelectorAll('#kpi-grid .kpi').length === 8")
+        pa = await evaluate("""({
+            acct: document.getElementById('investment-account').value,
+            opts: [...document.getElementById('investment-account').options].map(o => o.value),
+            kpis: document.querySelectorAll('#kpi-grid .kpi').length,
+            bizHidden: document.getElementById('business-notice').hidden,
+            search: location.search,
+            nonGet: window.__f02Reqs.filter(r => r[0] !== 'GET'),
+        })""")
+        assert pa['acct'] == 'acct_secondary' and len(pa['opts']) == 2 and pa['kpis'] == 8 and pa['bizHidden'] is True and 'account=acct_secondary' in pa['search'] and pa['nonGet'] == [], pa
+
+        # 2. Initial #overview 503 -> open Settings -> shows error & retry (NOT fake '正在读取…') -> Retry 200 -> Back works
+        reg_b = await send('Page.addScriptToEvaluateOnNewDocument', {'source': """(() => {
+            window.__f02BReqs = [];
+            window.__f02BFailCount = 1;
+            const origFetch = window.fetch.bind(window);
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                window.__f02BReqs.push([m, s]);
+                if (s.endsWith('/api/accounts') && m === 'GET' && window.__f02BFailCount > 0) {
+                    window.__f02BFailCount -= 1;
+                    return new Response(JSON.stringify({ error: { code: 'UPSTREAM', message: 'busy' } }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+        })()"""})
+        await send('Page.navigate', {'url': f'{origin}/?f02b=1#overview'})
+        await send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': reg_b['identifier']})
+        await wait("document.body && document.body.dataset.page === 'workspace' && !document.getElementById('business-notice').hidden")
+        await evaluate("document.getElementById('account-menu-btn').click()")
+        await wait("!document.getElementById('account-menu').hidden")
+        await evaluate("document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden")
+        await asyncio.sleep(0.2)
+        pb_err = await evaluate("""({
+            noticeHidden: document.getElementById('settings-futu-notice').hidden,
+            retryDisabled: document.getElementById('settings-futu-retry').disabled,
+            listText: document.getElementById('settings-futu-list').textContent,
+            visibleText: document.getElementById('settings-visible-accounts').textContent,
+            acctFetches: window.__f02BReqs.filter(r => r[1].endsWith('/api/accounts')).length,
+        })""")
+        assert pb_err['noticeHidden'] is False and '正在读取' not in pb_err['listText'] and '正在读取' not in pb_err['visibleText'] and pb_err['retryDisabled'] is False and pb_err['acctFetches'] == 1, pb_err
+
+        await evaluate("document.getElementById('settings-futu-retry').click()")
+        await wait("document.getElementById('settings-futu-notice').hidden && document.querySelectorAll('#settings-futu-list .settings-sync-row').length === 2")
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && document.querySelectorAll('#kpi-grid .kpi').length === 8")
+        assert await evaluate("document.getElementById('investment-account').value === 'acct_primary' && document.getElementById('business-notice').hidden") is True
+
+        # 3. Already initialized -> switch to acct_secondary -> Settings 503 -> Retry 200 -> preserves selected account & URL without re-switching
+        await evaluate("(() => { const s = document.getElementById('investment-account'); s.value = 'acct_secondary'; s.dispatchEvent(new Event('change')); })()")
+        await wait("document.getElementById('investment-account').value === 'acct_secondary' && location.search.includes('account=acct_secondary') && document.querySelectorAll('#kpi-grid .kpi').length === 8")
+        await evaluate("window.__f02BOverviewBefore = window.__f02BReqs.filter(r => r[1].includes('/overview')).length; window.__f02BFailCount = 1; document.getElementById('account-menu-btn').click(); document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden && !document.getElementById('settings-futu-notice').hidden")
+        await evaluate("document.getElementById('settings-futu-retry').click()")
+        await wait("document.getElementById('settings-futu-notice').hidden")
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden")
+        await asyncio.sleep(0.2)
+        pc = await evaluate("""({
+            acct: document.getElementById('investment-account').value,
+            search: location.search,
+            extraOverview: window.__f02BReqs.filter(r => r[1].includes('/overview')).length - window.__f02BOverviewBefore,
+            nonGet: window.__f02BReqs.filter(r => r[0] !== 'GET'),
+        })""")
+        assert pc['acct'] == 'acct_secondary' and 'account=acct_secondary' in pc['search'] and pc['extraOverview'] == 0 and pc['nonGet'] == [], pc
+
+    run_chrome_flow(tmp_path / 'chrome-v18-initial-503-settings-recovery', flow, expected_network_statuses=(401, 503))

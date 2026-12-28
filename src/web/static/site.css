@@ -2733,23 +2733,6 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
       border-color: #C81E1E;
     }
   }
-  body[data-page="workspace"] .btn-danger-solid:disabled,
-  :root[data-theme="dark"] body[data-page="workspace"] .btn-danger-solid:disabled {
-    background: var(--surface-muted);
-    border-color: var(--border);
-    color: var(--muted);
-    box-shadow: none;
-    opacity: 1;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) body[data-page="workspace"] .btn-danger-solid:disabled {
-      background: var(--surface-muted);
-      border-color: var(--border);
-      color: var(--muted);
-      box-shadow: none;
-      opacity: 1;
-    }
-  }
   .mino-workspace .btn-primary:disabled,
   .mino-workspace .btn-secondary:disabled,
   .side-drawer .btn-primary:disabled,
@@ -4046,7 +4029,7 @@ tr.is-clickable-row .allocation-name::after {
   color: var(--text);
 }
 
-@media (max-width: 700px) {
+@media (max-width: 700px), (pointer: coarse) {
   .cash-stat-jump,
   .cf-fb-check,
   .cf-fb-toggle,
@@ -4069,6 +4052,9 @@ tr.is-clickable-row .allocation-name::after {
   .settings-inline-retry {
     min-width: 44px;
   }
+}
+
+@media (max-width: 700px) {
   .cf-external-reject {
     max-height: min(28vh, 148px);
     padding: 12px 14px 14px;
@@ -4124,30 +4110,5 @@ tr.is-clickable-row .allocation-name::after {
   #settings-logout-btn {
     width: 100%;
     justify-content: center;
-  }
-}
-
-@media (pointer: coarse) {
-  .cash-stat-jump,
-  .cf-fb-check,
-  .cf-fb-toggle,
-  .modal-retry-btn,
-  .cf-external-reject-action,
-  .cash-stale-refresh,
-  .notice-inline-link,
-  .settings-inline-retry,
-  #settings-back-btn,
-  #settings-change-pw-btn,
-  #settings-logout-btn,
-  #settings-theme-group button {
-    min-height: 44px;
-  }
-  .notice-inline-link {
-    min-width: 44px;
-    margin-block: -10px;
-    margin-right: -6px;
-  }
-  .settings-inline-retry {
-    min-width: 44px;
   }
 }
