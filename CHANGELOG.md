@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.50 - 2026-12-28
+
+- Batch OpenD trading calendar requests, isolate each operation’s calendar lookup, and show the upstream cause when a lookup fails (#192).
+- Show cash-flow balance changes, deletion consequences, and processing receipts separately from refresh errors. Keep drafts and receipts isolated across accounts (#194).
+- Add read-only Web settings for the current user, visible accounts, and Futu sync status (#194).
+
 ## 0.2.49 - 2026-12-27
 
 - Fix `mino cash balance` MMF transit reading and clarify README pending cash-flow semantics (#184).
