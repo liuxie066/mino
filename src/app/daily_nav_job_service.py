@@ -5,7 +5,10 @@ from datetime import date, datetime
 from typing import Any, Callable, Dict, Optional
 
 from src.app.account_service import AccountService, normalize_accounts
-from src.app.business_calendar_service import BusinessCalendarService
+from src.app.business_calendar_service import (
+    BusinessCalendarService,
+    fork_operation_calendar,
+)
 from src.app.nav_account_scope import nav_accounts, resolve_nav_accounts
 from src.app.nav_finality import NavWriteContext, evaluate_nav_finality
 from src.app.run_quote_pool import RunQuotePool
@@ -83,7 +86,12 @@ class DailyNavJobService:
             reporting_service=self.portfolio.reporting_service,
         )
 
-    def _account_runner(self, account: str) -> Any:
+    def _account_runner(
+        self,
+        account: str,
+        *,
+        calendar: Optional[BusinessCalendarService] = None,
+    ) -> Any:
         if self.account_runner_factory is not None:
             return self.account_runner_factory(account)
 
@@ -96,7 +104,7 @@ class DailyNavJobService:
             read_service=self._read_service(account),
             holdings_preflight=self._holdings_preflight(),
             valuation_evidence_store=self._valuation_evidence_store_instance,
-            calendar=self.calendar,
+            calendar=calendar if calendar is not None else self.calendar,
             option_close_now_utc=self.option_close_now_utc,
             option_close_fetcher=self.option_close_fetcher,
         )
@@ -258,6 +266,7 @@ class DailyNavJobService:
         resolved_run_id: str,
         run_quote_pool: RunQuotePool,
         valuation_ref: Optional[str],
+        job_calendar: Any = None,
     ) -> Dict[str, Any]:
         stage = "account_nav"
         try:
@@ -273,7 +282,10 @@ class DailyNavJobService:
                 nav_date=resolved_nav_date,
                 run_id=item_run_id,
             )
-            result = self._account_runner(target_account).run(
+            result = self._account_runner(
+                target_account,
+                calendar=job_calendar,
+            ).run(
                 nav_date=resolved_nav_date,
                 price_timeout=price_timeout,
                 dry_run=dry_run,
@@ -376,13 +388,61 @@ class DailyNavJobService:
         from src.run_id import new_run_id
 
         resolve_nav_accounts(accounts, account=account)
+        job_calendar = fork_operation_calendar(self.calendar)
         resolved_nav_date = (
             _coerce_date(nav_date)
             if nav_date is not None and str(nav_date) != "auto"
-            else self.calendar.default_nav_date(run_date=run_date)
+            else job_calendar.default_nav_date(run_date=run_date)
         )
         resolved_run_id = run_id or new_run_id("daily-nav-job", account or "multi")
-        calendar_info = self.calendar.explain(resolved_nav_date)
+        try:
+            return self._run_with_resolved_date(
+                resolved_nav_date=resolved_nav_date,
+                resolved_run_id=resolved_run_id,
+                job_calendar=job_calendar,
+                nav_date=nav_date,
+                accounts=accounts,
+                account=account,
+                price_timeout=price_timeout,
+                dry_run=dry_run,
+                confirm=confirm,
+                overwrite_existing=overwrite_existing,
+                use_bulk_persist=use_bulk_persist,
+                sync_futu_cash_mmf=sync_futu_cash_mmf,
+                sync_futu_dry_run=sync_futu_dry_run,
+                force_non_business_day=force_non_business_day,
+                include_disabled_accounts=include_disabled_accounts,
+                valuation_ref=valuation_ref,
+            )
+        except Exception as exc:
+            if not hasattr(exc, "resolved_nav_date"):
+                try:
+                    setattr(exc, "resolved_nav_date", resolved_nav_date)
+                except (AttributeError, TypeError):
+                    pass
+            raise
+
+    def _run_with_resolved_date(
+        self,
+        *,
+        resolved_nav_date: date,
+        resolved_run_id: str,
+        job_calendar: Any,
+        nav_date: Optional[Any],
+        accounts: Any,
+        account: Optional[str],
+        price_timeout: int,
+        dry_run: bool,
+        confirm: bool,
+        overwrite_existing: bool,
+        use_bulk_persist: bool,
+        sync_futu_cash_mmf: bool,
+        sync_futu_dry_run: Optional[bool],
+        force_non_business_day: bool,
+        include_disabled_accounts: bool,
+        valuation_ref: Optional[str],
+    ) -> Dict[str, Any]:
+        calendar_info = job_calendar.explain(resolved_nav_date)
 
         if valuation_ref is not None:
             replay_accounts = normalize_accounts(account)
@@ -564,6 +624,7 @@ class DailyNavJobService:
                         resolved_run_id=resolved_run_id,
                         run_quote_pool=run_quote_pool,
                         valuation_ref=valuation_ref,
+                        job_calendar=job_calendar,
                     )
 
         items = [items_by_account[target_account] for target_account in target_accounts]

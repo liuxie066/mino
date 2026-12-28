@@ -6,7 +6,8 @@ import inspect
 import socket
 import uuid
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Callable, Dict, Optional
@@ -47,7 +48,10 @@ from src.models import (
 from src.process_lock import account_lock_key, host_quiesce_shared, process_lock
 from src.time_utils import TZ_SHANGHAI, bj_now_naive, bj_today
 
-from .business_calendar_service import BusinessCalendarService
+from .business_calendar_service import (
+    BusinessCalendarService,
+    fork_operation_calendar,
+)
 from .cash_flow_effect_store import (
     HASH_CONTRACT_VERSION,
     TERMINAL_STATES,
@@ -67,6 +71,14 @@ from .nav_finality import evaluate_nav_finality
 
 
 MONEY_QUANT = Decimal("0.01")
+_OPERATION_CALENDAR: ContextVar[Any] = ContextVar(
+    "cash_flow_effect_operation_calendar",
+    default=None,
+)
+_SCAN_PREV_BUSINESS_DAYS: ContextVar[Any] = ContextVar(
+    "cash_flow_effect_scan_prev_business_days",
+    default=None,
+)
 CASH_ASSETS = {
     "CNY": CASH_ASSET_ID,
     "USD": USD_CASH_ASSET_ID,
@@ -450,10 +462,39 @@ class CashFlowEffectService:
         self._nav_history_cache[account] = result
         return result
 
+    @contextmanager
+    def _operation_calendar_scope(self, *, calendar: Any = None):
+        op_calendar = (
+            calendar
+            if calendar is not None
+            else fork_operation_calendar(self.calendar)
+        )
+        token = _OPERATION_CALENDAR.set((self, op_calendar))
+        try:
+            yield op_calendar
+        finally:
+            _OPERATION_CALENDAR.reset(token)
+
+    def _active_operation_calendar(self) -> Any:
+        bound = _OPERATION_CALENDAR.get()
+        if bound is not None and bound[0] is self:
+            return bound[1]
+        return fork_operation_calendar(self.calendar)
+
     def _previous_nav_is_final(self, account: str, flow_date: date) -> bool:
         if not self._has_nav_history(account):
             return True
-        previous_day = self.calendar.previous_business_day(before=flow_date)
+        scan_prev = _SCAN_PREV_BUSINESS_DAYS.get()
+        if (
+            scan_prev is not None
+            and scan_prev[0] is self
+            and flow_date in scan_prev[1]
+        ):
+            previous_day = scan_prev[1][flow_date]
+        else:
+            previous_day = self._active_operation_calendar().previous_business_day(
+                before=flow_date
+            )
         getter = getattr(self.storage, "get_nav_on_date", None)
         if not callable(getter):
             return False
@@ -557,10 +598,14 @@ class CashFlowEffectService:
         account: Optional[str] = None,
         enqueue_receipts: bool = False,
         cash_flow_dataset: Any = None,
+        calendar: Any = None,
     ) -> Dict[str, Any]:
         """Complete Feishu scan; partial reads never become successful runs."""
         scope = _encode_scan_scope(account)
-        with process_lock("cash-flow-effects:scanner"):
+        with (
+            process_lock("cash-flow-effects:scanner"),
+            self._operation_calendar_scope(calendar=calendar),
+        ):
             self._nav_history_cache.clear()
             previous_scan = self.store.latest_scan(scope=scope)
             try:
@@ -642,6 +687,67 @@ class CashFlowEffectService:
                         )
                 raise
 
+    def _prefetch_scan_calendar_dates(
+        self,
+        flows: list[CashFlow],
+        *,
+        account: Optional[str],
+        cutover: date,
+    ) -> dict[date, date]:
+        """Warm the current operation calendar from latest to earliest flow date.
+
+        Batch windows extend backward (`[day - 35d, day]`), so ascending scans over
+        historical apply flows would repeatedly miss the right window edge unless
+        populated newest-first before running the original loop order. Returns a
+        scan-local ``flow_date -> previous_business_day`` map for resolved dates so
+        the main loop does not re-hit uncached malformed/unavailable markets.
+        """
+        if getattr(self._previous_nav_is_final, "__func__", None) is not (
+            CashFlowEffectService._previous_nav_is_final
+        ):
+            return {}
+        today = bj_today()
+        pending_flow_dates: set[date] = set()
+        for flow in flows:
+            raw_source = self._raw_source(flow)
+            record_id = self._flow_record_id(flow)
+            latest = self.store.get_latest_for_record(record_id)
+            if (
+                account
+                and raw_source.get("account") != account
+                and (latest or {}).get("account") != account
+            ):
+                continue
+            try:
+                source = self.source_from_cash_flow(flow)
+            except Exception:
+                continue
+            flow_date = date.fromisoformat(source["flow_date"])
+            if flow_date < cutover or flow_date > today:
+                continue
+            source_hash = sha256_json({
+                "contract": HASH_CONTRACT_VERSION,
+                "source": source,
+            })
+            if (
+                latest
+                and latest["state"] in {"applied", "record_only"}
+                and latest["source_hash"] == source_hash
+            ):
+                continue
+            if self._has_nav_history(source["account"]):
+                pending_flow_dates.add(flow_date)
+
+        if not pending_flow_dates:
+            return {}
+        active_calendar = self._active_operation_calendar()
+        resolved_prev_days: dict[date, date] = {}
+        for flow_date in sorted(pending_flow_dates, reverse=True):
+            resolved_prev_days[flow_date] = active_calendar.previous_business_day(
+                before=flow_date
+            )
+        return resolved_prev_days
+
     def _commit_scan(
         self,
         *,
@@ -654,6 +760,34 @@ class CashFlowEffectService:
         cutover = self.store.assert_cutover(
             config.get("cash_flow.effects.cutover_date")
         )
+        prefetched_prev_days = self._prefetch_scan_calendar_dates(
+            flows,
+            account=account,
+            cutover=cutover,
+        )
+        prev_days_token = _SCAN_PREV_BUSINESS_DAYS.set((self, prefetched_prev_days))
+        try:
+            return self._commit_scan_with_prefetched_days(
+                flows=flows,
+                holdings=holdings,
+                account=account,
+                scan_run_id=scan_run_id,
+                enqueue_receipts=enqueue_receipts,
+                cutover=cutover,
+            )
+        finally:
+            _SCAN_PREV_BUSINESS_DAYS.reset(prev_days_token)
+
+    def _commit_scan_with_prefetched_days(
+        self,
+        *,
+        flows: list[CashFlow],
+        holdings: list[Holding],
+        account: Optional[str],
+        scan_run_id: str,
+        enqueue_receipts: bool,
+        cutover: date,
+    ) -> Dict[str, Any]:
         added = changed = deleted = blocked = 0
         seen_records: set[str] = set()
         changed_effect_ids: list[str] = []
@@ -2740,7 +2874,8 @@ class CashFlowEffectService:
         )
         if not latest or latest["effect_id"] != effect_id:
             raise ValueError("only the latest effect version can be previewed")
-        _, _, _, correction_id = self._current_cash_flow_source(effect)
+        with self._operation_calendar_scope():
+            _, _, _, correction_id = self._current_cash_flow_source(effect)
         if correction_id:
             raise ValueError(
                 "cash_flow source changed; use latest correction effect: "
@@ -2884,6 +3019,7 @@ class CashFlowEffectService:
                 lock_stack.enter_context(
                     process_lock(f"cash-flow-effect:{effect_id}", data_dir=q_dir)
                 )
+                lock_stack.enter_context(self._operation_calendar_scope())
                 return self._confirm_under_locks(
                     effect_id=effect_id,
                     preview_hash=preview_hash,
@@ -4980,6 +5116,7 @@ class CashFlowEffectService:
         account: str,
         nav_date: date,
         cash_flow_dataset: Any = None,
+        calendar: Any = None,
     ) -> Dict[str, Any]:
         if cash_flow_dataset is not None:
             if cash_flow_dataset.account != account:
@@ -4990,6 +5127,7 @@ class CashFlowEffectService:
             account=account,
             enqueue_receipts=False,
             cash_flow_dataset=cash_flow_dataset,
+            calendar=calendar,
         )
         blockers = self._blockers_for_account(
             account=account,

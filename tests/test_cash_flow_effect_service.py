@@ -1808,3 +1808,394 @@ def test_r3_invalid_effect_decimal_preserves_nav_blocker_fallback(tmp_path, monk
         'account': effect['account'], 'broker': effect.get('broker'), 'currency': effect.get('currency'),
         'signed_amount': amount, 'flow_date': effect.get('flow_date'),
     }]
+
+
+def test_cash_flow_effect_service_refreshes_batch_calendar_across_scans_and_confirmations(
+    tmp_path,
+    monkeypatch,
+):
+    import sys
+
+    state = {
+        "open_dates": {"2026-09-24"},
+        "scan_calls": 0,
+    }
+
+    class FakeContext:
+        def request_trading_days(self, *, market, start, end):
+            state["scan_calls"] += 1
+            if market == "CN":
+                rows = [
+                    {"time": d, "trade_date_type": "WHOLE"}
+                    for d in sorted(state["open_dates"])
+                    if start <= d <= end
+                ]
+                return (0, rows)
+            return (0, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: FakeContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    storage = FakeStorage(
+        flows=[
+            _flow(record_id="cf_1", flow_date=date(2026, 9, 25), amount=100.0),
+            _flow(record_id="cf_2", flow_date=date(2026, 9, 25), amount=50.0),
+        ],
+        holdings=[_cash()],
+        navs=[SimpleNamespace(
+            account="lx",
+            nav_date=date(2026, 9, 24),
+            details={"finality": NavWriteContext(
+                status="final",
+                writer="daily-nav-job",
+                write_reason="canonical_daily_nav_job",
+                nav_date=date(2026, 9, 24),
+            ).to_details()},
+        )],
+    )
+    calendar = BusinessCalendarService.from_config()
+    service = _service(tmp_path, monkeypatch, storage, calendar=calendar)
+    service.initialize_fingerprints()
+
+    # Scan #1: two flows share a single 3-call batch window
+    state["scan_calls"] = 0
+    service.scan(account="lx")
+    assert state["scan_calls"] == 3
+    effect = service.store.get_latest_for_record("cf_1")
+    assert effect["state"] == "pending"
+    preview = service.preview(effect["effect_id"], external_action="apply_delta")
+
+    # Mutate upstream calendar so 2026-09-24 is closed and 2026-09-23 is open (no NAV on 2026-09-23)
+    state["open_dates"] = {"2026-09-23"}
+    state["scan_calls"] = 0
+    # Confirm MUST NOT reuse stale cache from scan #1
+    with pytest.raises(ValueError, match="preceding final NAV"):
+        service.confirm(
+            effect["effect_id"],
+            preview_hash=preview["preview_hash"],
+            external_action="apply_delta",
+            confirm=True,
+        )
+    assert state["scan_calls"] == 3
+
+    # Scan #2 on the same long-lived service MUST also fetch fresh calendar evidence
+    state["scan_calls"] = 0
+    service.scan(account="lx")
+    assert state["scan_calls"] == 3
+
+    # Restore 2026-09-24 open -> confirm fetches fresh calendar and succeeds
+    state["open_dates"] = {"2026-09-24"}
+    state["scan_calls"] = 0
+    assert service.confirm(
+        effect["effect_id"],
+        preview_hash=preview["preview_hash"],
+        external_action="apply_delta",
+        confirm=True,
+    )["success"] is True
+    assert state["scan_calls"] == 3
+
+
+def test_cash_flow_effect_service_concurrent_scan_and_preview_do_not_bleed_calendar(
+    tmp_path,
+    monkeypatch,
+):
+    import threading
+
+    storage = FakeStorage(
+        flows=[_flow(record_id="cf_1", flow_date=date(2026, 12, 26), amount=100.0)],
+        holdings=[_cash()],
+        navs=[SimpleNamespace(
+            account="lx",
+            nav_date=date(2026, 12, 25),
+            details={"finality": NavWriteContext(
+                status="final",
+                writer="daily-nav-job",
+                write_reason="canonical_daily_nav_job",
+                nav_date=date(2026, 12, 25),
+            ).to_details()},
+        )],
+    )
+    # Default service calendar: 2026-12-25 is CLOSED, 2026-12-24 is OPEN
+    default_cal = BusinessCalendarService(
+        market_days=lambda day: (
+            {"CN": True, "HK": False, "US": False}
+            if day == date(2026, 12, 24)
+            else {"CN": False, "HK": False, "US": False}
+        )
+    )
+    # Job-injected calendar for scan: 2026-12-25 is OPEN
+    scan_open_25_cal = BusinessCalendarService(
+        market_days=lambda day: {"CN": day == date(2026, 12, 25), "HK": False, "US": False}
+    )
+
+    service = _service(tmp_path, monkeypatch, storage, calendar=default_cal)
+    service.initialize_fingerprints()
+    service.scan(account="lx", calendar=scan_open_25_cal)
+    effect = service.store.get_latest_for_record("cf_1")
+    assert effect["state"] == "pending"
+
+    # Modify flow source so preview()'s _current_cash_flow_source() computes _initial_state()
+    storage.flows[0] = _flow(record_id="cf_1", flow_date=date(2026, 12, 26), amount=200.0)
+
+    scan_entered = threading.Event()
+    release_scan = threading.Event()
+    orig_get_cash = storage.get_cash_holdings_fresh
+
+    def slow_get_cash(*args, **kwargs):
+        # Runs inside scan()'s _operation_calendar_scope before the SQLite write transaction starts
+        scan_entered.set()
+        release_scan.wait(timeout=5)
+        return orig_get_cash(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "get_cash_holdings_fresh", slow_get_cash)
+
+    scan_errors = []
+
+    def run_scan():
+        try:
+            service.scan(account="lx", calendar=scan_open_25_cal)
+        except Exception as exc:
+            scan_errors.append(exc)
+
+    t = threading.Thread(target=run_scan)
+    t.start()
+    try:
+        assert scan_entered.wait(timeout=5)
+        # Concurrent preview() MUST use its own forked default_cal (where 2026-12-25 is closed ->
+        # previous business day is 2026-12-24 which has no NAV -> correction created as 'scheduled'),
+        # NOT bleed Thread A's injected scan_open_25_cal!
+        with pytest.raises(ValueError, match="cash_flow source changed"):
+            service.preview(effect["effect_id"], external_action="apply_delta")
+        correction = service.store.get_latest_for_record("cf_1")
+        assert correction["effect_id"] != effect["effect_id"]
+        assert correction["state"] == "scheduled"
+    finally:
+        release_scan.set()
+        t.join(timeout=5)
+    assert scan_errors == []
+
+
+def test_commit_scan_ascending_historical_apply_flows_prefetches_newest_first(
+    tmp_path,
+    monkeypatch,
+):
+    import sys
+    from datetime import timedelta
+
+    from src import config
+
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            "2026-09-01" if key == "cash_flow.effects.cutover_date" else default
+        ),
+    )
+
+    calls = []
+
+    class FakeContext:
+        def request_trading_days(self, *, market, start, end):
+            calls.append((market, start, end))
+            if market == "CN":
+                # All weekdays in window are open
+                cur = date.fromisoformat(start)
+                end_d = date.fromisoformat(end)
+                rows = []
+                while cur <= end_d:
+                    if cur.weekday() < 5:
+                        rows.append({"time": cur.isoformat(), "trade_date_type": "WHOLE"})
+                    cur += timedelta(days=1)
+                return (0, rows)
+            return (0, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: FakeContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    # 11 ascending apply flows whose preceding business days span 2026-10-05 .. 2026-10-19
+    flow_dates = [
+        date(2026, 10, 6), date(2026, 10, 7), date(2026, 10, 8), date(2026, 10, 9),
+        date(2026, 10, 12), date(2026, 10, 13), date(2026, 10, 14), date(2026, 10, 15),
+        date(2026, 10, 16), date(2026, 10, 19), date(2026, 10, 20),
+    ]
+    flows = [
+        _flow(record_id=f"cf_{idx}", flow_date=d, amount=10.0 + idx)
+        for idx, d in enumerate(flow_dates, start=1)
+    ]
+    storage = FakeStorage(
+        flows=flows,
+        holdings=[_cash()],
+        navs=[SimpleNamespace(
+            account="lx",
+            nav_date=date(2026, 9, 30),
+            details={"finality": NavWriteContext(
+                status="final",
+                writer="daily-nav-job",
+                write_reason="canonical_daily_nav_job",
+                nav_date=date(2026, 9, 30),
+            ).to_details()},
+        )],
+    )
+    job_calendar = BusinessCalendarService.from_config()
+    # Job already queried 2026-12-25 (3 calls)
+    assert job_calendar.is_business_day("2026-12-25") is True
+    assert len(calls) == 3
+
+    service = _service(tmp_path, monkeypatch, storage, calendar=job_calendar)
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            "2026-09-01" if key == "cash_flow.effects.cutover_date" else default
+        ),
+    )
+    service.store.db_path.unlink(missing_ok=True)
+    service.store = CashFlowEffectStore.initialize(
+        cutover_date="2026-09-01",
+        db_path=tmp_path / "effects_prefetch.sqlite3",
+    )
+    service.initialize_fingerprints()
+    result = service.scan(account="lx", calendar=job_calendar)
+
+    # Descending prefetch fetches ONE backward window [2026-09-14, 2026-10-19] (3 calls): total 6, not 36!
+    assert len(calls) == 6
+    assert result["added"] == 11
+    for idx in range(1, 12):
+        assert service.store.get_latest_for_record(f"cf_{idx}") is not None
+
+
+def test_commit_scan_reuses_prefetched_prev_days_without_rehitting_malformed_hk_market(
+    tmp_path,
+    monkeypatch,
+):
+    import sys
+    from datetime import timedelta
+
+    from src import config
+
+    calls = []
+    state = {"confirm_mode": False}
+
+    class MalformedHkRateLimitedAfter30Context:
+        def request_trading_days(self, *, market, start, end):
+            calls.append((market, start, end))
+            if not state["confirm_mode"] and len(calls) > 30:
+                return (-1, "频率太高，请求失败，每30秒最多30次")
+            if market == "CN":
+                cur = date.fromisoformat(start)
+                end_d = date.fromisoformat(end)
+                rows = []
+                while cur <= end_d:
+                    if cur.weekday() < 5:
+                        rows.append({"time": cur.isoformat(), "trade_date_type": "WHOLE"})
+                    cur += timedelta(days=1)
+                return (0, rows)
+            if market == "HK" and end >= "2026-10-01":
+                # HK continuously returns unhashable malformed trade_date_type=[] in October window
+                return (0, [{"time": end, "trade_date_type": []}])
+            return (0, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: MalformedHkRateLimitedAfter30Context(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    # Account 1 (lx): 15 descending apply flows across 2026-10-05..2026-10-23 (all 15 weekdays)
+    oct_weekdays_desc = [
+        date(2026, 10, d)
+        for d in range(23, 4, -1)
+        if date(2026, 10, d).weekday() < 5
+    ]
+    assert len(oct_weekdays_desc) == 15
+    lx_flows = [
+        _flow(record_id=f"lx_cf_{idx}", account="lx", flow_date=d, amount=10.0 + idx)
+        for idx, d in enumerate(oct_weekdays_desc, start=1)
+    ]
+    sy_flows = [
+        _flow(record_id="sy_cf_1", account="sy", flow_date=date(2026, 9, 10), amount=50.0),
+    ]
+    storage = FakeStorage(
+        flows=lx_flows + sy_flows,
+        holdings=[_cash(account="lx"), _cash(account="sy")],
+        navs=[
+            SimpleNamespace(
+                account="lx",
+                nav_date=date(2026, 10, 22),
+                details={"finality": NavWriteContext(
+                    status="final",
+                    writer="daily-nav-job",
+                    write_reason="canonical_daily_nav_job",
+                    nav_date=date(2026, 10, 22),
+                ).to_details()},
+            ),
+            SimpleNamespace(
+                account="sy",
+                nav_date=date(2026, 9, 9),
+                details={"finality": NavWriteContext(
+                    status="final",
+                    writer="daily-nav-job",
+                    write_reason="canonical_daily_nav_job",
+                    nav_date=date(2026, 9, 9),
+                ).to_details()},
+            ),
+        ],
+    )
+
+    job_calendar = BusinessCalendarService.from_config()
+    service = _service(tmp_path, monkeypatch, storage, calendar=job_calendar)
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            "2026-09-01" if key == "cash_flow.effects.cutover_date" else default
+        ),
+    )
+    service.store.db_path.unlink(missing_ok=True)
+    service.store = CashFlowEffectStore.initialize(
+        cutover_date="2026-09-01",
+        db_path=tmp_path / "effects_malformed_hk.sqlite3",
+    )
+    service.initialize_fingerprints()
+
+    # Scan account 1 (15 descending flows) then account 2 (9/10) on the same job calendar
+    res_lx = service.scan(account="lx", calendar=job_calendar)
+    res_sy = service.scan(account="sy", calendar=job_calendar)
+
+    assert res_lx["added"] == 15
+    assert res_sy["added"] == 1
+    # Prefetch results are reused inside scan (17 calls for lx + 3 for sy = 20 < 30; never hits 31st-call rate limit)
+    assert len(calls) == 20
+    assert len(calls) < 30
+    # Malformed HK responses in October MUST NOT be written to trusted cache
+    assert not any(d.month == 10 for d in job_calendar._market_cache["HK"])
+
+    # Confirm MUST NOT reuse scan-local prev_days; it queries fresh calendar evidence
+    effect = service.store.get_latest_for_record("lx_cf_1")
+    assert effect["state"] == "pending"
+    preview = service.preview(effect["effect_id"], external_action="apply_delta")
+    state["confirm_mode"] = True
+    calls_before_confirm = len(calls)
+    confirm_res = service.confirm(
+        effect["effect_id"],
+        preview_hash=preview["preview_hash"],
+        external_action="apply_delta",
+        confirm=True,
+    )
+    assert confirm_res["success"] is True
+    assert len(calls) > calls_before_confirm

@@ -621,3 +621,46 @@ def test_cash_base_for_another_account_is_rejected_before_write(tmp_path):
     with pytest.raises(ValueError, match='base identity'):
         CashService(sync.storage).sync_futu_cash(account='sy', target=236, dry_run=False, base=base)
     assert transport.writes == 0
+
+
+def test_require_nav_capture_reuses_injected_calendar_without_from_config(tmp_path, monkeypatch):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from src.app.business_calendar_service import BusinessCalendarService
+    from src.app.futu_sync_evidence import futu_holdings_digest
+
+    nav_date = date(2026, 12, 25)
+    run_date = date(2026, 12, 28)
+    monkeypatch.setattr("src.app.futu_sync_evidence.bj_today", lambda: run_date)
+
+    def _forbid_from_config(cls):
+        raise AssertionError("require_nav_capture must reuse injected calendar instead of from_config()")
+
+    monkeypatch.setattr(BusinessCalendarService, "from_config", classmethod(_forbid_from_config))
+    calendar_calls = []
+    shared_calendar = SimpleNamespace(
+        default_nav_date=lambda *, run_date: (calendar_calls.append(run_date) or nav_date)
+    )
+    store = FutuSyncEvidenceStore(tmp_path)
+    holdings = _Storage().get_holdings_fresh(account="lx")
+    sync = {
+        "source_snapshot_id": "shared-cal",
+        "reconciliation": {"datasets": {
+            "pm.pending_asset": {"status": "trusted"},
+            "pm.total_assets": {"status": "trusted"},
+        }},
+        "success": True,
+        "holdings_digest": futu_holdings_digest(holdings),
+        "holdings_digest_version": "pm.futu_holdings_digest.v3",
+        "cash_write": {
+            "observed_at_utc": "2026-12-28T00:15:01+00:00",
+            "cash_read_started_at": "2026-12-28T00:15:00+00:00",
+            "status": "verified",
+            "snapshot_id": "shared-cal",
+        },
+    }
+    store.save("lx", "first", sync)
+
+    assert store.require_nav_capture("lx", nav_date, holdings, calendar=shared_calendar) == sync["cash_write"]
+    assert calendar_calls == [run_date]

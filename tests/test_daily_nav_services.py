@@ -200,7 +200,7 @@ def test_nav_calendar_reads_futu_market_days_and_closes_context(monkeypatch):
             calls.append((market, start, end))
             return (-1, "unavailable") if market == "CN" else (
                 0,
-                [{"time": start, "trade_date_type": "WHOLE"}] if market == "HK" else [],
+                [{"time": end, "trade_date_type": "WHOLE"}] if market == "HK" else [],
             )
 
         def close(self):
@@ -214,27 +214,43 @@ def test_nav_calendar_reads_futu_market_days_and_closes_context(monkeypatch):
     monkeypatch.setitem(sys.modules, "futu", fake_sdk)
     calendar = BusinessCalendarService.from_config()
 
-    assert calendar.explain("2026-09-25")["markets"] == {
+    explanation = calendar.explain("2026-09-25")
+    assert explanation["markets"] == {
         "CN": None,
         "HK": True,
         "US": False,
     }
+    assert explanation["market_errors"] == {"CN": "opend_request_failed"}
+    # HK and US are cached for the window; CN was unavailable (uncached) so only CN is retried.
     assert calendar.is_business_day("2026-09-25") is True
-    assert len(calls) == 8  # fresh evidence on each check, including context close
+    assert calls == [
+        ("CN", "2026-08-21", "2026-09-25"),
+        ("HK", "2026-08-21", "2026-09-25"),
+        ("US", "2026-08-21", "2026-09-25"),
+        "closed",
+        ("CN", "2026-08-21", "2026-09-25"),
+        "closed",
+    ]
 
 
 @pytest.mark.parametrize(
-    "bad_row",
+    "bad_rows,expected_reason",
     [
-        {"time": "2026-09-24", "trade_date_type": "WHOLE"},
-        {"time": "2026-09-25"},
-        {"time": "2026-09-25", "trade_date_type": "UNKNOWN"},
+        ([{"time": "2026-09-26", "trade_date_type": "WHOLE"}], "opend_out_of_window_date"),
+        ([{"time": "2026-08-20", "trade_date_type": "WHOLE"}], "opend_out_of_window_date"),
+        ([{"time": "2026-09-25"}], "opend_malformed_response"),
+        ([{"time": "2026-09-25", "trade_date_type": "UNKNOWN"}], "opend_malformed_response"),
+        ([{"time": "2026-09-25", "trade_date_type": []}], "opend_malformed_response"),
+        ([{"time": "2026-09-25", "trade_date_type": {}}], "opend_malformed_response"),
+        (["not-a-dict"], "opend_malformed_response"),
+        ({"time": "2026-09-25", "trade_date_type": "WHOLE"}, "opend_malformed_response"),
+        ([{"time": "2026-09-31", "trade_date_type": "WHOLE"}], "opend_malformed_response"),
     ],
 )
-def test_nav_calendar_rejects_malformed_futu_days(monkeypatch, bad_row):
+def test_nav_calendar_rejects_malformed_futu_days(monkeypatch, bad_rows, expected_reason):
     class FakeContext:
         def request_trading_days(self, *, market, start, end):
-            return (0, [bad_row] if market == "HK" else [])
+            return (0, bad_rows if market == "HK" else [])
 
         def close(self):
             pass
@@ -245,8 +261,621 @@ def test_nav_calendar_rejects_malformed_futu_days(monkeypatch, bad_row):
         RET_OK=0,
     ))
 
-    with pytest.raises(RuntimeError, match="trading calendar unavailable"):
+    with pytest.raises(RuntimeError, match="trading calendar unavailable") as exc_info:
         BusinessCalendarService.from_config().is_business_day("2026-09-25")
+    assert f"HK:{expected_reason}" in str(exc_info.value)
+
+
+def test_nav_calendar_batch_window_half_days_closed_weekend_and_beyond_window(monkeypatch):
+    calls = []
+    # Open days across two windows: 2026-12-25 (CN WHOLE), 2026-12-24 (HK MORNING, US AFTERNOON),
+    # and 2026-11-10 (US WHOLE, beyond initial 35-day window [2026-11-20, 2026-12-25]).
+    schedule = {
+        "CN": [{"time": "2026-12-25", "trade_date_type": "WHOLE"}],
+        "HK": [{"time": "2026-12-24", "trade_date_type": "MORNING"}],
+        "US": [
+            {"time": "2026-12-24", "trade_date_type": "AFTERNOON"},
+            {"time": "2026-11-10", "trade_date_type": "WHOLE"},
+        ],
+    }
+
+    class FakeContext:
+        def request_trading_days(self, *, market, start, end):
+            calls.append((market, start, end))
+            rows = [r for r in schedule[market] if start <= r["time"] <= end]
+            return (0, rows)
+
+        def close(self):
+            calls.append("closed")
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: FakeContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+    calendar = BusinessCalendarService.from_config()
+
+    # Weekend never touches OpenD
+    assert calendar.explain("2026-12-26") == {
+        "business_day": False,
+        "reason": "weekend",
+        "date": "2026-12-26",
+    }
+    assert calls == []
+
+    # First weekday fetch populates [2026-11-20, 2026-12-25] in 1 connection / 3 calls
+    assert calendar.explain("2026-12-25")["markets"] == {"CN": True, "HK": False, "US": False}
+    assert calendar.explain("2026-12-24")["markets"] == {"CN": False, "HK": True, "US": True}
+    assert calendar.explain("2026-12-23") == {
+        "business_day": False,
+        "reason": "all_markets_closed",
+        "date": "2026-12-23",
+        "markets": {"CN": False, "HK": False, "US": False},
+    }
+    assert len([c for c in calls if isinstance(c, tuple)]) == 3
+
+    # Looking back beyond the 35-day window triggers an on-demand second window fetch
+    assert calendar.previous_business_day(before="2026-12-24") == date(2026, 11, 10)
+    assert len([c for c in calls if isinstance(c, tuple)]) == 6
+    assert calls.count("closed") == 2
+
+
+def test_nav_calendar_rate_limit_and_connect_errors_fail_closed_uncached_and_sanitized(monkeypatch):
+    state = {"mode": "rate_limit", "calls": 0}
+
+    class FakeContext:
+        def __init__(self, **_kwargs):
+            if state["mode"] == "connect_fail":
+                raise ConnectionError("failed to connect 10.2.3.4:11111 secret=topsecret")
+
+        def request_trading_days(self, *, market, start, end):
+            state["calls"] += 1
+            if state["mode"] == "rate_limit":
+                return (-1, "频率太高，请求失败，每30秒最多30次 token=secret123 10.0.0.1")
+            if state["mode"] == "malformed":
+                return (0, [{"time": "2026-12-25", "trade_date_type": "BAD"}])
+            return (0, [{"time": "2026-12-25", "trade_date_type": "WHOLE"}] if market == "CN" else [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=FakeContext,
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+    calendar = BusinessCalendarService.from_config()
+
+    # 1. Rate limit fails closed, exposes sanitized code only, does NOT write trusted cache,
+    #    and suppresses repeat hits on the same instance until clear_cache() or a new instance.
+    with pytest.raises(RuntimeError, match="trading calendar unavailable") as exc_rl:
+        calendar.is_business_day("2026-12-25")
+    assert "opend_rate_limited" in str(exc_rl.value)
+    assert "secret123" not in str(exc_rl.value)
+    assert "10.0.0.1" not in str(exc_rl.value)
+    calls_after_first_rl = state["calls"]
+    with pytest.raises(RuntimeError, match="opend_rate_limited"):
+        calendar.is_business_day("2026-12-25")
+    assert state["calls"] == calls_after_first_rl  # suppressed within same instance
+
+    # Explicit clear_cache() clears rate-limit suppression so retries proceed
+    calendar.clear_cache()
+
+    # 2. Connection error fails closed, exposes sanitized code only, does NOT cache
+    state["mode"] = "connect_fail"
+    with pytest.raises(RuntimeError, match="trading calendar unavailable") as exc_conn:
+        calendar.is_business_day("2026-12-25")
+    assert "opend_connection_failed" in str(exc_conn.value)
+    assert "topsecret" not in str(exc_conn.value)
+    assert "10.2.3.4" not in str(exc_conn.value)
+
+    # 3. Malformed response fails closed, does NOT cache
+    state["mode"] = "malformed"
+    with pytest.raises(RuntimeError, match="opend_malformed_response"):
+        calendar.is_business_day("2026-12-25")
+
+    # 4. Subsequent retry recovers once OpenD succeeds
+    state["mode"] = "ok"
+    assert calendar.is_business_day("2026-12-25") is True
+    assert calendar.explain("2026-12-25")["markets"] == {"CN": True, "HK": False, "US": False}
+
+
+def test_nav_calendar_close_exception_preserves_primary_rate_limit_and_never_leaks_secrets(
+    monkeypatch,
+):
+    from src.app.nav_history_receipt_service import NavHistoryReceiptService
+
+    mode = {"query": "rate_limit", "close_fail": True}
+
+    class LeakyCloseContext:
+        def request_trading_days(self, *, market, start, end):
+            if mode["query"] == "rate_limit":
+                return (-1, "频率太高，请求失败，每30秒最多30次 password=DUMMY 127.0.0.1")
+            return (0, [{"time": "2026-12-25", "trade_date_type": "WHOLE"}] if market == "CN" else [])
+
+        def close(self):
+            if mode["close_fail"]:
+                raise RuntimeError(
+                    "Traceback (most recent call last):\n"
+                    "RuntimeError: close failed password=DUMMY 127.0.0.1 13800138000"
+                )
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: LeakyCloseContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    # Case A: primary rate-limit cause preserved, close exception never overrides or leaks
+    cal_a = BusinessCalendarService.from_config()
+    with pytest.raises(RuntimeError, match="opend_rate_limited") as exc_a:
+        cal_a.is_business_day("2026-12-25")
+    msg_a = str(exc_a.value)
+    assert "opend_close_failed" not in msg_a
+    for secret in ("password=DUMMY", "127.0.0.1", "13800138000", "Traceback"):
+        assert secret not in msg_a
+    receipt_text = NavHistoryReceiptService.build_message({
+        "success": False,
+        "status": "failed",
+        "date": "unknown",
+        "items": [],
+        "error": msg_a,
+    })
+    for secret in ("password=DUMMY", "127.0.0.1", "13800138000", "Traceback"):
+        assert secret not in receipt_text
+
+    # Case B: only ctx.close() fails -> fail-closed with opend_close_failed, uncached, retryable
+    mode["query"] = "ok"
+    cal_b = BusinessCalendarService.from_config()
+    with pytest.raises(RuntimeError, match="opend_close_failed") as exc_b:
+        cal_b.is_business_day("2026-12-25")
+    for secret in ("password=DUMMY", "127.0.0.1", "13800138000", "Traceback"):
+        assert secret not in str(exc_b.value)
+
+    mode["close_fail"] = False
+    assert cal_b.is_business_day("2026-12-25") is True
+
+    # Case C: partial success (CN open, US closed) + HK rate-limited + ctx.close() fails
+    # MUST fail closed across ALL target markets with zero trusted cache written, preserving HK rate-limit.
+    class PartialRateLimitCloseFailContext:
+        def request_trading_days(self, *, market, start, end):
+            if market == "CN":
+                return (0, [{"time": "2026-12-25", "trade_date_type": "WHOLE"}])
+            if market == "HK":
+                return (-1, "频率太高，请求失败，每30秒最多30次 password=DUMMY 127.0.0.1")
+            return (0, [])
+
+        def close(self):
+            raise RuntimeError("close broken password=DUMMY 127.0.0.1")
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: PartialRateLimitCloseFailContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+    cal_c = BusinessCalendarService.from_config()
+    with pytest.raises(RuntimeError, match="trading calendar unavailable") as exc_c:
+        cal_c.is_business_day("2026-12-25")
+    msg_c = str(exc_c.value)
+    assert "CN:opend_close_failed" in msg_c
+    assert "HK:opend_rate_limited" in msg_c
+    assert "US:opend_close_failed" in msg_c
+    assert "password=DUMMY" not in msg_c
+    assert "127.0.0.1" not in msg_c
+    assert {m: len(cal_c._market_cache[m]) for m in cal_c.MARKETS} == {"CN": 0, "HK": 0, "US": 0}
+
+
+def test_nav_calendar_sdk_import_oserror_fails_closed_sanitized_without_retry(
+    monkeypatch, tmp_path, nav_scope_config
+):
+    import builtins
+
+    from src.app.nav_history_receipt_service import NavHistoryReceiptService
+    from src.app.operation_state_store import OperationStateStore
+    from src.service.application import PortfolioService
+
+    nav_scope_config(["lx"])
+    import_attempts = []
+    real_import = builtins.__import__
+
+    def broken_import(name, *args, **kwargs):
+        if name in {"futu", "moomoo"}:
+            import_attempts.append(name)
+            raise OSError("dlopen /private/secret/libfutu.so password=SECRET_TOKEN 10.9.8.7")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "futu", raising=False)
+    monkeypatch.delitem(sys.modules, "moomoo", raising=False)
+    monkeypatch.setattr(builtins, "__import__", broken_import)
+
+    svc = PortfolioService(
+        storage=object(),
+        portfolio=SimpleNamespace(reporting_service=object()),
+        default_account="lx",
+        operation_state_store=OperationStateStore(tmp_path / "ops.sqlite3"),
+    )
+    result = svc.daily_nav_job(
+        run_date=date(2026, 12, 28),
+        accounts=["lx"],
+        dry_run=True,
+        confirm=False,
+        run_id="run-sdk-oserror",
+    )
+    assert result["success"] is False
+    assert result["date"] == "unknown"
+    assert result["candidate_date"] == "2026-12-25"
+    assert "opend_sdk_unavailable" in result["error"]
+    assert import_attempts == ["futu"]
+    receipt = NavHistoryReceiptService.build_message(result)
+    for forbidden in ("SECRET_TOKEN", "/private/secret", "10.9.8.7", "dlopen"):
+        assert forbidden not in result["error"]
+        assert forbidden not in result["failure"]["message"]
+        assert forbidden not in receipt
+
+
+def test_daily_nav_job_downstream_failure_keeps_selected_date_without_requerying_calendar(
+    monkeypatch, tmp_path, nav_scope_config
+):
+    from src.app.operation_state_store import OperationStateStore
+    from src.service.application import PortfolioService
+
+    nav_scope_config(["lx"])
+    calls = []
+    state = {"open_25": True}
+
+    class FlippingContext:
+        def request_trading_days(self, *, market, start, end):
+            calls.append((market, start, end))
+            if market == "CN":
+                rows = [{"time": "2026-12-24", "trade_date_type": "WHOLE"}]
+                if state["open_25"]:
+                    rows.append({"time": "2026-12-25", "trade_date_type": "WHOLE"})
+                return (0, [r for r in rows if start <= r["time"] <= end])
+            return (0, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: FlippingContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    def _boom_resolve(self, *args, **kwargs):
+        # Simulate upstream flipping to 12/24 before outer exception handler runs
+        state["open_25"] = False
+        raise RuntimeError("account discovery failed")
+
+    monkeypatch.setattr(DailyNavJobService, "_resolve_accounts", _boom_resolve)
+
+    svc = PortfolioService(
+        storage=object(),
+        portfolio=SimpleNamespace(reporting_service=object()),
+        default_account="lx",
+        operation_state_store=OperationStateStore(tmp_path / "ops.sqlite3"),
+    )
+    result = svc.daily_nav_job(
+        run_date=date(2026, 12, 28),
+        accounts=["lx"],
+        dry_run=True,
+        confirm=False,
+        run_id="run-downstream-boom",
+    )
+    assert result["success"] is False
+    assert result["date"] == "2026-12-25"
+    assert len(calls) == 3
+
+
+def test_rate_limited_hk_market_not_rehit_during_multi_account_31d_us_lookback(monkeypatch):
+    from datetime import UTC, datetime
+
+    from src.app.nav_valuation_evidence_service import evaluate_option_market_session
+
+    calls = []
+    state = {"hk_limited": True}
+
+    class FakeContext:
+        def request_trading_days(self, *, market, start, end):
+            calls.append((market, start, end))
+            if market == "CN":
+                # CN open on 2026-12-25
+                return (0, [{"time": "2026-12-25", "trade_date_type": "WHOLE"}])
+            if market == "US":
+                # US closed for all 31 days in lookback window
+                return (0, [])
+            if state["hk_limited"]:
+                return (-1, "频率太高，请求失败，每30秒最多30次")
+            return (0, [{"time": "2026-12-24", "trade_date_type": "WHOLE"}])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: FakeContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+    calendar = BusinessCalendarService.from_config()
+
+    # Job resolves 2026-12-25 (CN open -> eligible; HK rate-limited -> None, suppressed)
+    assert calendar.default_nav_date(run_date="2026-12-28") == date(2026, 12, 25)
+    assert calendar.explain("2026-12-25")["business_day"] is True
+
+    # Two accounts each run 31-day US session lookback + HK session check
+    now_utc = datetime(2026, 12, 28, 0, 15, tzinfo=UTC)
+    for _account in ("lx", "sy"):
+        us_res = evaluate_option_market_session("US", date(2026, 12, 25), calendar=calendar, now_utc=now_utc)
+        assert us_res["reason"] == "no_recent_option_market_session"
+        hk_res = evaluate_option_market_session("HK", date(2026, 12, 25), calendar=calendar, now_utc=now_utc)
+        assert hk_res["reason"] == "option_market_calendar_unavailable"
+        assert hk_res["upstream_error"] == "opend_rate_limited"
+
+    # Total requests strictly <= 3 (exact 3: CN, HK, US once each); HK is NEVER re-hit
+    assert len(calls) == 3
+    assert [m for m, _, _ in calls].count("HK") == 1
+
+    # Fresh operation scope (next job) clears suppression and recovers when OpenD recovers
+    state["hk_limited"] = False
+    next_cal = calendar.new_operation_scope()
+    hk_recovered = evaluate_option_market_session("HK", date(2026, 12, 25), calendar=next_cal, now_utc=now_utc)
+    assert hk_recovered["eligible"] is True
+    assert hk_recovered["session_date"] == "2026-12-24"
+
+
+def test_monkeypatching_base_futu_market_days_bypasses_futu_sdk_completely(monkeypatch):
+    sdk_calls = []
+
+    def _forbid_sdk(**_kwargs):
+        sdk_calls.append("called")
+        raise AssertionError("SDK must not be invoked when _futu_market_days is monkeypatched")
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=_forbid_sdk,
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+    monkeypatch.setattr(
+        BusinessCalendarService,
+        "_futu_market_days",
+        classmethod(lambda cls, day: {"CN": False, "HK": False, "US": False}),
+    )
+
+    calendar = BusinessCalendarService.from_config()
+    assert calendar.is_business_day("2026-12-25") is False
+    assert sdk_calls == []
+
+
+def test_sync_status_and_daily_nav_job_derive_isolated_operation_calendars(monkeypatch):
+    from src.app.sync_status_service import SyncStatusService
+
+    # Shared calendar populated with stale data on itself should NOT be mutated by operations
+    calls = []
+    state = {"open_25": True}
+
+    def _window(start, end, *, markets=None):
+        calls.append((start, end, tuple(markets or ())))
+        day_map = {
+            date(2026, 12, 25): state["open_25"],
+            date(2026, 12, 24): True,
+        }
+        return (
+            {m: {k: v for k, v in day_map.items() if start <= k <= end} for m in (markets or BusinessCalendarService.MARKETS)},
+            {},
+        )
+
+    shared = BusinessCalendarService(market_days_window=_window)
+    # Pre-populate shared instance cache
+    assert shared.default_nav_date(run_date="2026-12-28") == date(2026, 12, 25)
+    assert len(calls) == 1
+
+    # Flip upstream: 2026-12-25 closed, 2026-12-24 open
+    state["open_25"] = False
+    job = DailyNavJobService(storage=SimpleNamespace(), portfolio=SimpleNamespace(), calendar=shared)
+    # DailyNavJobService.run() uses an isolated forked calendar -> sees 2026-12-24 without mutating shared cache
+    res = job.run(run_date="2026-12-28", nav_date="2026-12-25", dry_run=True)
+    assert res["status"] == "skipped_non_business_day"
+    assert len(calls) == 2
+    # Shared instance's own cache was never mutated by job.run()
+    assert shared.default_nav_date(run_date="2026-12-28") == date(2026, 12, 25)
+    assert len(calls) == 2
+
+    # SyncStatusService.get_status() also uses an isolated forked calendar
+    sync_storage = SimpleNamespace(
+        backend_name="mock",
+        list_account_sources=lambda: SimpleNamespace(sources={}),
+        get_raw_cash_flows=lambda: [],
+    )
+    sync_svc = SyncStatusService(storage=sync_storage, calendar=shared)
+    sync_svc._load_effects_by_account = lambda: {}
+    sync_svc._load_operation_store_readonly = lambda: None
+    sync_svc._load_unresolved_compensation_tasks = lambda: []
+    status_out = sync_svc.get_status(run_date=date(2026, 12, 28))
+    assert status_out["expected_nav_date"] == "2026-12-24"
+    assert len(calls) == 3
+    # Shared calendar still untouched
+    assert shared.default_nav_date(run_date="2026-12-28") == date(2026, 12, 25)
+    assert len(calls) == 3
+
+
+def test_multi_account_daily_nav_christmas_lookback_uses_at_most_three_calendar_calls(
+    monkeypatch, tmp_path, nav_scope_config
+):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    from src import config
+    from src.app import futu_sync_evidence
+    from src.app.futu_sync_evidence import FutuSyncEvidenceStore, futu_holdings_digest
+    from src.app.holdings_nav_preflight_service import FrozenHoldingRow, ValidatedHoldingsSnapshot
+    from src.app.portfolio_read_service import PortfolioReadService
+    from src.app.valuation_service import ValuationService
+    from src.models import AssetType, Holding
+    from src.portfolio import PortfolioManager
+
+    nav_scope_config(["lx", "sy"])
+    monkeypatch.setattr(config, "peek_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(config, "get_data_dir", lambda: tmp_path)
+    orig_get = config.get
+    monkeypatch.setattr(
+        config,
+        "get",
+        lambda key, default=None: (
+            {"lx": {}, "sy": {}} if key == "futu.profiles" else orig_get(key, default)
+        ),
+    )
+
+    run_date = date(2026, 12, 28)
+    nav_date = date(2026, 12, 25)
+    capture_utc = (
+        datetime(2026, 12, 28, 8, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+        .astimezone(UTC)
+        .isoformat()
+    )
+    monkeypatch.setattr(futu_sync_evidence, "bj_today", lambda: run_date)
+
+    # Track exact OpenQuoteContext constructions and request_trading_days calls
+    ctx_events = []
+    trading_day_calls = []
+
+    class FakeContext:
+        def __init__(self, **_kwargs):
+            ctx_events.append("open")
+
+        def request_trading_days(self, *, market, start, end):
+            trading_day_calls.append((market, start, end))
+            if market == "CN":
+                rows = [{"time": "2026-12-25", "trade_date_type": "WHOLE"}]
+            else:
+                # Christmas 2026-12-25 HK/US closed; 2026-12-24 HK/US open
+                rows = [{"time": "2026-12-24", "trade_date_type": "MORNING"}]
+            return (0, [r for r in rows if start <= r["time"] <= end])
+
+        def close(self):
+            ctx_events.append("close")
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=FakeContext,
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    holdings_by_account = {
+        acc: [
+            Holding(
+                account=acc, broker="富途", asset_id="US.AAPL260116C200",
+                asset_name="AAPL Call", asset_type=AssetType.OPTION,
+                currency="USD", quantity=1, contract_multiplier=100,
+            ),
+            Holding(
+                account=acc, broker="富途", asset_id="HK.CNC270128P20000",
+                asset_name="CNC Put", asset_type=AssetType.OPTION,
+                currency="HKD", quantity=1, contract_multiplier=1000,
+            ),
+        ]
+        for acc in ("lx", "sy")
+    }
+    evidence_store = FutuSyncEvidenceStore(tmp_path / "futu_sync_receipts")
+    for acc, hlist in holdings_by_account.items():
+        evidence_store.save(acc, f"sync-{acc}", {
+            "success": True,
+            "source_snapshot_id": f"snap-{acc}",
+            "reconciliation": {"datasets": {
+                "pm.pending_asset": {"status": "trusted"},
+                "pm.total_assets": {"status": "trusted"},
+            }},
+            "holdings_digest": futu_holdings_digest(hlist),
+            "holdings_digest_version": "pm.futu_holdings_digest.v3",
+            "cash_write": {
+                "status": "verified",
+                "account": acc,
+                "snapshot_id": f"snap-{acc}",
+                "observed_at_utc": capture_utc,
+                "cash_read_started_at": capture_utc,
+                "fx": {"rates": {"USDCNY": 7.2, "HKDCNY": 0.92}},
+            },
+        })
+
+    class FakePreflight:
+        def scan_global_orphans(self, **_kwargs):
+            return {"success": True, "status": "ok"}
+
+        def prepare_account(self, *, account, **_kwargs):
+            rows = tuple(FrozenHoldingRow.from_holding(h) for h in holdings_by_account[account])
+            validated = ValidatedHoldingsSnapshot(
+                account=account,
+                rows=rows,
+                raw_record_digest="a" * 64,
+                normalized_holdings_digest="b" * 64,
+                source_fetch_time=capture_utc,
+                policy_version="v1",
+                currency_policy_version="v1",
+                asset_class_policy_version="v1",
+                source_mode="live_fresh",
+                warnings=(),
+            )
+            return {"success": True, "validated_snapshot": validated}
+
+    option_close_dates = []
+
+    def fake_option_closes(symbols, fact_date, **_kwargs):
+        option_close_dates.append((tuple(symbols), fact_date))
+        return {sym: {"price": "2.5"} for sym in symbols}
+
+    storage = SimpleNamespace(
+        get_holdings=lambda account=None, **_kw: holdings_by_account[account],
+        get_total_shares=lambda _account: 100.0,
+        get_nav_history=lambda *_a, **_kw: [],
+    )
+    prices = SimpleNamespace(
+        fx_service=SimpleNamespace(
+            fetch_exchange_rates_with_evidence=lambda: ({"USDCNY": 7.2, "HKDCNY": 0.92}, {"is_stale": False})
+        )
+    )
+    portfolio = PortfolioManager.__new__(PortfolioManager)
+    portfolio.price_fetcher = prices
+    portfolio.reporting_service = None
+    portfolio.valuation_service = ValuationService(portfolio, storage, prices)
+    portfolio.valuation_service.fetch_price_snapshot = lambda **_kw: ({}, [])
+    portfolio.build_cash_flow_dataset = lambda **_kw: SimpleNamespace(
+        financial_fingerprint="f" * 64,
+        effect_store_revision="rev-1",
+        details=lambda: {"financial_fingerprint": "f" * 64, "effect_store_revision": "rev-1"},
+    )
+    portfolio.record_nav = lambda account, **_kw: _nav_record(account=account, nav_date=nav_date)
+
+    class StubReadService(PortfolioReadService):
+        def get_distribution(self, **_kw):
+            return {"success": True}
+
+        def get_holdings_report(self, **_kw):
+            return {"success": True}
+
+        def get_nav_snapshot(self, **_kw):
+            return {"success": True}
+
+    service = DailyNavJobService(
+        storage=storage,
+        portfolio=portfolio,
+        holdings_preflight=FakePreflight(),
+        option_close_now_utc=datetime(2026, 12, 28, 0, 15, tzinfo=UTC),
+        option_close_fetcher=fake_option_closes,
+        read_service_factory=lambda **kw: StubReadService(**kw),
+    )
+    result = service.run(
+        run_date=run_date,
+        accounts=["lx", "sy"],
+        dry_run=False,
+        confirm=True,
+    )
+
+    assert result["success"] is True, result
+    assert result["date"] == "2026-12-25"
+    assert len(trading_day_calls) <= 3
+    assert len(trading_day_calls) == 3
+    assert ctx_events == ["open", "close"]
+    assert len(option_close_dates) == 2
+    assert all(fact_date == date(2026, 12, 24) for _, fact_date in option_close_dates)
 
 
 def test_daily_account_nav_service_reuses_one_snapshot_and_respects_nav_date():

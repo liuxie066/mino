@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional
 from src import config
 from src.app.nav_history_receipt_service import _BLOCKING_STATUSES as NAV_BLOCKING_STATUSES
 from src.app.operation_state._base import OperationStateBase
+from src.app.business_calendar_service import CALENDAR_FAILURE_REASONS
 from src.domain.incidents import (
     DEFAULT_INCIDENTS_LIMIT,
     DEFAULT_INSTANCE_ID,
@@ -77,6 +78,53 @@ def _readback_quality_status(account: Optional[str]) -> str:
     if safe_acc:
         return f"mino quality status --account {safe_acc} --json"
     return "mino quality status --all --json"
+
+
+_SAFE_NAV_UPSTREAM_CATEGORIES = frozenset({
+    "option_calendar_unavailable",
+    "option_close_unavailable",
+    "option_market_session_not_closed",
+    "option_fx_stale",
+    "trading_calendar_unavailable",
+})
+_SAFE_NAV_MARKETS = frozenset({"CN", "HK", "US"})
+
+
+def _nav_item_error_reason(
+    item: Mapping[str, Any],
+    raw_reason: Any,
+) -> Optional[str]:
+    """Preserve allowlisted upstream option/calendar root cause ahead of downstream missing-price text."""
+    coerced = _coerce_raw_error_reason(raw_reason, container=item)
+    if contains_non_finite_float(item):
+        return None
+    failure = item.get("failure")
+    if not isinstance(failure, Mapping):
+        return coerced
+    first_cat = failure.get("first_error_category")
+    final_cat = failure.get("final_error_category")
+    if (
+        not isinstance(first_cat, str)
+        or first_cat not in _SAFE_NAV_UPSTREAM_CATEGORIES
+        or final_cat != "missing_snapshot_price"
+    ):
+        return coerced
+    if isinstance(coerced, str) and coerced.startswith(first_cat):
+        return coerced
+    parts = [first_cat]
+    first_market = failure.get("first_error_market")
+    if isinstance(first_market, str) and first_market in _SAFE_NAV_MARKETS:
+        parts.append(f"market={first_market}")
+    first_reason = failure.get("first_error_reason")
+    if isinstance(first_reason, str) and first_reason in CALENDAR_FAILURE_REASONS:
+        parts.append(f"reason={first_reason}")
+    missing_count = failure.get("missing_price_count")
+    if isinstance(missing_count, int) and not isinstance(missing_count, bool) and missing_count > 0:
+        parts.append(f"missing_prices={missing_count}")
+    prefix = " ".join(parts)
+    if coerced:
+        return f"{prefix}; downstream: {coerced}"
+    return prefix
 
 
 def _coerce_raw_error_reason(value: Any, *, container: Any = None) -> Optional[str]:
@@ -1324,7 +1372,29 @@ class IncidentService:
 
             nav_date = str(payload.get("date") or "").strip()
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", nav_date):
-                nav_date = created_utc.strftime("%Y-%m-%d")
+                failure_obj = payload.get("failure")
+                candidate_nav_date = str(
+                    payload.get("candidate_date")
+                    or (
+                        failure_obj.get("candidate_date")
+                        if isinstance(failure_obj, Mapping)
+                        else ""
+                    )
+                    or ""
+                ).strip()
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", candidate_nav_date):
+                    nav_date = candidate_nav_date
+                else:
+                    raw_err_text = str(payload.get("error") or "")
+                    cal_date_match = re.search(
+                        r"trading calendar unavailable for (\d{4}-\d{2}-\d{2})\b",
+                        raw_err_text,
+                    )
+                    nav_date = (
+                        cal_date_match.group(1)
+                        if cal_date_match
+                        else created_utc.strftime("%Y-%m-%d")
+                    )
 
             items = payload.get("items") if isinstance(payload.get("items"), list) else []
             item_failures = 0
@@ -1389,7 +1459,7 @@ class IncidentService:
                         "error_reason": (
                             None
                             if payload_has_non_finite
-                            else _coerce_raw_error_reason(raw_item_reason, container=item)
+                            else _nav_item_error_reason(item, raw_item_reason)
                         ),
                         "first_fail_ts": episode_first,
                         "resolved_ts": None,

@@ -62,29 +62,54 @@ service must query again when another scan or confirmation begins.
 | No confirmed trading market and one or more unavailable/malformed responses | Unknown; fail the job before any NAV write. |
 
 An OpenD connection/SDK failure is also unknown. The provider must close its
-quote context. A successful empty list means closed. A nonempty list means
-open only when every row has the requested `time` and a recognized
-`trade_date_type` (`WHOLE`, `MORNING`, or `AFTERNOON`); half days count as open.
-Unexpected dates, missing/unknown types, malformed rows, and non-success
-return codes mean unknown, never closed. Explicit dates and
-automatic dates use the same rule. `force_non_business_day` applies only to a
-confirmed all-closed date. The existing service facade converts calendar
-exceptions into failed job results and receipt handling; direct callers may
-receive the exception. Cash Flow effect application must require the final NAV
-for the latest date eligible under this same rule when the account already has
-NAV history; preserve the existing no-history bootstrap exception. In
-particular, an old
-`pending`, `blocked`, or `previewed` effect must recheck that condition before
+quote context. A successful empty list means all dates in the requested window
+are closed. A nonempty list is valid only when every row is a dict whose `time`
+is a valid `YYYY-MM-DD` date inside the requested `[start, end]` window and
+whose `trade_date_type` is recognized (`WHOLE`, `MORNING`, or `AFTERNOON`);
+half days count as open, and dates inside the requested window absent from a
+valid response are confirmed closed (`False`). Out-of-window dates,
+missing/unknown types, malformed rows, exceptions, and non-success return codes
+mean unknown (`None`), never closed, and are never cached so later retries can
+recover; upstream failure clues are mapped to a fixed sanitized diagnostic
+vocabulary (e.g. rate-limit, connection, malformed response) without leaking
+credentials or raw broker details. Explicit dates and automatic dates use the
+same rule. `force_non_business_day` applies only to a confirmed all-closed
+date. The existing service facade converts calendar exceptions into failed job
+results and receipt handling; direct callers may receive the exception. Cash
+Flow effect application must require the final NAV for the latest date eligible
+under this same rule when the account already has NAV history; preserve the
+existing no-history bootstrap exception. In particular, an old `pending`,
+`blocked`, or `previewed` effect must recheck that condition before
 confirmation writes holdings. Perform the recheck under confirmation's account
 locks, before transitioning the effect to `applying`; include historical apply
 when it mutates holdings. Scan-time state alone is insufficient. Calendar
 unavailability at confirmation stops that write. An earlier transient scan
-failure remains retryable through a later scan, but no stored state
-grants write authority without the fresh confirmation check.
+failure remains retryable through a later scan, but no stored state grants
+write authority without the fresh confirmation check.
 
-One-date requests are sufficient for normal lookback. The existing 366-day
-search bound remains. If measured lookbacks approach the OpenD calendar rate
-limit, batch the date window without changing the decision table.
+To stay well below OpenD's `Qot_RequestTradeDate` rate limit (30 requests /
+30s) during multi-account NAV runs and option-session lookbacks, the Futu
+adapter queries a batched window `[day - 35d, day]` over one `OpenQuoteContext`
+connection (3 requests total for CN/HK/US) and caches confirmed boolean
+day states strictly inside the current `BusinessCalendarService` instance.
+Dates outside cached windows trigger on-demand window fetches up to the
+unchanged 366-day search bound, without changing the decision table. Within a
+single instance, once a market hits `opend_rate_limited`, repeat requests to
+that market are suppressed for the remainder of that operation (returning
+`None` with `opend_rate_limited`, never caching a trusted boolean) until
+`clear_cache()` or a new operation instance is created; single-market option
+session lookbacks query only their target market via `explain_market()` so they
+never re-hit unrelated markets. Close-stage errors in `ctx.close()` are caught
+and mapped to `opend_close_failed` without overwriting primary errors or
+leaking raw exception text. Within a single daily NAV job, one job-scoped
+`BusinessCalendarService` instance is passed through `DailyNavJobService`,
+`AccountNavRecorderService`, `FutuSyncEvidenceStore.require_nav_capture`,
+option-session evaluation, and the job's cash-flow dataset gate. Cache is never
+shared across jobs, operations, or concurrent threads: `DailyNavJobService.run()`,
+`CashFlowEffectService` (`scan`/`preview`/`confirm`), and
+`SyncStatusService.get_status()` each derive an isolated operation-local
+calendar instance via `new_operation_scope()` rather than mutating shared cache
+state.
 
 Rejected alternatives: a single CN calendar or union of manually configured
 holidays violates the 2026-09-25 case; treating provider failures as closed
