@@ -3852,6 +3852,199 @@ tr.is-clickable-row .allocation-name::after {
   margin: 0 0 12px;
   line-height: 1.55;
 }
+#refresh-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#refresh-notice > svg {
+  flex: 0 0 auto;
+}
+#refresh-notice .notice-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.notice-inline-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  margin-left: auto;
+  margin-block: -4px;
+  margin-right: -4px;
+  padding: 2px 6px;
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.notice-inline-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.notice-inline-link:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: var(--focus-ring);
+}
+
+/* Read-Only Settings View */
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.settings-card {
+  padding: 0;
+  overflow: hidden;
+}
+.settings-card-head {
+  padding: 16px 24px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.settings-card-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+  color: var(--text);
+}
+.settings-inline-notice:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 13px;
+  line-height: 1.5;
+  flex-wrap: wrap;
+}
+.settings-inline-retry {
+  color: inherit;
+  font-weight: 500;
+  flex: 0 0 auto;
+}
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px 24px;
+  min-height: 56px;
+  padding: 14px 24px;
+}
+.setting-row + .setting-row {
+  border-top: 1px solid var(--border-subtle);
+}
+.setting-row-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.setting-row-title {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 21px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.setting-row-desc {
+  margin-top: 2px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.setting-row-control {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.setting-row-value {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  text-align: right;
+  max-width: 100%;
+}
+.settings-sync-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+}
+.settings-sync-status {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+.settings-sync-status.is-warn {
+  color: var(--warn);
+}
+.settings-sync-time {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.settings-sync-detail {
+  font-size: 12px;
+  color: var(--warn);
+  max-width: 340px;
+  overflow-wrap: anywhere;
+}
+.settings-guide {
+  border-top: 1px solid var(--border-subtle);
+  padding: 0 24px;
+}
+.settings-guide-summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.settings-guide-summary:focus-visible {
+  outline: 2px solid transparent;
+  box-shadow: var(--focus-ring);
+  border-radius: 6px;
+}
+.settings-guide-body {
+  margin: 0 0 14px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.mino-workspace .btn-secondary.settings-logout-btn {
+  color: var(--status-danger);
+}
+@media (hover: hover) and (pointer: fine) {
+  .mino-workspace .btn-secondary.settings-logout-btn:hover:not(:disabled) {
+    color: var(--status-danger);
+    background: var(--status-danger-soft);
+    border-color: var(--status-danger);
+  }
+}
+#workspace-main:focus:not(:focus-visible) {
+  outline: 2px solid transparent;
+}
+#open-settings-btn[aria-current="page"] {
+  background: var(--surface-hover);
+  color: var(--text);
+}
 
 @media (max-width: 700px) {
   .cash-stat-jump,
@@ -3859,8 +4052,22 @@ tr.is-clickable-row .allocation-name::after {
   .cf-fb-toggle,
   .modal-retry-btn,
   .cf-external-reject-action,
-  .cash-stale-refresh {
+  .cash-stale-refresh,
+  .notice-inline-link,
+  .settings-inline-retry,
+  #settings-back-btn,
+  #settings-change-pw-btn,
+  #settings-logout-btn,
+  #settings-theme-group button {
     min-height: 44px;
+  }
+  .notice-inline-link {
+    min-width: 44px;
+    margin-block: -10px;
+    margin-right: -6px;
+  }
+  .settings-inline-retry {
+    min-width: 44px;
   }
   .cf-external-reject {
     max-height: min(28vh, 148px);
@@ -3874,6 +4081,50 @@ tr.is-clickable-row .allocation-name::after {
   #cash-table tbody tr.cf-receipt-panel td {
     padding: 0 12px;
   }
+  .settings-stack {
+    gap: 12px;
+  }
+  .settings-card-head {
+    padding: 12px 14px;
+  }
+  .settings-inline-notice:not([hidden]) {
+    padding: 10px 14px;
+  }
+  .setting-row {
+    padding: 12px 14px;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+  }
+  .setting-row:not(.setting-row-inline-mobile) .setting-row-control {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .setting-row-inline-mobile .setting-row-value {
+    text-align: left;
+  }
+  .settings-sync-row {
+    align-items: flex-start;
+  }
+  .settings-sync-meta {
+    align-items: flex-start;
+    text-align: left;
+    width: 100%;
+  }
+  .settings-sync-detail {
+    max-width: 100%;
+  }
+  .settings-guide {
+    padding: 0 14px;
+  }
+  #settings-theme-group {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  #settings-change-pw-btn,
+  #settings-logout-btn {
+    width: 100%;
+    justify-content: center;
+  }
 }
 
 @media (pointer: coarse) {
@@ -3882,7 +4133,21 @@ tr.is-clickable-row .allocation-name::after {
   .cf-fb-toggle,
   .modal-retry-btn,
   .cf-external-reject-action,
-  .cash-stale-refresh {
+  .cash-stale-refresh,
+  .notice-inline-link,
+  .settings-inline-retry,
+  #settings-back-btn,
+  #settings-change-pw-btn,
+  #settings-logout-btn,
+  #settings-theme-group button {
     min-height: 44px;
+  }
+  .notice-inline-link {
+    min-width: 44px;
+    margin-block: -10px;
+    margin-right: -6px;
+  }
+  .settings-inline-retry {
+    min-width: 44px;
   }
 }

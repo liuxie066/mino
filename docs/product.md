@@ -76,7 +76,7 @@
 - **当前已实现**：
   - 产品入口与 CLI 已统一为 `mino`；Web 认证入口为 `mino admin auth init`，独立 Web 服务入口为 `scripts/serve_web.py`。
   - 本地终端认证初始化当前实现为 `mino admin auth init`（默认 `--username user`、交互输入并二次确认密码、`AuthStore.initialize` 写入 `auth/auth.sqlite3`，目录 `0700`/文件 `0600`、`scrypt-v1` 哈希，已存在用户时拒绝覆盖）。
-  - `scripts/serve_web.py` 与 `src/web/app.py` 已实现 `username + password` 登录、按 IP 限速、12 小时会话、登出与网页改密（改密后撤销该用户全部会话），无公开注册或多用户管理；并已提供可见账户的只读查询、现金流维护与手工持仓维护。
+  - `scripts/serve_web.py` 与 `src/web/app.py` 已实现 `username + password` 登录、按 IP 限速、12 小时会话、登出与网页改密（改密后撤销该用户全部会话），无公开注册或多用户管理；并已提供可见账户的只读查询、现金流维护、手工持仓维护，以及工作台内只读设置视图（`#settings`，汇总当前登录用户、可见投资账户、各账户富途同步真实状态/时间/异常与按需配置指引，并提供外观三态主题、改密与退出登录，不新增任何设置写接口或账户/OpenD 管理操作）。
   - SQLite 主库 `accounts` 表（含稳定 `account_id`、`display_name` 等字段）与底层 `AccountGroupService` 已具备账户创建与元数据修改能力。
 - **尚未实现（与首版目标的差异）**：
   - Mino Web 界面尚无投资账户管理界面及对应内部写接口，尚未实现首次登录无账户引导创建、页面内新增投资账户和修改投资账户显示名。

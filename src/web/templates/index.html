@@ -32,6 +32,7 @@
         <button type="button" class="account-trigger" id="account-menu-btn" data-tip="账号设置" data-tip-scope="rail" data-v12-mask-id="c2-set-1" aria-label="账号设置" aria-expanded="false" aria-controls="account-menu"><span class="account-btn-label"><span id="current-username" translate="no">{{ account_user }}</span></span>{{ icon.settings() }}</button>
         <div id="account-menu" class="account-menu" tabindex="-1" hidden>
           <p class="account-menu-head">登录账号 <span translate="no">{{ account_user }}</span></p>
+          <button type="button" id="open-settings-btn" class="account-menu-item">设置</button>
           <button type="button" id="workspace-theme-toggle" class="account-menu-item account-menu-theme mino-auto-theme" data-v12-mask-id="v12-th-1"><span>深色模式</span>{{ icon.theme() }}</button>
           <button type="button" id="open-password-btn" class="account-menu-item">修改密码</button>
           <button type="button" id="logout-btn" class="account-menu-item account-menu-danger">退出登录</button>
@@ -54,6 +55,7 @@
             </div>
             <div class="ws-account-wrap">
               <span id="account-select-wrap" class="icon-field acct-select-wrap"><select id="investment-account" aria-label="投资账户"></select>{{ icon.chevron_down() }}</span>
+              <button type="button" id="settings-back-btn" class="btn-secondary btn-sm" hidden>返回工作台</button>
             </div>
           </div>
           <div id="quality-banner" class="alert-bar" role="status" hidden>
@@ -135,6 +137,79 @@
           <div id="cash-live" class="sr-only" role="status" aria-live="polite"></div>
           <datalist id="cash-broker-options"></datalist>
           <div class="business-card table-scroll" id="cash-table-card"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>方向</th><th class="num">原币金额</th><th class="num">汇率</th><th class="num">折合人民币</th><th>说明</th><th>处理结果</th><th class="num">操作</th></tr></thead><tbody></tbody></table><div id="cash-table-skeleton" class="table-skeleton" aria-hidden="true" hidden></div></div>
+        </section>
+
+        <section id="settings-view" class="settings-stack" aria-labelledby="workspace-title" hidden>
+          <section class="business-card settings-card" id="settings-appearance" aria-labelledby="settings-heading-appearance">
+            <div class="settings-card-head">
+              <h2 id="settings-heading-appearance">外观</h2>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-title">主题模式</div>
+              </div>
+              <div class="setting-row-control">
+                <div id="settings-theme-group" class="segmented segmented-compact" role="group" aria-label="主题模式">
+                  <button type="button" id="settings-theme-light" data-theme-pref="light" aria-pressed="false">浅色</button>
+                  <button type="button" id="settings-theme-dark" data-theme-pref="dark" aria-pressed="false">深色</button>
+                  <button type="button" id="settings-theme-system" data-theme-pref="system" aria-pressed="false">跟随系统</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="business-card settings-card" id="settings-futu" aria-labelledby="settings-heading-futu">
+            <div class="settings-card-head">
+              <h2 id="settings-heading-futu">富途同步</h2>
+            </div>
+            <div id="settings-futu-notice" class="settings-inline-notice" role="status" hidden>
+              <span id="settings-futu-notice-text"></span>
+              <button type="button" id="settings-futu-retry" class="link-btn settings-inline-retry">重试</button>
+            </div>
+            <div id="settings-futu-list" class="settings-futu-list"></div>
+            <details class="settings-guide" id="settings-opend-guide">
+              <summary class="settings-guide-summary">查看配置指引</summary>
+              <p class="settings-guide-body">在运行 OpenD 的设备检查连接和登录状态，请管理员核对账户映射。刷新页面后可查看最近同步时间。</p>
+            </details>
+          </section>
+
+          <section class="business-card settings-card" id="settings-account" aria-labelledby="settings-heading-account">
+            <div class="settings-card-head">
+              <h2 id="settings-heading-account">账号与安全</h2>
+            </div>
+            <div class="setting-row setting-row-inline-mobile">
+              <div class="setting-row-info">
+                <div class="setting-row-title">登录账号</div>
+              </div>
+              <div class="setting-row-control">
+                <span id="settings-username" class="setting-row-value" translate="no">{{ account_user }}</span>
+              </div>
+            </div>
+            <div class="setting-row setting-row-inline-mobile">
+              <div class="setting-row-info">
+                <div class="setting-row-title">可见投资账户</div>
+              </div>
+              <div class="setting-row-control">
+                <span id="settings-visible-accounts" class="setting-row-value">—</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-title">登录密码</div>
+              </div>
+              <div class="setting-row-control">
+                <button type="button" id="settings-change-pw-btn" class="btn-secondary">修改密码</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-info">
+                <div class="setting-row-title">当前会话</div>
+              </div>
+              <div class="setting-row-control">
+                <button type="button" id="settings-logout-btn" class="btn-secondary settings-logout-btn">退出登录</button>
+              </div>
+            </div>
+          </section>
         </section>
       </div>
     </main>

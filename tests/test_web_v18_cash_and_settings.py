@@ -1,4 +1,4 @@
-"""Targeted V18 Phase 1 regression tests: Cash Flow & Receipt (01-20)."""
+"""Targeted V18 regression tests: Cash Flow & Receipt (01-20) and Read-Only Settings (35-40)."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -4574,3 +4574,430 @@ def test_v18_r10_unified_delete_recheck_matrix_and_overview_failure_owner_chrome
         await evaluate("window.fetch = window.__origFetchR10")
 
     run_chrome_flow(tmp_path / 'chrome-v18-r10-01-03', flow, expected_network_statuses=(401, 503))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v18_readonly_settings_entry_return_sync_guide_and_responsive_chrome(tmp_path):
+    """Covers V18 Read-Only Settings (items 35-40): entry, return path, sync status/time, unknown-safe, guide, error/retry, theme, password, logout, responsive light/dark, zero management writes."""
+    async def flow(send, evaluate, wait):
+        await evaluate("""(() => {
+            window.__setOrigFetch = window.fetch;
+            window.__setReqs = [];
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                window.__setReqs.push({ method: m, url: s });
+                return window.__setOrigFetch(url, opts);
+            };
+        })()""")
+
+        for width, height, mobile in [(1440, 900, False), (1180, 900, False), (390, 844, True), (320, 720, True)]:
+            await send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': mobile})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': mobile})
+            for theme in ('light', 'dark'):
+                await evaluate(f"document.documentElement.dataset.theme='{theme}';localStorage.setItem('mino_web_theme','{theme}')")
+                await evaluate("document.querySelector('#workspace-nav [data-view=holdings]').click()")
+                await wait("!document.getElementById('holdings-view').hidden")
+
+                # Entry via user menu -> 设置
+                await evaluate("document.getElementById('account-menu-btn').click()")
+                await wait("!document.getElementById('account-menu').hidden")
+                await evaluate("document.getElementById('open-settings-btn').click()")
+                await wait("!document.getElementById('settings-view').hidden && location.hash === '#settings'")
+
+                # Verify read-only content, no management/OpenD write controls, zero overflow, mobile touch >= 44px
+                check = await evaluate("""(() => {
+                    const sec = document.getElementById('settings-view');
+                    const text = sec.textContent;
+                    const syncRows = [...document.querySelectorAll('#settings-futu-list .settings-sync-row')].map(r => r.textContent);
+                    const btns = [...sec.querySelectorAll('button, summary')].filter(b => b.getClientRects().length);
+                    const backRect = document.getElementById('settings-back-btn').getBoundingClientRect();
+                    const minH = Math.min(...btns.map(b => b.getBoundingClientRect().height), backRect.height);
+                    const guide = document.getElementById('settings-opend-guide');
+                    return {
+                        title: document.getElementById('workspace-title').textContent,
+                        user: document.getElementById('settings-username').textContent,
+                        visible: document.getElementById('settings-visible-accounts').textContent,
+                        acctHidden: document.getElementById('account-select-wrap').hidden,
+                        backVisible: !document.getElementById('settings-back-btn').hidden,
+                        qualityBannerHidden: document.getElementById('quality-banner').hidden,
+                        refreshNoticeHidden: document.getElementById('refresh-notice').hidden,
+                        syncRows,
+                        guideClosedByDefault: !guide.open,
+                        overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                        minH: Math.round(minH),
+                        hasForbidden: /解绑|绑定 OpenD|安装|升级|改名|新增账户|删除账户|测试连接/.test(text),
+                        focusedMain: document.activeElement === document.getElementById('workspace-main'),
+                    };
+                })()""")
+                assert check['title'] == '设置', check
+                assert check['user'] == 'user', check
+                assert 'acct_primary' in check['visible'] and 'acct_secondary' in check['visible'], check
+                assert check['acctHidden'] is True and check['backVisible'] is True, check
+                assert check['qualityBannerHidden'] is True and check['refreshNoticeHidden'] is True, check
+                assert check['guideClosedByDefault'] is True, check
+                assert check['overflowX'] == 0, (width, theme, check)
+                assert check['hasForbidden'] is False, check
+                assert check['focusedMain'] is True, check
+                if mobile:
+                    assert check['minH'] >= 44, (width, theme, check)
+
+                # Verify real seeded sync status per account (acct_primary error vs acct_secondary ok)
+                primary_row = next(r for r in check['syncRows'] if 'acct_primary' in r)
+                secondary_row = next(r for r in check['syncRows'] if 'acct_secondary' in r)
+                assert '同步异常' in primary_row and '08:10' in primary_row, primary_row
+                assert '最近一次同步正常' in secondary_row, secondary_row
+
+                # Return via back button goes straight back to previous business view (holdings) and focuses workspace-main
+                await evaluate("document.getElementById('settings-back-btn').click()")
+                await wait("!document.getElementById('holdings-view').hidden && document.getElementById('settings-view').hidden && location.hash === '#holdings'")
+                assert await evaluate("document.activeElement === document.getElementById('workspace-main')") is True
+
+        # Unknown/unavailable, ok-without-sync-time, active-listener-unavailable, long text at 320px, and /api/accounts failure + retry
+        await send('Emulation.setDeviceMetricsOverride', {'width': 320, 'height': 720, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        await evaluate("""(() => {
+            window.__setMockMode = 'edge_states';
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                window.__setReqs.push({ method: m, url: s });
+                if (s.endsWith('/api/accounts') && m === 'GET') {
+                    if (window.__setMockMode === 'fail_once') {
+                        window.__setMockMode = 'recovered';
+                        return new Response(JSON.stringify({ success: false, error_code: 'PORTFOLIO_DB_UNAVAILABLE', message: '暂不可用' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+                    }
+                    const resp = await window.__setOrigFetch(url, opts);
+                    const data = await resp.json();
+                    if (window.__setMockMode === 'edge_states') {
+                        data.accounts = [
+                            {
+                                account_id: 'acct_unavailable',
+                                display_name: '超长账户名验证三二零窄屏自动折行零横向溢出账户一',
+                                sync_status: {
+                                    online_sync_at_bj: null,
+                                    futu_refresh: { available: false, status: 'unavailable', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                                    futu_listener: { mode: 'off', enabled: false, available: false, has_error: false, blocked: false },
+                                },
+                            },
+                            {
+                                account_id: 'acct_ok_notime',
+                                display_name: '无时间正常账户',
+                                sync_status: {
+                                    online_sync_at_bj: null,
+                                    futu_refresh: { available: true, status: 'ok', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                                    futu_listener: { mode: 'off', enabled: false, available: true, has_error: false, blocked: false },
+                                },
+                            },
+                            {
+                                account_id: 'acct_listener_unavail',
+                                display_name: '监听未知账户',
+                                sync_status: {
+                                    online_sync_at_bj: '2026-12-20 09:30:00',
+                                    futu_refresh: { available: true, status: 'ok', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                                    futu_listener: { mode: 'active', enabled: true, available: false, has_error: false, blocked: false },
+                                },
+                            },
+                            {
+                                account_id: 'acct_long_err',
+                                display_name: '长错误文案账户',
+                                sync_status: {
+                                    online_sync_at_bj: '2026-12-19 16:05:00',
+                                    futu_refresh: { available: true, status: 'error', pending_count: 0, running_count: 0, has_error: true, latest_error: { reason_summary: 'OpenDConnectionTimeoutError_LongUnbrokenToken_12345678901234567890_请检查本地通道' } },
+                                    futu_listener: { mode: 'off', enabled: false, available: true, has_error: false, blocked: false },
+                                },
+                            },
+                        ];
+                    }
+                    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__setOrigFetch(url, opts);
+            };
+        })()""")
+        await evaluate("document.getElementById('account-menu-btn').click();document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden && document.getElementById('settings-futu-list').textContent.includes('监听状态不可用')")
+        edge = await evaluate("""(() => {
+            const rows = [...document.querySelectorAll('#settings-futu-list .settings-sync-row')].map(r => r.textContent);
+            return {
+                rows,
+                overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                noticeHidden: document.getElementById('settings-futu-notice').hidden,
+            };
+        })()""")
+        assert edge['overflowX'] == 0 and edge['noticeHidden'] is True, edge
+        r_unavail = next(r for r in edge['rows'] if 'acct_unavailable' in r)
+        r_notime = next(r for r in edge['rows'] if 'acct_ok_notime' in r)
+        r_listener = next(r for r in edge['rows'] if 'acct_listener_unavail' in r)
+        assert '状态不可用' in r_unavail and '上次同步 —' in r_unavail and '08:10' not in r_unavail, r_unavail
+        assert '未见同步异常' in r_notime and '最近一次同步正常' not in r_notime and '上次同步 —' in r_notime, r_notime
+        assert '监听状态不可用' in r_listener and '未能读取成交监听状态' in r_listener, r_listener
+
+        # Trigger read-only /api/accounts failure when re-entering Settings -> preserves previous rows + shows inline error notice + retry recovers
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("document.getElementById('settings-view').hidden")
+        await evaluate("window.__setMockMode = 'fail_once'; document.getElementById('account-menu-btn').click(); document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-futu-notice').hidden")
+        err_state = await evaluate("""(() => ({
+            noticeText: document.getElementById('settings-futu-notice-text').textContent,
+            retryH: Math.round(document.getElementById('settings-futu-retry').getBoundingClientRect().height),
+            rowCount: document.querySelectorAll('#settings-futu-list .settings-sync-row').length,
+            overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+        }))()""")
+        assert '未能刷新最新同步状态' in err_state['noticeText'] and err_state['rowCount'] == 4, err_state
+        assert err_state['retryH'] >= 44 and err_state['overflowX'] == 0, err_state
+
+        await evaluate("document.getElementById('settings-futu-retry').click()")
+        await wait("document.getElementById('settings-futu-notice').hidden && document.getElementById('settings-futu-list').textContent.includes('acct_primary')")
+
+        # Restore fetch wrapper (keeping request log) and verify desktop entry via #refresh-go-settings, guide, 3-way theme, password modal Esc focus, logout endpoint
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await wait("!document.getElementById('refresh-notice').hidden && !!document.getElementById('refresh-go-settings')")
+        await evaluate("document.getElementById('refresh-go-settings').click()")
+        await wait("!document.getElementById('settings-view').hidden && location.hash === '#settings' && document.getElementById('refresh-notice').hidden")
+
+        # Expand on-demand configuration guide
+        await evaluate("document.querySelector('#settings-opend-guide summary').click()")
+        assert await evaluate("document.getElementById('settings-opend-guide').open && document.getElementById('settings-opend-guide').textContent.includes('OpenD')") is True
+
+        # 3-way theme segmented control: dark -> system -> light (synced with #workspace-theme-toggle)
+        await evaluate("document.getElementById('settings-theme-dark').click()")
+        assert await evaluate("document.documentElement.dataset.theme === 'dark' && localStorage.getItem('mino_web_theme') === 'dark'") is True
+        await evaluate("document.getElementById('settings-theme-system').click()")
+        assert await evaluate("!document.documentElement.dataset.theme && localStorage.getItem('mino_web_theme') === null && document.getElementById('settings-theme-system').getAttribute('aria-pressed') === 'true'") is True
+        await evaluate("document.getElementById('settings-theme-light').click()")
+        assert await evaluate("document.documentElement.dataset.theme === 'light' && document.getElementById('settings-theme-light').getAttribute('aria-pressed') === 'true'") is True
+
+        # Change password button opens existing password dialog and Esc returns focus to #settings-change-pw-btn
+        await evaluate("document.getElementById('settings-change-pw-btn').click()")
+        await wait("document.getElementById('password-dialog').open")
+        await send('Input.dispatchKeyEvent', {'type': 'keyDown', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+        await send('Input.dispatchKeyEvent', {'type': 'keyUp', 'key': 'Escape', 'code': 'Escape', 'windowsVirtualKeyCode': 27})
+        await wait("!document.getElementById('password-dialog').open && document.activeElement === document.getElementById('settings-change-pw-btn')")
+
+        # Sidebar nav returns cleanly to cashflows and restores business chrome
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
+        await wait("!document.getElementById('cash-view').hidden && document.getElementById('settings-view').hidden && location.hash === '#cashflows'")
+
+        # Assert ZERO management/settings write requests occurred across the entire flow!
+        reqs = await evaluate("window.__setReqs")
+        non_get = [r for r in reqs if r['method'] != 'GET']
+        assert non_get == [], f'Expected zero non-GET requests in read-only settings flow, got: {non_get}'
+        assert all('/settings' not in r['url'] and '/opend' not in r['url'] for r in reqs), reqs
+
+        # Verify #settings-logout-btn calls ONLY existing POST /api/logout and lands on /login, then re-login for harness teardown
+        await evaluate("document.getElementById('account-menu-btn').click();document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden")
+        await evaluate("window.fetch = window.__setOrigFetch")
+        await evaluate("document.getElementById('settings-logout-btn').click()")
+        await wait("location.pathname === '/login' && !!document.getElementById('login-form')")
+        await evaluate(
+            "(() => { document.getElementById('username').value = 'user'; "
+            "document.getElementById('password').value = 'initial-pw-123'; "
+            "document.getElementById('login-form').requestSubmit(); })()"
+        )
+        await wait("location.pathname === '/' && document.body && document.body.dataset.page === 'workspace'")
+
+    run_chrome_flow(tmp_path / 'chrome-v18-settings', flow, expected_network_statuses=(401, 503))
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v18_readonly_settings_deep_link_single_accounts_fetch_and_banner_isolation_chrome(tmp_path):
+    """True new-document deep-link to /?fresh=1#settings issues strictly one /api/accounts read, hides banners, and same-document #overview -> #settings adds strictly one read."""
+    import asyncio
+
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        await wait("performance.getEntriesByType('resource').some(e => e.name.endsWith('/api/accounts') && e.responseEnd > 0)")
+        prior = await evaluate("(() => { window.__priorDocMarker = true; return { origin: location.origin, timeOrigin: performance.timeOrigin }; })()")
+
+        # 1. True new-document load via distinct query string /?fresh=1#settings
+        await send('Page.navigate', {'url': f"{prior['origin']}/?fresh=1#settings"})
+        await wait(
+            f"document.body && document.body.dataset.page === 'workspace' "
+            f"&& !window.__priorDocMarker && performance.timeOrigin > {prior['timeOrigin']} "
+            f"&& !document.getElementById('settings-view').hidden "
+            f"&& document.querySelectorAll('#settings-futu-list .settings-sync-row').length === 2 "
+            f"&& performance.getEntriesByType('resource').some(e => e.name.endsWith('/api/accounts') && e.responseEnd > 0)"
+        )
+        # Allow any unintended duplicate async read to settle before counting
+        await asyncio.sleep(0.25)
+        state = await evaluate("""(() => {
+            const acctEntries = performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/accounts'));
+            return {
+                sameDoc: Boolean(window.__priorDocMarker),
+                timeOrigin: performance.timeOrigin,
+                hash: location.hash,
+                title: document.getElementById('workspace-title').textContent,
+                acctHidden: document.getElementById('account-select-wrap').hidden,
+                backVisible: !document.getElementById('settings-back-btn').hidden,
+                qualityBannerHidden: document.getElementById('quality-banner').hidden,
+                refreshNoticeHidden: document.getElementById('refresh-notice').hidden,
+                visible: document.getElementById('settings-visible-accounts').textContent,
+                accountsFetches: acctEntries.length,
+                completedFetches: acctEntries.filter(e => e.responseEnd > 0).length,
+            };
+        })()""")
+        assert state['sameDoc'] is False and state['timeOrigin'] > prior['timeOrigin'], (prior, state)
+        assert state['hash'] == '#settings' and state['title'] == '设置', state
+        assert state['acctHidden'] is True and state['backVisible'] is True, state
+        assert state['qualityBannerHidden'] is True and state['refreshNoticeHidden'] is True, state
+        assert state['accountsFetches'] == 1 and state['completedFetches'] == 1, state
+        assert 'acct_primary' in state['visible'] and 'acct_secondary' in state['visible'], state
+
+        # 2. Back button returns to default business view (#overview) and restores business refresh notice without extra /api/accounts fetch
+        await evaluate("window.__freshDocMarker = true; document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && document.getElementById('settings-view').hidden && location.hash === '#overview'")
+        await wait("!document.getElementById('refresh-notice').hidden")
+        before_same_nav = await evaluate("""(() => {
+            const acctEntries = performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/accounts'));
+            return {
+                sameDoc: Boolean(window.__freshDocMarker),
+                count: acctEntries.length,
+                completed: acctEntries.filter(e => e.responseEnd > 0).length,
+            };
+        })()""")
+        assert before_same_nav['sameDoc'] is True and before_same_nav['count'] == 1 and before_same_nav['completed'] == 1, before_same_nav
+
+        # 3. Same-document navigation from #overview -> #settings adds strictly ONE completed /api/accounts read
+        await evaluate("document.getElementById('account-menu-btn').click()")
+        await wait("!document.getElementById('account-menu').hidden")
+        await evaluate("document.getElementById('open-settings-btn').click()")
+        await wait(
+            "!document.getElementById('settings-view').hidden "
+            "&& location.hash === '#settings' "
+            "&& !document.getElementById('settings-futu-retry').disabled "
+            "&& performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/accounts') && e.responseEnd > 0).length >= 2"
+        )
+        await asyncio.sleep(0.25)
+        after_same_nav = await evaluate("""(() => {
+            const acctEntries = performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/accounts'));
+            return {
+                sameDoc: Boolean(window.__freshDocMarker),
+                count: acctEntries.length,
+                completed: acctEntries.filter(e => e.responseEnd > 0).length,
+                refreshNoticeHidden: document.getElementById('refresh-notice').hidden,
+            };
+        })()""")
+        assert after_same_nav['sameDoc'] is True, after_same_nav
+        assert after_same_nav['count'] == before_same_nav['count'] + 1, (before_same_nav, after_same_nav)
+        assert after_same_nav['completed'] == before_same_nav['completed'] + 1, (before_same_nav, after_same_nav)
+        assert after_same_nav['refreshNoticeHidden'] is True, after_same_nav
+
+        # Return to #overview cleanly for harness teardown without extra /api/accounts read
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && document.getElementById('settings-view').hidden && location.hash === '#overview'")
+        await wait("!document.getElementById('refresh-notice').hidden")
+        assert await evaluate("performance.getEntriesByType('resource').filter(e => e.name.endsWith('/api/accounts')).length") == after_same_nav['count']
+
+    run_chrome_flow(tmp_path / 'chrome-v18-settings-deeplink', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_v18_listener_poll_notice_survives_navigation_settings_and_clears_on_account_switch_chrome(tmp_path):
+    """Regression for settings-r1 Finding 01: polled update notice survives cross-view navigation & Settings round-trip, updates while hidden in Settings, clears on fresh load or account switch."""
+    async def flow(send, evaluate, wait):
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+        script_reg = await send('Page.addScriptToEvaluateOnNewDocument', {'source': """(() => {
+            const origSetInterval = window.setInterval;
+            window.setInterval = function (fn, ms, ...rest) {
+                if (ms === 15000) window.__listenerPollFn = fn;
+                return origSetInterval.call(this, fn, ms, ...rest);
+            };
+            window.__pollVer = 'ver-A';
+            window.__overviewVer = 'ver-A';
+            window.__pollReqs = [];
+            window.__delayNextAccounts = false;
+            window.__releaseDelayedAccounts = null;
+            const origFetch = window.fetch;
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                const m = (opts.method || 'GET').toUpperCase();
+                window.__pollReqs.push({ method: m, url: s });
+                if (s.includes('/api/accounts/acct_primary/overview') && m === 'GET') {
+                    const resp = await origFetch(url, opts);
+                    const data = await resp.json();
+                    data.sync_status = {
+                        online_sync_at_bj: '2026-12-18 09:00:00',
+                        futu_refresh: { available: true, status: 'ok', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                        futu_listener: { mode: 'active', enabled: true, available: true, change_version: window.__overviewVer, has_error: false, blocked: false },
+                    };
+                    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.endsWith('/api/accounts') && m === 'GET') {
+                    if (window.__delayNextAccounts) {
+                        window.__delayNextAccounts = false;
+                        await new Promise(resolve => { window.__releaseDelayedAccounts = resolve; });
+                    }
+                    const resp = await origFetch(url, opts);
+                    const data = await resp.json();
+                    for (const a of data.accounts || []) {
+                        if (a.account_id === 'acct_primary') {
+                            a.sync_status = {
+                                online_sync_at_bj: '2026-12-18 09:05:00',
+                                futu_refresh: { available: true, status: 'ok', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                                futu_listener: { mode: 'active', enabled: true, available: true, change_version: window.__pollVer, has_error: false, blocked: false },
+                            };
+                        } else if (a.account_id === 'acct_secondary') {
+                            a.sync_status = {
+                                online_sync_at_bj: '2026-12-18 09:00:00',
+                                futu_refresh: { available: true, status: 'ok', pending_count: 0, running_count: 0, has_error: false, latest_error: null },
+                                futu_listener: { mode: 'off', enabled: false, available: true, change_version: null, has_error: false, blocked: false },
+                            };
+                        }
+                    }
+                    return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return origFetch(url, opts);
+            };
+        })()"""})
+        origin = await evaluate("location.origin")
+        await send('Page.navigate', {'url': f'{origin}/?polltest=1#overview'})
+        await send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': script_reg['identifier']})
+        await wait("document.body && document.body.dataset.page === 'workspace' && typeof window.__listenerPollFn === 'function' && document.querySelectorAll('#kpi-grid .kpi').length === 8")
+        assert await evaluate("document.getElementById('refresh-notice').hidden") is True
+
+        # 1. Poll observes ver-B (changed from overview's ver-A) -> shows '数据已更新，请手动刷新页面查看。'
+        await evaluate("window.__pollVer = 'ver-B'; void window.__listenerPollFn(); true")
+        await wait("!document.getElementById('refresh-notice').hidden && document.getElementById('refresh-notice').textContent.includes('数据已更新')")
+
+        # 2. Cross-business-view navigation (Holdings -> Cash -> Overview) MUST preserve the polled notice!
+        for view_name, view_id in [('holdings', 'holdings-view'), ('cash', 'cash-view'), ('overview', 'overview-view')]:
+            await evaluate(f"document.querySelector('#workspace-nav [data-view={view_name}]').click()")
+            await wait(f"!document.getElementById('{view_id}').hidden")
+            snap = await evaluate("({ hidden: document.getElementById('refresh-notice').hidden, text: document.getElementById('refresh-notice').textContent })")
+            assert snap['hidden'] is False and '数据已更新' in snap['text'], (view_name, snap)
+
+        # 3. Enter Settings -> hidden while in Settings; return via back button -> STILL visible!
+        await evaluate("document.getElementById('account-menu-btn').click(); document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden && document.getElementById('refresh-notice').hidden")
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && !document.getElementById('refresh-notice').hidden && document.getElementById('refresh-notice').textContent.includes('数据已更新')")
+
+        # 4. Reload fresh overview at ver-B -> clears notice; then enter Settings, receive ver-C poll while hidden in Settings -> returning reveals notice!
+        await evaluate("window.__overviewVer = 'ver-B'; window.__pollVer = 'ver-B'; document.getElementById('investment-account').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('refresh-notice').hidden")
+        await evaluate("document.getElementById('account-menu-btn').click(); document.getElementById('open-settings-btn').click()")
+        await wait("!document.getElementById('settings-view').hidden")
+        await evaluate("window.__pollVer = 'ver-C'; void window.__listenerPollFn(); true")
+        await wait("document.getElementById('refresh-notice').dataset.message && document.getElementById('refresh-notice').dataset.message.includes('数据已更新')")
+        assert await evaluate("document.getElementById('refresh-notice').hidden") is True
+        await evaluate("document.getElementById('settings-back-btn').click()")
+        await wait("!document.getElementById('overview-view').hidden && !document.getElementById('refresh-notice').hidden && document.getElementById('refresh-notice').textContent.includes('数据已更新')")
+
+        # 5. Start an in-flight poll for acct_primary, switch to acct_secondary, release stale poll -> notice clears immediately and acct_secondary NEVER inherits acct_primary's notice!
+        await evaluate("window.__pollVer = 'ver-D'; window.__delayNextAccounts = true; void window.__listenerPollFn(); true")
+        await wait("typeof window.__releaseDelayedAccounts === 'function'")
+        await evaluate("(() => { const s = document.getElementById('investment-account'); s.value = 'acct_secondary'; s.dispatchEvent(new Event('change')); })()")
+        await wait("document.getElementById('refresh-notice').hidden")
+        await evaluate("window.__releaseDelayedAccounts(); window.__releaseDelayedAccounts = null")
+        await wait("document.getElementById('investment-account').value === 'acct_secondary' && document.querySelectorAll('#kpi-grid .kpi').length === 8")
+        assert await evaluate("document.getElementById('refresh-notice').hidden && document.getElementById('refresh-notice').textContent === ''") is True
+
+        # 6. Zero non-GET requests across the entire polling/navigation/settings flow
+        reqs = await evaluate("window.__pollReqs")
+        non_get = [r for r in reqs if r['method'] != 'GET']
+        assert non_get == [], f'Unexpected non-GET requests: {non_get}'
+
+    run_chrome_flow(tmp_path / 'chrome-v18-listener-poll-nav', flow)

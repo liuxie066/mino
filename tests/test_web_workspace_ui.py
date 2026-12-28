@@ -876,15 +876,16 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
             const sb = document.querySelector('.sidebar').getBoundingClientRect();
             const m = document.getElementById('account-menu').getBoundingClientRect();
             const items = [...document.querySelectorAll('#account-menu .account-menu-item')];
-            const themeIcon = items[0].querySelector('svg').getBoundingClientRect();
-            const themeLabel = items[0].querySelector('span').getBoundingClientRect();
+            const themeBtn = document.getElementById('workspace-theme-toggle');
+            const themeIcon = themeBtn.querySelector('svg').getBoundingClientRect();
+            const themeLabel = themeBtn.querySelector('span').getBoundingClientRect();
             return {
                 withinSidebar: m.right <= sb.right + 1,
                 svgs: items.map(b => b.querySelectorAll('svg').length),
                 iconRightOfText: themeIcon.left > themeLabel.right,
             };
         })()""")
-        assert menu['withinSidebar'] and menu['svgs'] == [1, 0, 0] and menu['iconRightOfText'], menu
+        assert menu['withinSidebar'] and menu['svgs'] == [0, 1, 0, 0] and menu['iconRightOfText'], menu
         await evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
         assert await evaluate("document.getElementById('account-menu').hidden && document.activeElement===document.getElementById('account-menu-btn')")
 

@@ -289,14 +289,54 @@ document.addEventListener('DOMContentLoaded', function onReady() {
     var confirmPwInput = document.getElementById('confirm-password');
 
     var pcMedia = window.matchMedia ? window.matchMedia('(min-width: 900px)') : null;
+    var settingsThemeBtns = Array.from(document.querySelectorAll('#settings-theme-group [data-theme-pref]'));
+    var settingsPwBtn = document.getElementById('settings-change-pw-btn');
+    var settingsLogoutBtn = document.getElementById('settings-logout-btn');
+
+    function getThemePref() {
+      try {
+        var saved = window.localStorage.getItem('mino_web_theme');
+        if (saved === 'light' || saved === 'dark') return saved;
+      } catch (_err) {
+        /* Ignore storage restrictions */
+      }
+      var explicit = document.documentElement.dataset.theme;
+      if (explicit === 'light' || explicit === 'dark') return explicit;
+      return 'system';
+    }
+
+    function applyThemePref(pref) {
+      if (pref === 'light' || pref === 'dark') {
+        document.documentElement.dataset.theme = pref;
+        try {
+          window.localStorage.setItem('mino_web_theme', pref);
+        } catch (_err) {
+          /* Ignore storage write restrictions */
+        }
+      } else {
+        delete document.documentElement.dataset.theme;
+        try {
+          window.localStorage.removeItem('mino_web_theme');
+        } catch (_err) {
+          /* Ignore storage write restrictions */
+        }
+      }
+      syncThemeBtn();
+    }
 
     function syncThemeBtn() {
       var dark = getActiveTheme() === 'dark';
+      var pref = getThemePref();
       var isPc = Boolean(pcMedia && pcMedia.matches);
       var metaTheme = document.getElementById('meta-theme-color');
       if (metaTheme) {
         metaTheme.setAttribute('content', isPc ? (dark ? '#090E17' : '#F2F5FA') : (dark ? '#0B1018' : '#F7F8FA'));
       }
+      settingsThemeBtns.forEach(function syncSettingsTheme(btn) {
+        var on = btn.dataset.themePref === pref;
+        btn.setAttribute('aria-pressed', String(on));
+        btn.classList.toggle('is-active', on);
+      });
       if (!themeBtn) {
         return;
       }
@@ -321,16 +361,15 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       });
     });
 
+    settingsThemeBtns.forEach(function bindSettingsTheme(btn) {
+      btn.addEventListener('click', function onSelectThemePref() {
+        applyThemePref(btn.dataset.themePref || 'system');
+      });
+    });
+
     if (themeBtn) {
       themeBtn.addEventListener('click', function onToggleTheme() {
-        var next = getActiveTheme() === 'dark' ? 'light' : 'dark';
-        document.documentElement.dataset.theme = next;
-        try {
-          window.localStorage.setItem('mino_web_theme', next);
-        } catch (_err) {
-          /* Ignore storage write restrictions */
-        }
-        syncThemeBtn();
+        applyThemePref(getActiveTheme() === 'dark' ? 'light' : 'dark');
       });
       syncThemeBtn();
       new MutationObserver(syncThemeBtn).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
@@ -397,42 +436,53 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       });
     }
 
+    function openPasswordDialog(returnTargetId) {
+      if (!pwDialog) return;
+      var acctMenu = document.getElementById('account-menu');
+      var acctBtn = document.getElementById('account-menu-btn');
+      var qPop = document.getElementById('quality-popover');
+      if (acctMenu) acctMenu.hidden = true;
+      if (acctBtn) acctBtn.setAttribute('aria-expanded', 'false');
+      if (qPop && !qPop.hidden) {
+        qPop.hidden = true;
+        ['snapshot-time', 'quality-btn', 'quality-banner-detail'].forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.setAttribute('aria-expanded', 'false');
+        });
+      }
+      document.querySelectorAll('.mino-select.is-dropdown-open').forEach(function (wrap) {
+        wrap.classList.remove('is-dropdown-open', 'is-flip-right');
+        var trig = wrap.querySelector('.mino-select-trigger');
+        var menu = wrap.querySelector('.mino-select-menu');
+        if (trig) trig.setAttribute('aria-expanded', 'false');
+        if (menu) menu.hidden = true;
+      });
+      document.querySelectorAll('dialog[open]').forEach(function (other) {
+        if (other !== pwDialog) {
+          other.dataset.suppressFocusReturn = 'true';
+          other.close();
+        }
+      });
+      delete pwDialog.dataset.suppressFocusReturn;
+      pwDialog.dataset.returnFocusId = returnTargetId || 'account-menu-btn';
+      resetPwFormState();
+      pwDialog.dispatchEvent(new Event('pw-opened'));
+      if (typeof pwDialog.showModal === 'function') {
+        pwDialog.showModal();
+      }
+      if (curPwInput) {
+        curPwInput.focus();
+      }
+    }
+
     if (openPwBtn && pwDialog) {
       openPwBtn.addEventListener('click', function onOpenPw() {
-        var acctMenu = document.getElementById('account-menu');
-        var acctBtn = document.getElementById('account-menu-btn');
-        var qPop = document.getElementById('quality-popover');
-        if (acctMenu) acctMenu.hidden = true;
-        if (acctBtn) acctBtn.setAttribute('aria-expanded', 'false');
-        if (qPop && !qPop.hidden) {
-          qPop.hidden = true;
-          ['snapshot-time', 'quality-btn', 'quality-banner-detail'].forEach(function (id) {
-            var el = document.getElementById(id);
-            if (el) el.setAttribute('aria-expanded', 'false');
-          });
-        }
-        document.querySelectorAll('.mino-select.is-dropdown-open').forEach(function (wrap) {
-          wrap.classList.remove('is-dropdown-open', 'is-flip-right');
-          var trig = wrap.querySelector('.mino-select-trigger');
-          var menu = wrap.querySelector('.mino-select-menu');
-          if (trig) trig.setAttribute('aria-expanded', 'false');
-          if (menu) menu.hidden = true;
-        });
-        document.querySelectorAll('dialog[open]').forEach(function (other) {
-          if (other !== pwDialog) {
-            other.dataset.suppressFocusReturn = 'true';
-            other.close();
-          }
-        });
-        delete pwDialog.dataset.suppressFocusReturn;
-        resetPwFormState();
-        pwDialog.dispatchEvent(new Event('pw-opened'));
-        if (typeof pwDialog.showModal === 'function') {
-          pwDialog.showModal();
-        }
-        if (curPwInput) {
-          curPwInput.focus();
-        }
+        openPasswordDialog('account-menu-btn');
+      });
+    }
+    if (settingsPwBtn && pwDialog) {
+      settingsPwBtn.addEventListener('click', function onOpenPwFromSettings() {
+        openPasswordDialog('settings-change-pw-btn');
       });
     }
 
@@ -513,32 +563,41 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       });
     }
 
-    if (logoutBtn) {
-      logoutBtn.addEventListener('click', async function onLogout() {
-        logoutBtn.disabled = true;
-        try {
-          var response = await window.fetch('/api/logout', {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-CSRF-Token': csrfToken,
-            },
-            body: '{}',
-          });
-          var data = await parseJsonSafe(response);
-          if (response.ok && data && data.success === true) {
-            window.location.assign('/login');
-            return;
-          }
-          if (response.status === 401 && data && data.error_code === 'AUTH_REQUIRED') {
-            returnToLogin('expired');
-            return;
-          }
-        } catch (_err) {
-          // The request may have reached the server.
+    async function performLogout(triggerBtn) {
+      if (triggerBtn) triggerBtn.disabled = true;
+      try {
+        var response = await window.fetch('/api/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          body: '{}',
+        });
+        var data = await parseJsonSafe(response);
+        if (response.ok && data && data.success === true) {
+          window.location.assign('/login');
+          return;
         }
-        returnToLogin('logout-unknown');
+        if (response.status === 401 && data && data.error_code === 'AUTH_REQUIRED') {
+          returnToLogin('expired');
+          return;
+        }
+      } catch (_err) {
+        // The request may have reached the server.
+      }
+      returnToLogin('logout-unknown');
+    }
+
+    if (logoutBtn) {
+      logoutBtn.addEventListener('click', function onLogout() {
+        performLogout(logoutBtn);
+      });
+    }
+    if (settingsLogoutBtn) {
+      settingsLogoutBtn.addEventListener('click', function onSettingsLogout() {
+        performLogout(settingsLogoutBtn);
       });
     }
   }
@@ -560,7 +619,9 @@ document.addEventListener('DOMContentLoaded', function () {
     account: '',
     defaultAccount: '',
     accounts: [],
+    accountsLoaded: false,
     view: 'overview',
+    lastBusinessView: 'overview',
     range: 'ytd',
     customStart: '',
     customEnd: '',
@@ -891,6 +952,32 @@ document.addEventListener('DOMContentLoaded', function () {
   function showNotice(id, text, opts = {}) {
     const notice = $(id);
     if (!notice) return;
+    if (id === 'refresh-notice') {
+      const msg = text || '';
+      const wantLink = Boolean(msg && opts && opts.settingsLink);
+      if (notice.dataset.message !== msg || notice.dataset.settingsLink !== String(wantLink)) {
+        notice.dataset.message = msg;
+        notice.dataset.settingsLink = String(wantLink);
+        if (!msg) {
+          notice.textContent = '';
+        } else {
+          notice.replaceChildren(icon('alert', { size: 16 }), node('span', msg, 'notice-msg'));
+          if (wantLink) {
+            const btn = node('button', '查看同步', 'notice-inline-link');
+            btn.type = 'button';
+            btn.id = 'refresh-go-settings';
+            btn.append(icon('chevron-right'));
+            btn.addEventListener('click', () => {
+              setView('settings');
+              if ($('workspace-main')) $('workspace-main').focus({ preventScroll: true });
+            });
+            notice.append(btn);
+          }
+        }
+      }
+      notice.hidden = !msg || state.view === 'settings';
+      return;
+    }
     notice.textContent = text || '';
     notice.classList.toggle('is-muted', Boolean(opts && opts.muted));
     if (text && !(opts && opts.plain) && id !== 'cash-delete-notice' && id !== 'effect-notice') {
@@ -1361,6 +1448,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const h = (window.location.hash || '').split('?')[0].toLowerCase();
     if (h === '#holdings') return 'holdings';
     if (h === '#cashflows' || h === '#cash') return 'cash';
+    if (h === '#settings') return 'settings';
     return 'overview';
   }
   function readInitialUrlState() {
@@ -1407,7 +1495,9 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     syncNavLinkHrefs();
     if (!state.urlHydrated) return;
-    const spec = VIEWS.find(v => v[0] === state.view) || VIEWS[0];
+    const spec = state.view === 'settings'
+      ? ['settings', '设置', '设置', '#settings']
+      : (VIEWS.find(v => v[0] === state.view) || VIEWS[0]);
     const params = new URLSearchParams();
     if (state.account && state.defaultAccount && state.account !== state.defaultAccount) {
       params.set('account', state.account);
@@ -1447,16 +1537,163 @@ document.addEventListener('DOMContentLoaded', function () {
       syncUrlState();
     }, 150);
   }
+  function describeFutuSyncAccount(accountItem) {
+    const sync = (accountItem && accountItem.sync_status) || {};
+    const refresh = sync.futu_refresh || {};
+    const listener = sync.futu_listener || {};
+    const activeListener = listener.mode === 'active' && Boolean(listener.enabled);
+    const formattedSync = formatBjTime(sync.online_sync_at_bj);
+    const hasSyncTime = Boolean(sync.online_sync_at_bj && formattedSync);
+    const syncTime = hasSyncTime ? formattedSync : '—';
+    if (activeListener && listener.blocked) {
+      return { status: '同步异常', detail: '成交监听受阻，仍有旧刷新待处理', warn: true, syncTime };
+    }
+    if (activeListener && listener.has_error) {
+      return { status: '同步异常', detail: '成交监听暂不可用，系统将自动重试', warn: true, syncTime };
+    }
+    if (activeListener && listener.available === false) {
+      return { status: '监听状态不可用', detail: '未能读取成交监听状态', warn: true, syncTime };
+    }
+    if (refresh.status === 'error' || refresh.has_error) {
+      const reason = (refresh.latest_error && refresh.latest_error.reason_summary) || '最近一次刷新未完成，系统将自动重试';
+      return { status: '同步异常', detail: reason, warn: true, syncTime };
+    }
+    if (refresh.status === 'syncing') {
+      return { status: '同步中', detail: '', warn: false, syncTime };
+    }
+    if (refresh.status === 'ok' && refresh.available === true) {
+      return { status: hasSyncTime ? '最近一次同步正常' : '未见同步异常', detail: '', warn: false, syncTime };
+    }
+    return { status: '状态不可用', detail: '', warn: false, syncTime };
+  }
+
+  let settingsFutuError = false;
+  function setSettingsFutuNotice(hasError) {
+    settingsFutuError = Boolean(hasError);
+    const bar = $('settings-futu-notice');
+    const txt = $('settings-futu-notice-text');
+    if (!bar || !txt) return;
+    if (!settingsFutuError) {
+      txt.textContent = '';
+      bar.hidden = true;
+      return;
+    }
+    txt.textContent = state.accountsLoaded
+      ? '未能刷新最新同步状态，当前展示上次读取结果。'
+      : '暂时无法读取账户与同步状态。';
+    bar.hidden = false;
+  }
+
+  function renderSettingsView(accountsList = state.accounts) {
+    const futuHost = $('settings-futu-list');
+    const visibleEl = $('settings-visible-accounts');
+    const list = Array.isArray(accountsList) ? accountsList : [];
+    if (visibleEl) {
+      if (!state.accountsLoaded && !list.length) {
+        visibleEl.textContent = settingsFutuError ? '—' : '正在读取…';
+      } else {
+        visibleEl.textContent = list.length
+          ? list.map(a => a.display_name || a.account_id || a.account || '').filter(Boolean).join('、')
+          : '暂无可见投资账户';
+      }
+    }
+    if (!futuHost) return;
+    futuHost.replaceChildren();
+    if (!list.length) {
+      if (!state.accountsLoaded && settingsFutuError) return;
+      const emptyRow = node('div', undefined, 'setting-row');
+      emptyRow.append(node('span', state.accountsLoaded ? '暂无可见投资账户' : '正在读取…', 'setting-row-desc'));
+      futuHost.append(emptyRow);
+      return;
+    }
+    for (const acct of list) {
+      const row = node('div', undefined, 'setting-row settings-sync-row');
+      const info = node('div', undefined, 'setting-row-info');
+      const name = acct.display_name || acct.account_id || acct.account || '—';
+      const titleEl = node('div', name, 'setting-row-title');
+      titleEl.setAttribute('translate', 'no');
+      info.append(titleEl);
+      const idText = acct.account_id || acct.account || '';
+      if (idText && idText !== name) {
+        const subId = node('div', idText, 'setting-row-desc');
+        subId.setAttribute('translate', 'no');
+        info.append(subId);
+      }
+      const syncInfo = describeFutuSyncAccount(acct);
+      const statusWrap = node('div', undefined, 'settings-sync-meta');
+      statusWrap.append(node('span', syncInfo.status, 'settings-sync-status' + (syncInfo.warn ? ' is-warn' : '')));
+      statusWrap.append(node('span', '上次同步 ' + syncInfo.syncTime, 'settings-sync-time'));
+      if (syncInfo.detail) {
+        statusWrap.append(node('span', syncInfo.detail, 'settings-sync-detail'));
+      }
+      row.append(info, statusWrap);
+      futuHost.append(row);
+    }
+  }
+
+  let settingsLoadSeq = 0;
+  async function loadSettingsAccounts() {
+    renderSettingsView(state.accounts);
+    const seq = ++settingsLoadSeq;
+    const retryBtn = $('settings-futu-retry');
+    if (retryBtn) retryBtn.disabled = true;
+    try {
+      const data = await api('/api/accounts');
+      if (!data || seq !== settingsLoadSeq || state.view !== 'settings') return;
+      state.accounts = data.accounts || [];
+      state.accountsLoaded = true;
+      setSettingsFutuNotice(false);
+      renderSettingsView(state.accounts);
+    } catch (_err) {
+      if (seq !== settingsLoadSeq || state.view !== 'settings') return;
+      setSettingsFutuNotice(true);
+      renderSettingsView(state.accounts);
+    } finally {
+      if (seq === settingsLoadSeq && retryBtn) retryBtn.disabled = false;
+    }
+  }
+
   function setView(view, updateHash = true) {
     if (typeof handlePcBreakpointChange === 'function') handlePcBreakpointChange();
-    const spec = VIEWS.find(v => v[0] === view) || VIEWS[0];
+    const isSettings = view === 'settings';
+    const spec = isSettings
+      ? ['settings', '设置', '设置', '#settings']
+      : (VIEWS.find(v => v[0] === view) || VIEWS[0]);
+    if (!isSettings) state.lastBusinessView = spec[0];
     state.view = spec[0];
-    for (const name of ['overview', 'holdings', 'cash']) $(name + '-view').hidden = name !== state.view;
+    for (const name of ['overview', 'holdings', 'cash', 'settings']) {
+      const el = $(name + '-view');
+      if (el) el.hidden = name !== state.view;
+    }
     $('workspace-title').textContent = spec[2];
     document.querySelectorAll('#workspace-nav .nav-item').forEach(a => {
       if (a.dataset.view === state.view) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     });
+    const settingsBtn = $('open-settings-btn');
+    if (settingsBtn) {
+      if (isSettings) settingsBtn.setAttribute('aria-current', 'page');
+      else settingsBtn.removeAttribute('aria-current');
+    }
+    const qualityAnchor = document.querySelector('.quality-anchor');
+    if (qualityAnchor) qualityAnchor.hidden = isSettings;
+    const acctWrap = $('account-select-wrap');
+    if (acctWrap) acctWrap.hidden = isSettings;
+    const backBtn = $('settings-back-btn');
+    if (backBtn) backBtn.hidden = !isSettings;
+    const refreshNotice = $('refresh-notice');
+    if (refreshNotice) {
+      refreshNotice.hidden = isSettings || !refreshNotice.dataset.message;
+    }
+    if (isSettings) {
+      closeQualityPopover(false);
+      closeAllCustomSelects();
+      $('quality-banner').hidden = true;
+      $('quality-btn').hidden = true;
+      if ($('quality-meta-sep')) $('quality-meta-sep').hidden = true;
+      if (state.accountsLoaded) loadSettingsAccounts();
+      else renderSettingsView(state.accounts);
+    }
     if (updateHash) {
       if (state.urlHydrated) {
         syncUrlState(true);
@@ -1464,9 +1701,11 @@ document.addEventListener('DOMContentLoaded', function () {
         try { window.history.replaceState(null, '', window.location.pathname + window.location.search + spec[3]); } catch (_e) { /* ignore */ }
       }
     }
-    renderHeaderContext();
-    renderQualityChrome();
-    if (state.view === 'cash') syncCashBlockerAction();
+    if (!isSettings) {
+      renderHeaderContext();
+      renderQualityChrome();
+      if (state.view === 'cash') syncCashBlockerAction();
+    }
     if (state.view === 'holdings' && (state.holdings || state.manualHoldings)) renderHoldings();
     if (state.view === 'overview' && state.series.length) renderChart();
   }
@@ -1501,6 +1740,25 @@ document.addEventListener('DOMContentLoaded', function () {
     setView('holdings');
   });
   $('overview-go-cash').addEventListener('click', () => setView('cash'));
+  if ($('open-settings-btn')) {
+    $('open-settings-btn').addEventListener('click', () => {
+      $('account-menu').hidden = true;
+      $('account-menu-btn').setAttribute('aria-expanded', 'false');
+      setView('settings');
+      if ($('workspace-main')) $('workspace-main').focus({ preventScroll: true });
+    });
+  }
+  if ($('settings-back-btn')) {
+    $('settings-back-btn').addEventListener('click', () => {
+      setView(state.lastBusinessView || 'overview');
+      if ($('workspace-main')) $('workspace-main').focus({ preventScroll: true });
+    });
+  }
+  if ($('settings-futu-retry')) {
+    $('settings-futu-retry').addEventListener('click', () => {
+      loadSettingsAccounts();
+    });
+  }
   function prefersReducedMotion() {
     return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
@@ -1561,7 +1819,9 @@ document.addEventListener('DOMContentLoaded', function () {
       delete pwDialogEl.dataset.suppressFocusReturn;
       return;
     }
-    $('account-menu-btn').focus({ preventScroll: true });
+    const targetId = pwDialogEl.dataset.returnFocusId || 'account-menu-btn';
+    const target = $(targetId) || $('account-menu-btn');
+    if (target && target.isConnected && !target.hidden) target.focus({ preventScroll: true });
   };
   pwDialogEl.addEventListener('pw-opened', () => { pwFocusCloseHandled = false; });
   pwDialogEl.addEventListener('close', handlePwDialogCloseFocus);
@@ -1801,7 +2061,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const inlineBtn = $('quality-btn');
     const sep = $('quality-meta-sep');
     banner.classList.toggle('is-clickable', isPcViewport());
-    if (!q || q.overall_status === 'trusted') {
+    if (state.view === 'settings' || !q || q.overall_status === 'trusted') {
       banner.hidden = true;
       inlineBtn.hidden = true;
       if (sep) sep.hidden = true;
@@ -1939,13 +2199,22 @@ document.addEventListener('DOMContentLoaded', function () {
     const refresh = (sync && sync.futu_refresh) || {};
     const active = listener.mode === 'active' && listener.enabled;
     let message = '';
-    if (active && listener.blocked) message = '富途成交监听尚未接管：仍有旧刷新请求待处理。';
-    else if (active && listener.has_error) message = '富途成交监听暂不可用，系统将自动重试。当前展示已保存的数据。';
-    else if (refresh.status === 'error') message = '富途最近刷新未完成，系统将自动重试。当前展示已保存的数据。';
-    else if (active && compareVersion && listener.change_version && listener.change_version !== listenerVersion) {
+    let showSettingsLink = false;
+    if (active && listener.blocked) {
+      message = '富途成交监听尚未接管：仍有旧刷新请求待处理。';
+      showSettingsLink = true;
+    } else if (active && listener.has_error) {
+      message = '富途成交监听暂不可用，系统将自动重试。';
+      showSettingsLink = true;
+    } else if (refresh.status === 'error') {
+      message = '富途最近刷新未完成，系统将自动重试。';
+      showSettingsLink = true;
+    } else if (active && compareVersion && listener.change_version && listener.change_version !== listenerVersion) {
       message = '数据已更新，请手动刷新页面查看。';
-    } else if (refresh.status === 'syncing') message = '富途数据正在刷新或排队中，当前展示已保存的数据。';
-    showNotice('refresh-notice', message);
+    } else if (refresh.status === 'syncing') {
+      message = '富途数据正在刷新或排队中。';
+    }
+    showNotice('refresh-notice', message, showSettingsLink ? { settingsLink: true } : undefined);
   }
 
   function renderOverviewUpdate(update) {
@@ -7737,9 +8006,21 @@ document.addEventListener('DOMContentLoaded', function () {
   setView(viewFromHash(), false);
 
   guarded(async () => {
-    const data = await api('/api/accounts');
+    let data;
+    try {
+      data = await api('/api/accounts');
+    } catch (err) {
+      if (state.view === 'settings') {
+        setSettingsFutuNotice(true);
+        renderSettingsView(state.accounts);
+      }
+      throw err;
+    }
     if (!data) return;
     state.accounts = data.accounts || [];
+    state.accountsLoaded = true;
+    setSettingsFutuNotice(false);
+    renderSettingsView(state.accounts);
     // Account dropdown shows ONLY account name both collapsed and expanded
     const acctId = r => r.account_id || r.account || '';
     const defaultAcct = state.accounts.some(r => acctId(r) === data.default_account)
