@@ -589,6 +589,10 @@ document.addEventListener('DOMContentLoaded', function () {
     holdingsSeq: 0,
     manualHoldingsSeq: 0,
     cashSeq: 0,
+    overviewSeq: 0,
+    navBlockerReadSeq: 0,
+    navBlockersSeq: 0,
+    navBlockers: null,
   };
 
   const CATEGORY_LABELS = {
@@ -701,6 +705,23 @@ document.addEventListener('DOMContentLoaded', function () {
     const unsigned = text.replace(/^[+-]/, '');
     const parts = unsigned.split('.');
     return { negative, intPart: parts[0].replace(/^0+(?=\d)/, '') || '0', fracPart: parts[1] || '' };
+  }
+  function parseOptionalDecimal(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'boolean') return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    return parseDecimalParts(text) ? text : null;
+  }
+  function decimalSub(a, b) {
+    const pa = parseDecimalParts(a), pb = parseDecimalParts(b);
+    if (!pa || !pb) return null;
+    const scale = Math.max(pa.fracPart.length, pb.fracPart.length);
+    const va = BigInt(pa.intPart + pa.fracPart.padEnd(scale, '0')) * (pa.negative ? -1n : 1n);
+    const vb = BigInt(pb.intPart + pb.fracPart.padEnd(scale, '0')) * (pb.negative ? -1n : 1n);
+    const diff = va - vb;
+    const abs = (diff < 0n ? -diff : diff).toString().padStart(scale + 1, '0');
+    return (diff < 0n ? '-' : '') + (scale ? abs.slice(0, -scale) + '.' + abs.slice(-scale) : abs);
   }
   function decimalSign(value) {
     const p = parseDecimalParts(value);
@@ -845,20 +866,53 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     el.textContent = text || '';
   }
-  function showNotice(id, text) {
+  function syncModalStatusRow(which) {
+    const row = $(which + '-status-row');
+    if (!row) return;
+    const notice = $(which === 'delete' ? 'cash-delete-notice' : 'effect-notice');
+    const retry = $(which + '-retry');
+    row.hidden = (!notice || notice.hidden) && (!retry || retry.hidden);
+  }
+  function setModalRetry(which, label, mode = '') {
+    const btn = $(which + '-retry');
+    if (!btn) return;
+    btn.disabled = false;
+    if (!label) {
+      btn.hidden = true;
+      if (which === 'delete') btn.dataset.mode = '';
+      syncModalStatusRow(which);
+      return;
+    }
+    btn.textContent = label;
+    if (which === 'delete') btn.dataset.mode = mode || 'preview';
+    btn.hidden = false;
+    syncModalStatusRow(which);
+  }
+  function showNotice(id, text, opts = {}) {
     const notice = $(id);
     if (!notice) return;
     notice.textContent = text || '';
-    if (text) notice.prepend(icon('alert', { size: 16 }));
+    notice.classList.toggle('is-muted', Boolean(opts && opts.muted));
+    if (text && !(opts && opts.plain) && id !== 'cash-delete-notice' && id !== 'effect-notice') {
+      notice.prepend(icon('alert', { size: 16 }));
+    }
     notice.hidden = !text;
+    if (id === 'cash-delete-notice') syncModalStatusRow('delete');
+    else if (id === 'effect-notice') syncModalStatusRow('effect');
   }
 
-  /* P2-9: Lightweight Non-Intrusive Toast (never steals focus) */
-  function showToast(message, kind = 'info', durationMs = 3200) {
+  /* P2-9 / V18: Lightweight Non-Intrusive Toast (~2.6s terminal success, never steals focus) */
+  function clearToasts() {
+    const host = $('mino-toast-host');
+    if (host) host.replaceChildren();
+  }
+  function showToast(message, kind = 'info', durationMs = 2600, ownerAccount = state.account) {
     const host = $('mino-toast-host');
     if (!host || !message) return;
+    if (ownerAccount && ownerAccount !== state.account) return;
     while (host.children.length >= 3) host.firstElementChild.remove();
     const toast = node('div', message, 'mino-toast' + (kind === 'warn' ? ' is-warn' : ''));
+    if (ownerAccount) toast.dataset.account = ownerAccount;
     host.append(toast);
     requestAnimationFrame(() => toast.classList.add('is-visible'));
     window.setTimeout(() => {
@@ -929,7 +983,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const host = $('cash-summary');
     if (!host) return;
     host.setAttribute('aria-busy', 'true');
-    host.replaceChildren(...Array.from({ length: 3 }, (_, idx) => {
+    host.replaceChildren(...Array.from({ length: 4 }, (_, idx) => {
       const box = node('div', undefined, 'cash-stat-skeleton');
       box.setAttribute('aria-hidden', 'true');
       box.append(
@@ -963,13 +1017,12 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     sk.hidden = !show;
   }
-  function clearAllSkeletons() {
+  function clearOverviewOnlySkeletons() {
     const kpiHost = $('kpi-grid');
     if (kpiHost && kpiHost.querySelector('.kpi-skeleton')) {
       kpiHost.removeAttribute('aria-busy');
       kpiHost.replaceChildren();
     }
-    clearChartSkeleton();
     for (const id of ['category-allocation', 'holdings-allocation']) {
       const host = $(id);
       if (host && host.querySelector('.alloc-skeleton')) {
@@ -977,6 +1030,18 @@ document.addEventListener('DOMContentLoaded', function () {
         host.replaceChildren();
       }
     }
+  }
+  function finalizeOverviewFailure(reqGen, ovSeq, err) {
+    if (reqGen !== state.generation || ovSeq !== state.overviewSeq) return false;
+    clearOverviewOnlySkeletons();
+    if (!state.overview) {
+      showNotice('business-notice', (err && err.message) || '总览指标暂不可用，请稍后刷新重试。');
+    }
+    return true;
+  }
+  function clearAllSkeletons() {
+    clearOverviewOnlySkeletons();
+    clearChartSkeleton();
     const cashSum = $('cash-summary');
     if (cashSum && cashSum.querySelector('.cash-stat-skeleton')) {
       cashSum.removeAttribute('aria-busy');
@@ -1180,6 +1245,11 @@ document.addEventListener('DOMContentLoaded', function () {
     return [...root.querySelectorAll('button:not([disabled]), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
       .filter(el => !el.hidden && !el.closest('[hidden]') && el.getClientRects().length > 0);
   }
+  function closeModal(dialog) {
+    if (!dialog) return;
+    if (dialog.open) dialog.close();
+    if (typeof dialog._handleClosed === 'function') dialog._handleClosed();
+  }
   function openModal(dialog, triggerEl, scrollEl, focusTarget = null) {
     closeAllCustomSelects();
     $('account-menu').hidden = true;
@@ -1193,8 +1263,11 @@ document.addEventListener('DOMContentLoaded', function () {
     });
     delete dialog.dataset.suppressFocusReturn;
     const main = document.querySelector('.business-main');
+    const actualTrigger = triggerEl || document.activeElement;
     dialogMeta.set(dialog, {
-      trigger: triggerEl || document.activeElement,
+      account: state.account,
+      trigger: actualTrigger,
+      triggerSnap: describeFocusTrigger(actualTrigger),
       winY: window.scrollY,
       mainTop: main ? main.scrollTop : 0,
       scrollEl: scrollEl || null,
@@ -1227,17 +1300,24 @@ document.addEventListener('DOMContentLoaded', function () {
           return;
         }
         if (!meta) return;
+        if (meta.account && meta.account !== state.account) return;
         const m = document.querySelector('.business-main');
         if (m) m.scrollTop = meta.mainTop;
         window.scrollTo(0, meta.winY);
         if (meta.scrollEl && meta.scrollEl.isConnected) meta.scrollEl.scrollLeft = meta.scrollLeft;
-        if (meta.trigger && meta.trigger.isConnected && typeof meta.trigger.focus === 'function') {
+        if (meta.trigger && meta.trigger.isConnected && !meta.trigger.disabled && !meta.trigger.closest('[hidden]') && typeof meta.trigger.focus === 'function') {
           meta.trigger.focus({ preventScroll: true });
+        } else if (meta.triggerSnap) {
+          restoreModalTriggerFocus(meta.triggerSnap);
         }
       };
+      dialog._handleClosed = handleDialogClosed;
       dialog.addEventListener('close', handleDialogClosed);
-      dialog.addEventListener('cancel', () => {
-        window.setTimeout(handleDialogClosed, 0);
+      dialog.addEventListener('cancel', e => {
+        if (e.defaultPrevented) return;
+        e.preventDefault();
+        dialog.close();
+        handleDialogClosed();
       });
     }
     dialog.showModal();
@@ -1348,8 +1428,8 @@ document.addEventListener('DOMContentLoaded', function () {
       if (q) params.set('q', q);
       if (!state.asOf && $('holding-include-zero') && $('holding-include-zero').checked) params.set('zero', '1');
     } else if (state.view === 'cash') {
-      const y = $('cash-year') ? $('cash-year').value : '';
-      const d = $('cash-type') ? $('cash-type').value : '';
+      const y = state.cashData ? ((state.cashAppliedFilter && state.cashAppliedFilter.year) || '') : ($('cash-year') ? $('cash-year').value : '');
+      const d = state.cashData ? ((state.cashAppliedFilter && state.cashAppliedFilter.type) || '') : ($('cash-type') ? $('cash-type').value : '');
       if (y) params.set('year', y);
       if (d) params.set('dir', d);
     }
@@ -1386,6 +1466,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     renderHeaderContext();
     renderQualityChrome();
+    if (state.view === 'cash') syncCashBlockerAction();
     if (state.view === 'holdings' && (state.holdings || state.manualHoldings)) renderHoldings();
     if (state.view === 'overview' && state.series.length) renderChart();
   }
@@ -1424,13 +1505,50 @@ document.addEventListener('DOMContentLoaded', function () {
     return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   }
 
-  $('cash-blocker-focus').addEventListener('click', () => {
-    const target = $('cash-pending');
-    if (target && !target.hidden) {
-      target.scrollIntoView({ behavior: (isPcViewport() && prefersReducedMotion()) ? 'auto' : 'smooth', block: 'nearest' });
-      const firstBtn = target.querySelector('button:not([disabled])');
-      if (firstBtn) firstBtn.focus({ preventScroll: true });
+  function findCashBlockerTarget() {
+    const candidates = [
+      '#cash-pending:not([hidden]) .cash-pending-bar:not([hidden]) button:not([disabled])',
+      '#cash-receipt-feed:not([hidden]) .cf-fb-check:not([disabled])',
+      '#cash-table tbody .cf-fb-check:not([disabled])',
+      '#cash-table tbody .row-act.is-primary:not([disabled])',
+      '#cash-hidden-tasks-btn:not([disabled])',
+    ];
+    for (const sel of candidates) {
+      const btns = document.querySelectorAll(sel);
+      for (const btn of btns) {
+        if (!btn.hidden && btn.getClientRects().length > 0) return btn;
+      }
     }
+    return null;
+  }
+
+  function focusCashBlockerTarget() {
+    const btn = findCashBlockerTarget();
+    if (!btn) return false;
+    const container = btn.closest('.cash-pending-bar, .cf-fb-mini, tr, .cash-stat') || btn;
+    container.scrollIntoView({ behavior: (isPcViewport() && prefersReducedMotion()) ? 'auto' : 'smooth', block: 'nearest' });
+    btn.focus({ preventScroll: true });
+    return true;
+  }
+
+  function syncCashBlockerAction() {
+    const focusBtn = $('cash-blocker-focus');
+    if (!focusBtn) return;
+    const bar = $('cash-nav-blocker');
+    if (!bar || bar.hidden) {
+      focusBtn.hidden = true;
+      return;
+    }
+    focusBtn.hidden = !findCashBlockerTarget();
+  }
+
+  $('cash-blocker-focus').addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    focusCashBlockerTarget();
+  });
+  $('cash-blocker-focus').addEventListener('click', () => {
+    focusCashBlockerTarget();
   });
 
   /* Account menu & popovers keyboard/click-outside */
@@ -1535,12 +1653,7 @@ document.addEventListener('DOMContentLoaded', function () {
       link.append(node('span', '查看待办核对'), icon('chevron-right'));
       link.addEventListener('click', () => {
         closeQualityPopover(false);
-        const target = $('cash-pending');
-        if (target && !target.hidden) {
-          target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'nearest' });
-          const firstBtn = target.querySelector('button:not([disabled])');
-          if (firstBtn) firstBtn.focus({ preventScroll: true });
-        }
+        focusCashBlockerTarget();
       });
       foot.append(link);
       return foot;
@@ -1711,9 +1824,25 @@ document.addEventListener('DOMContentLoaded', function () {
     }
   }
 
+  function navBlockerStatusText(blockers) {
+    if (!blockers) return '净值写入状态待核实';
+    const total = Number(blockers.total_blocker_count || 0);
+    const fxGapCount = Number(blockers.fx_gap_count || 0);
+    const paused = Boolean(blockers.nav_paused && total > 0);
+    if (paused) {
+      const notes = [];
+      if (fxGapCount > 0) notes.push('汇率证据待核验');
+      if (blockers.effects_available === false) notes.push('现金影响待核实');
+      return '净值写入已暂停' + (notes.length ? (' · ' + notes.join('、')) : '');
+    }
+    if (blockers.effects_available === false) return '净值写入状态待核实';
+    return '未发现净值阻断';
+  }
+
   function renderNavBlockers(blockers) {
-    const paused = Boolean(blockers && blockers.nav_paused && Number(blockers.total_blocker_count || 0) > 0);
     const total = Number((blockers && blockers.total_blocker_count) || 0);
+    const paused = Boolean(blockers && blockers.nav_paused && total > 0);
+    const unknownState = Boolean(blockers && !paused && blockers.effects_available === false);
     const fxCount = Number((blockers && blockers.pending_fx_count) || 0);
     const fxGapCount = Number((blockers && blockers.fx_gap_count) || 0);
     const effCount = Number((blockers && blockers.pending_effect_count) || 0);
@@ -1722,11 +1851,58 @@ document.addEventListener('DOMContentLoaded', function () {
     if (fxCount > 0) parts.push(fxCount + NBSP + '笔待补汇率');
     if (fxGapCount > 0) parts.push(fxGapCount + NBSP + '笔汇率证据待核验');
     const detail = parts.length ? ' · 含 ' + parts.join('、') : '';
-    const msg = '当前账户有 ' + total + NBSP + '项待处理阻断' + detail + '，后续正式净值写入已暂停';
+    const msg = paused
+      ? ('当前账户有 ' + total + NBSP + '项待处理阻断' + detail + '，后续正式净值写入已暂停')
+      : unknownState
+        ? '当前账户现金影响状态暂不可用，净值写入状态待核实'
+        : '';
     $('overview-nav-blocker-text').textContent = msg;
-    $('overview-nav-blocker').hidden = !paused;
+    $('overview-nav-blocker').hidden = !(paused || unknownState);
     $('cash-nav-blocker-text').textContent = msg;
-    $('cash-nav-blocker').hidden = !paused;
+    $('cash-nav-blocker').hidden = !(paused || unknownState);
+    syncCashBlockerAction();
+  }
+
+  function publishNavBlockers(blockers, readSeq, reqGen, opts = {}) {
+    if (reqGen !== state.generation) return false;
+    if (readSeq < state.navBlockersSeq) return false;
+    state.navBlockersSeq = readSeq;
+    state.navBlockers = blockers || null;
+    renderNavBlockers(state.navBlockers);
+    if (opts.syncSummary !== false && state.cashData) {
+      const sumEl = $('cash-summary');
+      if (!sumEl || !sumEl.contains(document.activeElement)) {
+        renderCashSummary(state.cashData.summary, state.cashData.items, state.cashData);
+      }
+    }
+    return true;
+  }
+
+  function updateCashNoteDetail(note, detailText) {
+    if (!note) return;
+    if (note.listRefreshFailed) {
+      note.baseDetail = detailText;
+      note.detail = detailText + ' 当前汇总和列表刷新失败，页面读数仍为旧数据，请刷新列表后再核对。';
+    } else {
+      note.baseDetail = '';
+      note.detail = detailText;
+    }
+  }
+
+  function isEffectApplying(eff) {
+    return Boolean(eff && (eff.state === 'applying' || eff.outcome_kind === 'applying'));
+  }
+
+  function isEffectCompensationPending(eff) {
+    return Boolean(eff && (
+      eff.state === 'compensation_pending'
+      || eff.outcome_detail === 'compensation_pending'
+      || (eff.outcome_kind === 'failed' && eff.outcome_detail !== 'preview_blocked' && eff.state !== 'blocked' && !eff.can_confirm_effect)
+    ));
+  }
+
+  function isDeletedEffectConfirmable(eff) {
+    return Boolean(eff && eff.deleted && !isEffectApplying(eff) && !isEffectCompensationPending(eff) && eff.can_confirm_effect);
   }
 
   let listenerVersion = null;
@@ -3535,8 +3711,10 @@ document.addEventListener('DOMContentLoaded', function () {
   });
 
   function openHoldingDelete(row, triggerEl = null) {
+    deleteDialogSeq += 1;
     deletePreviewSeq += 1;
     deletePreviewMeta = null;
+    deletePreviewAuth = null;
     cashAccount = state.account;
     holdingDeleting = row;
     cashDeleting = null;
@@ -3544,22 +3722,37 @@ document.addEventListener('DOMContentLoaded', function () {
     $('cash-delete-summary').textContent = (row.asset_name || row.asset_id) + ' · ' + row.asset_id + ' · ' + row.broker;
     $('cash-delete-note').textContent = '删除后将从当前持仓中永久移除该条手工记录，保留操作审计日志，不会改动历史已保存的持仓快照或历史净值；如为正常卖出清仓，建议改用编辑将数量设为 0。';
     $('delete-reversal-wrap').hidden = true;
+    $('delete-reversal-action').disabled = false;
     $('delete-preview-card').hidden = true;
+    $('delete-preview-card').classList.remove('is-flat');
     $('delete-preview-card').replaceChildren();
+    setDeleteRetry('');
+    $('cash-delete-submit').textContent = '确认删除';
+    $('cash-delete-submit').removeAttribute('aria-busy');
     $('cash-delete-submit').disabled = false;
     showNotice('cash-delete-notice', '');
     openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('holdings-table').closest('.table-scroll'), $('delete-confirm-title'));
   }
 
-  async function deleteManualHolding() {
-    await cashWrite('manual-holdings/' + encodeURIComponent(holdingDeleting.record_id), 'DELETE', {
-      expected_row_version: holdingDeleting.row_version,
+  async function deleteManualHolding(capturedDialogSeq, targetHolding, reqAccount, reqGen) {
+    if (!targetHolding) return;
+    await cashWrite('manual-holdings/' + encodeURIComponent(targetHolding.record_id), 'DELETE', {
+      expected_row_version: targetHolding.row_version,
       confirm: true,
-    });
-    $('delete-confirm-dialog').close();
-    holdingDeleting = null;
-    await refreshAfterHoldingWrite();
-    showToast('已删除手工持仓');
+    }, { allowSwitched: true, account: reqAccount });
+    if (
+      capturedDialogSeq === deleteDialogSeq
+      && reqGen === state.generation
+      && !cashDeleting
+      && holdingDeleting === targetHolding
+    ) {
+      closeModal($('delete-confirm-dialog'));
+      holdingDeleting = null;
+    }
+    if (reqAccount === state.account && reqGen === state.generation) {
+      await refreshAfterHoldingWrite();
+      showToast('已删除手工持仓', 'info', 2600, reqAccount);
+    }
   }
 
   /* ============================================================================
@@ -3567,9 +3760,77 @@ document.addEventListener('DOMContentLoaded', function () {
    * ============================================================================ */
   let cashEditing = null, cashDeleting = null, cashEffect = null, cashPreview = null, cashRequestId = null;
   let pendingDuplicateKeys = new Set();
+  let cashDrawerSeq = 0;
+  let effectDialogSeq = 0;
   let effectPreviewSeq = 0;
+  let deleteDialogSeq = 0;
   let deletePreviewSeq = 0;
+  let recheckReqSeq = 0;
+  let staleRefreshSeq = 0;
+  let cashMutationSeq = 0;
+  let cashDataAppliedSeq = 0;
+  let activeCashLoadPromise = null;
   let deletePreviewMeta = null;
+  let deletePreviewAuth = null;
+  let deletePrevRow = null;
+  let cashLastPreviewSummary = '';
+  let effectWriting = false;
+  let deleteWriting = false;
+  const cashNotes = new Map();
+  const cashRecordOpSeq = new Map();
+  const fxReconcileInFlight = new Set();
+  state.cashAppliedFilter = { year: '', type: '' };
+
+  function noteKey(account, recordId) {
+    return String(account || '') + ':' + String(recordId || '');
+  }
+  function nextCashRecordOpToken(account, recordId) {
+    const key = noteKey(account, recordId);
+    const next = ++cashMutationSeq;
+    cashRecordOpSeq.set(key, next);
+    return next;
+  }
+  function isCurrentCashRecordOp(account, recordId, opToken) {
+    if (!opToken) return true;
+    const key = noteKey(account, recordId);
+    const latest = cashRecordOpSeq.get(key) || 0;
+    return !latest || opToken >= latest;
+  }
+  function accountNotes(account = state.account) {
+    return [...cashNotes.values()].filter(n => n.owner === account);
+  }
+  function setCashNote(note) {
+    const key = noteKey(note.owner, note.recordId);
+    if (note.opToken) {
+      const latest = cashRecordOpSeq.get(key) || 0;
+      if (latest && note.opToken < latest) return false;
+      cashRecordOpSeq.set(key, note.opToken);
+    }
+    cashNotes.set(key, { ...note, key, expanded: Boolean(note.expanded), reading: Boolean(note.reading) });
+    return true;
+  }
+  function clearCashNote(account, recordId) {
+    cashNotes.delete(noteKey(account, recordId));
+  }
+  function clearCashNoteIfOp(account, recordId, opToken) {
+    const key = noteKey(account, recordId);
+    const live = cashNotes.get(key);
+    if (live && live.opToken === opToken) {
+      cashNotes.delete(key);
+      return true;
+    }
+    return false;
+  }
+  function releaseInFlightCashNote(account, recordId, opToken) {
+    if (!clearCashNoteIfOp(account, recordId, opToken)) return;
+    if (account !== state.account) return;
+    if (state.cashData) renderCashData(state.cashData);
+    else renderCashReceipts();
+  }
+  function announceCashLive(text) {
+    const live = $('cash-live');
+    if (live) live.textContent = text || '';
+  }
 
   function showCashResult(kind, text) {
     const el = $('cash-result-notice');
@@ -3587,9 +3848,11 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function effectContextLabel(e, dupKeys) {
+    const isPreviewBlocked = Boolean(e && (e.outcome_detail === 'preview_blocked' || (e.state === 'blocked' && e.outcome_kind === 'failed')));
+    const blockedTag = isPreviewBlocked ? '预览受阻 · 需重新核对 · ' : '';
     const prefix = e.deleted
-      ? (e.requires_external_action ? '删除核对 · 待确认是否冲销余额 · ' : '删除核对 · 仅确认闭环 · ')
-      : '';
+      ? ('删除核对 · ' + (blockedTag || (e.requires_external_action ? '待确认是否冲销余额 · ' : '仅确认闭环 · ')))
+      : blockedTag;
     const parts = [];
     if (e.broker) parts.push(e.broker);
     if (e.flow_date) parts.push(e.flow_date);
@@ -3603,6 +3866,14 @@ document.addEventListener('DOMContentLoaded', function () {
     if (e.remark && String(e.remark).trim()) parts.push(String(e.remark).trim());
     if (dupKeys && dupKeys.has(effectDuplicateKey(e)) && e.record_id) parts.push('#' + String(e.record_id).slice(-6));
     return prefix + parts.join(' · ');
+  }
+
+  function rowShortMeta(account, row) {
+    const dir = row.flow_type === 'DEPOSIT' ? '入金' : row.flow_type === 'WITHDRAW' ? '出金' : (String(row.amount || '').startsWith('-') ? '出金' : '入金');
+    const rawAmt = row.display_amount !== undefined && row.display_amount !== null ? row.display_amount : String(row.amount || '').replace(/^-/, '');
+    const amtText = rawAmt !== '' && rawAmt !== null && rawAmt !== undefined ? (dir + NBSP + fmtDecimal(rawAmt, 2) + (row.currency ? NBSP + row.currency : '')) : '';
+    const head = [account, row.flow_date || '', row.broker || ''].filter(Boolean).join(' · ');
+    return { head, amtText };
   }
 
   function formatOutcomeBadge(row, effectsAvailable) {
@@ -3642,7 +3913,202 @@ document.addEventListener('DOMContentLoaded', function () {
     $('cash-effect-note').textContent = base + futu;
   }
 
+  function formatCashFlowBrief(row, offFilter = false) {
+    const dirLbl = formatCashFlowDirLabel(row);
+    const signedPrefix = dirLbl === '入金' ? '+' : dirLbl === '出金' ? '-' : '';
+    const absTxt = fmtDecimal(String(row.amount || '').replace(/^-/, ''), 2);
+    const remarkTxt = (row.remark || '').trim();
+    const core = [row.flow_date, row.broker, dirLbl + ' ' + signedPrefix + absTxt + NBSP + row.currency].filter(Boolean).join(' · ');
+    return core + (remarkTxt ? (' · ' + remarkTxt) : '') + (offFilter ? '（当前筛选外）' : '');
+  }
+
+  async function fetchUnfilteredCashRows(owner, reqGen, isStale) {
+    const hasFilter = Boolean(state.cashAppliedFilter && (state.cashAppliedFilter.year || state.cashAppliedFilter.type));
+    let allRows = (state.cashData && state.cashData.items) || [];
+    let unfilteredOk = !hasFilter;
+    if (hasFilter) {
+      try {
+        const freshAll = await api('/api/accounts/' + encodeURIComponent(owner) + '/cash-flows', reqGen);
+        if (isStale()) return null;
+        if (freshAll && Array.isArray(freshAll.items)) {
+          allRows = freshAll.items;
+          unfilteredOk = true;
+        }
+      } catch (_err) {
+        if (isStale()) return null;
+        unfilteredOk = false;
+      }
+    }
+    return { allRows, unfilteredOk };
+  }
+
+  function focusPendingEffectButton(effectId, fallbackRecordId = '') {
+    const btn = $('cash-pending') && $('cash-pending').querySelector('button[data-effect-id="' + effectId + '"]');
+    if (isCashFocusTargetUsable(btn)) {
+      btn.scrollIntoView({ behavior: (isPcViewport() && prefersReducedMotion()) ? 'auto' : 'smooth', block: 'nearest' });
+      btn.focus({ preventScroll: true });
+      return true;
+    }
+    if (fallbackRecordId) return restoreCashFocusAfterResolve(fallbackRecordId);
+    return false;
+  }
+
+  function renderCashDrawerExternalReject() {
+    const host = $('cash-drawer-external-reject');
+    if (!host) return;
+    host.replaceChildren();
+    if (!$('cash-drawer').open) {
+      host.hidden = true;
+      return;
+    }
+    const items = accountNotes(state.account).filter(n => n.kind === 'write_rejected' || n.kind === 'create_uncertain');
+    if (!items.length) {
+      host.hidden = true;
+      return;
+    }
+    for (const note of items) {
+      const isUncertainCreate = note.kind === 'create_uncertain';
+      const row = node('div', undefined, 'cf-external-reject-row');
+      const textCol = node('div', undefined, 'cf-external-reject-text');
+      const prefix = isUncertainCreate
+        ? '上一笔新增待核实'
+        : (note.rejectKind === 'edit' ? '上一笔修改' : '上一笔新增');
+      const rawId = (note.meta && note.meta.identity) || [note.meta && note.meta.head, note.meta && note.meta.amtText].filter(Boolean).join(' · ');
+      const idLine = rawId ? (prefix + ' · ' + rawId) : prefix;
+      textCol.append(node('span', idLine, 'cf-external-reject-id'));
+      let secondLine = note.shortReason || note.label || '未保存';
+      let secondMuted = false;
+      if (note.viewError) {
+        secondLine = note.viewError;
+      } else if (isUncertainCreate && note.latestSummary) {
+        secondLine = note.latestSummary;
+      } else if (!isUncertainCreate && note.viewedLatest && note.latestSummary) {
+        secondLine = note.latestSummary;
+        secondMuted = true;
+      }
+      textCol.append(node('span', secondLine, 'cf-external-reject-reason' + (secondMuted ? ' is-muted' : '')));
+
+      let btnLabel = note.actionLabel || '查看最新版';
+      if (note.reading) {
+        btnLabel = '读取中…';
+      } else if (isUncertainCreate) {
+        btnLabel = note.latestSummary || note.viewError ? '重新核对' : (note.actionLabel || '刷新核对');
+      } else if (note.viewError) {
+        btnLabel = '重试查看';
+      } else if (note.viewedLatest) {
+        btnLabel = '知道了';
+      }
+      const actBtn = node('button', btnLabel, 'cf-external-reject-action');
+      actBtn.type = 'button';
+      actBtn.disabled = Boolean(note.reading);
+      actBtn.addEventListener('click', async () => {
+        if (note.reading) return;
+        if (!isUncertainCreate && note.viewedLatest) {
+          clearCashNote(note.owner, note.recordId);
+          if (state.cashData) renderCashData(state.cashData);
+          else renderCashReceipts();
+          renderCashDrawerExternalReject();
+          return;
+        }
+        const owner = note.owner;
+        const reqGen = state.generation;
+        const token = ++recheckReqSeq;
+        note.reading = true;
+        note.readingToken = token;
+        note.viewError = '';
+        renderCashDrawerExternalReject();
+
+        const isStaleView = () => (
+          owner !== state.account
+          || reqGen !== state.generation
+          || cashNotes.get(note.key) !== note
+          || note.readingToken !== token
+        );
+
+        const viewOk = await refreshAfterCashMutation(false);
+        if (isStaleView()) return;
+        if (!viewOk) {
+          note.reading = false;
+          note.readingToken = 0;
+          note.viewedLatest = false;
+          note.viewError = (note.shortReason || note.label || '未保存') + ' · 读取失败，请重试';
+          renderCashDrawerExternalReject();
+          return;
+        }
+
+        const fetched = await fetchUnfilteredCashRows(owner, reqGen, isStaleView);
+        if (!fetched) return;
+        const { allRows, unfilteredOk } = fetched;
+        note.reading = false;
+        note.readingToken = 0;
+        const filteredIds = new Set(((state.cashData && state.cashData.items) || []).map(r => r.record_id));
+        const fmtMatched = m => formatCashFlowBrief(m, !filteredIds.has(m.record_id));
+
+        if (isUncertainCreate) {
+          const matches = note.expectedFacts
+            ? allRows.filter(r => cashRowMatchesDedupIdentity(r, note.expectedFacts, owner))
+            : [];
+          if (!unfilteredOk && matches.length === 0) {
+            note.latestSummary = '当前仅核对了筛选范围，请清空筛选后人工核对，勿重复录入';
+          } else if (matches.length === 1) {
+            note.latestSummary = '已见同要素流水 · ' + fmtMatched(matches[0]) + '，可能已入账，请核对，勿重复录入';
+          } else if (matches.length > 1) {
+            note.latestSummary = '列表存在多笔同要素流水，无法确认本次是否已入账，请人工核对，勿重复录入';
+          } else {
+            note.latestSummary = '暂未在列表查到该笔流水，仍不能排除已提交，请人工核对，勿盲目重录';
+          }
+          note.detail = note.latestSummary;
+        } else if (note.rejectKind === 'edit') {
+          const matched = allRows.find(r => r.record_id === note.recordId) || null;
+          note.viewedLatest = true;
+          if (matched) {
+            note.latestSummary = '最新版 · ' + fmtMatched(matched);
+          } else if (!unfilteredOk) {
+            note.latestSummary = '当前仅刷新了筛选范围，未见该笔流水，请清空筛选后核对';
+          } else {
+            note.latestSummary = '未在账户列表中找到该笔流水，请核对是否已删除';
+          }
+        } else {
+          const matches = note.expectedFacts
+            ? allRows.filter(r => cashRowMatchesDedupIdentity(r, note.expectedFacts, owner))
+            : [];
+          note.viewedLatest = true;
+          if (matches.length === 1) {
+            note.latestSummary = '原流水 · ' + fmtMatched(matches[0]);
+          } else if (matches.length > 1) {
+            note.latestSummary = '账户内存在多笔同要素流水，请关闭后在列表核对';
+          } else if (!unfilteredOk) {
+            note.latestSummary = '当前仅刷新了筛选范围，未找到原流水，请清空筛选后核对';
+          } else {
+            note.latestSummary = '未找到完全一致的原流水，请关闭后核对列表';
+          }
+        }
+        renderCashReceipts();
+        renderCashDrawerExternalReject();
+      });
+      row.append(textCol, actBtn);
+      host.append(row);
+    }
+    host.hidden = false;
+  }
+
+  $('cash-drawer').addEventListener('close', () => {
+    if ($('cash-drawer').open) return;
+    cashDrawerSeq += 1;
+    cashEditing = null;
+    cashRequestId = null;
+    state.formDirty = false;
+    $('cash-save').disabled = false;
+    $('cash-save').removeAttribute('aria-busy');
+    if ($('cash-drawer-external-reject')) {
+      $('cash-drawer-external-reject').replaceChildren();
+      $('cash-drawer-external-reject').hidden = true;
+    }
+  });
+
   function openCash(direction, row = null, triggerEl = null) {
+    if (row && cashNotes.has(noteKey(state.account, row.record_id))) return;
+    cashDrawerSeq += 1;
     cashAccount = state.account;
     cashEditing = row;
     state.formDirty = false;
@@ -3650,6 +4116,8 @@ document.addEventListener('DOMContentLoaded', function () {
       ? crypto.randomUUID()
       : Array.from(crypto.getRandomValues(new Uint8Array(16)), v => v.toString(16).padStart(2, '0')).join('');
     $('cash-form').reset();
+    $('cash-save').disabled = false;
+    $('cash-save').removeAttribute('aria-busy');
     $('cash-drawer-title').textContent = row ? '编辑现金流' : direction === 'DEPOSIT' ? '记录入金' : '记录出金';
     $('cash-date').value = row
       ? row.flow_date
@@ -3664,6 +4132,7 @@ document.addEventListener('DOMContentLoaded', function () {
     showNotice('cash-drawer-notice', '');
     updateCashFormNotes();
     openModal($('cash-drawer'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('cash-date'));
+    renderCashDrawerExternalReject();
   }
 
   $('cash-add-deposit-btn').addEventListener('click', () => openCash('DEPOSIT', null, $('cash-add-deposit-btn')));
@@ -3671,15 +4140,22 @@ document.addEventListener('DOMContentLoaded', function () {
   $('cash-currency').addEventListener('change', () => { state.formDirty = true; updateCashFormNotes(); });
   $('cash-broker').addEventListener('input', () => { state.formDirty = true; updateCashFormNotes(); });
   $('cash-form').addEventListener('input', () => { state.formDirty = true; });
-  document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => $(b.dataset.close).close()));
+  document.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => {
+    const dlgId = b.dataset.close;
+    if ((dlgId === 'effect-confirm-dialog' && effectWriting) || (dlgId === 'delete-confirm-dialog' && deleteWriting)) return;
+    closeModal($(dlgId));
+  }));
 
-  async function cashWrite(resource, method, payload) {
-    const reqAccount = state.account;
+  async function cashWrite(resource, method, payload, opts = {}) {
+    const reqAccount = (opts && opts.account) || state.account;
     const reqGen = state.generation;
-    if (cashAccount !== reqAccount) throw new Error('账户已切换，请关闭后重新打开表单');
+    const allowSwitched = Boolean(opts && opts.allowSwitched);
+    const isSwitched = () => (reqAccount !== state.account || reqGen !== state.generation);
+    if (!(opts && opts.account) && cashAccount !== reqAccount) throw new Error('账户已切换，请关闭后重新打开表单');
+    const urlPath = '/api/accounts/' + encodeURIComponent(reqAccount) + '/' + resource;
     let response;
     try {
-      response = await fetch(path(resource), {
+      response = await fetch(urlPath, {
         method,
         credentials: 'same-origin',
         headers: {
@@ -3689,170 +4165,854 @@ document.addEventListener('DOMContentLoaded', function () {
         body: JSON.stringify(payload),
       });
     } catch (_err) {
-      throw new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
+      const switched = isSwitched();
+      const err = new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
+      err.code = (!allowSwitched && switched) ? 'ACCOUNT_SWITCHED' : 'NETWORK_ERROR';
+      err.ambiguous = true;
+      err.switched = switched;
+      throw err;
     }
     let data;
-    try { data = await response.json(); } catch (_err) { throw new Error('写入服务暂不可用，请稍后重试，只读页面不受影响'); }
-    if (reqAccount !== state.account || reqGen !== state.generation) {
-      throw new Error('账户已切换，本次操作结果已忽略');
+    try {
+      data = await response.json();
+    } catch (_err) {
+      const switched = isSwitched();
+      const err = new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
+      err.status = response.status;
+      err.code = (!allowSwitched && switched) ? 'ACCOUNT_SWITCHED' : 'NON_JSON_RESPONSE';
+      err.ambiguous = true;
+      err.switched = switched;
+      throw err;
     }
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
-    if (response.status === 401) { location.assign('/login?login=expired'); throw new Error('请先登录'); }
+    const switched = isSwitched();
+    if (response.status === 401) {
+      if (!switched) location.assign('/login?login=expired');
+      const err = new Error(switched ? '账户已切换，本次操作结果已忽略' : '请先登录');
+      err.code = switched ? 'ACCOUNT_SWITCHED' : 'UNAUTHORIZED';
+      err.switched = switched;
+      throw err;
+    }
+    if (switched && !allowSwitched) {
+      const err = new Error('账户已切换，本次操作结果已忽略');
+      err.code = 'ACCOUNT_SWITCHED';
+      err.switched = true;
+      throw err;
+    }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      const err = new Error('写入服务暂不可用，请稍后重试，只读页面不受影响');
+      err.status = response.status;
+      err.code = 'INVALID_RESPONSE';
+      err.ambiguous = true;
+      err.switched = switched;
+      throw err;
+    }
     if (!response.ok || data.success === false) {
+      const code = data.error_code || '';
       const err = new Error(data.message || '保存未完成，请重新核对');
       err.status = response.status;
-      err.code = data.error_code || '';
+      err.code = code;
+      err.switched = switched;
+      err.ambiguous = response.status >= 500 && code !== 'WRITE_BACKEND_QUIESCING' && code !== 'UNSUPPORTED_STORAGE_BACKEND';
       throw err;
     }
     return { status: response.status, data };
+  }
+
+  async function waitForAppliedCashLoad(reqGen, beforeAppliedSeq, loadPromise) {
+    let cur = loadPromise;
+    try {
+      const res = await cur;
+      if (reqGen !== state.generation) return false;
+      if (res === 'applied') return true;
+    } catch (_err) {
+      return false;
+    }
+    while (reqGen === state.generation && cashDataAppliedSeq === beforeAppliedSeq) {
+      const latest = activeCashLoadPromise;
+      if (!latest || latest === cur) break;
+      cur = latest;
+      try {
+        const nextRes = await cur;
+        if (nextRes === 'applied') return reqGen === state.generation;
+      } catch (_err) {
+        return false;
+      }
+    }
+    return reqGen === state.generation && cashDataAppliedSeq > beforeAppliedSeq;
+  }
+
+  function composeRefreshFailDetail(note, retryError = false) {
+    const base = (note && note.provenSummary) ? (note.provenSummary + '。') : '';
+    const suffix = retryError
+      ? '再次刷新列表仍失败，请稍后重试，无需再次提交。'
+      : '当前列表刷新失败，只需刷新列表，无需再次提交。';
+    return base + suffix;
+  }
+
+  async function settleCashWriteMutation({
+    owner,
+    recordId,
+    opToken = 0,
+    includeHoldings = true,
+    noteSpec,
+    clearOnSuccess = false,
+    handoffDeletedPending = false,
+    toastMsg = '',
+    toastKind = 'info',
+    refreshFailLabel = '已完成 · 刷新失败',
+    provenSummary = '',
+  }) {
+    const key = noteKey(owner, recordId);
+    const token = opToken || nextCashRecordOpToken(owner, recordId);
+    if (!isCurrentCashRecordOp(owner, recordId, token)) return;
+
+    if (owner !== state.account) {
+      if (clearOnSuccess) {
+        clearCashNoteIfOp(owner, recordId, token);
+        return;
+      }
+      const persisted = {
+        owner,
+        recordId,
+        opToken: token,
+        provenSummary,
+        ...noteSpec,
+        inFlightWrite: false,
+        reading: false,
+        transientRefresh: false,
+        pendingHandoff: false,
+      };
+      if (handoffDeletedPending) {
+        persisted.kind = 'delete_scan';
+        persisted.type = 'processing';
+        persisted.label = '已删除 · 待核对';
+        persisted.detail = '流水已删除，冲销仍待核对。请重新检查以核对冲销待办，无需再次删除。';
+      }
+      setCashNote(persisted);
+      return;
+    }
+
+    const settleGen = state.generation;
+    if (!setCashNote({
+      owner,
+      recordId,
+      opToken: token,
+      provenSummary,
+      inFlightWrite: false,
+      transientRefresh: Boolean(clearOnSuccess),
+      pendingHandoff: Boolean(handoffDeletedPending),
+      ...noteSpec,
+    })) {
+      return;
+    }
+    renderCashReceipts();
+
+    const refreshed = await refreshAfterCashMutation(includeHoldings);
+    const liveNote = cashNotes.get(key);
+    const sameOp = Boolean(liveNote && liveNote.opToken === token);
+
+    if (owner !== state.account || settleGen !== state.generation) {
+      if (sameOp) {
+        liveNote.reading = false;
+        liveNote.pendingHandoff = false;
+        if (clearOnSuccess) {
+          clearCashNote(owner, recordId);
+        } else if (handoffDeletedPending) {
+          liveNote.kind = 'delete_scan';
+          liveNote.type = 'processing';
+          liveNote.label = '已删除 · 待核对';
+          liveNote.detail = '流水已删除，冲销仍待核对。请重新检查以核对冲销待办，无需再次删除。';
+        }
+        if (owner === state.account) renderCashReceipts();
+      }
+      return;
+    }
+    if (!sameOp) return;
+
+    liveNote.transientRefresh = false;
+    liveNote.pendingHandoff = false;
+    if (handoffDeletedPending) {
+      liveNote.reading = false;
+      if (!refreshed) {
+        liveNote.kind = 'delete_reconcile_refresh';
+        liveNote.type = 'refresh';
+        liveNote.label = '已删除 · 刷新失败';
+        liveNote.provenSummary = '流水已删除，冲销仍待核对';
+        liveNote.baseDetail = '';
+        liveNote.detail = composeRefreshFailDetail(liveNote, false);
+        renderCashReceipts();
+        return;
+      }
+      const outcome = evaluateDeletedPendingEffect(liveNote, owner, state.cashData || {});
+      if (state.cashData) renderCashData(state.cashData);
+      else renderCashReceipts();
+      if (outcome.handedOff && outcome.matched) {
+        if (!document.querySelector('dialog[open]')) {
+          const ae = document.activeElement;
+          const userMovedElsewhere = Boolean(ae && ae !== document.body && ae !== document.documentElement && !ae.closest('#cash-table, #cash-receipt-feed, #cash-pending'));
+          if (!userMovedElsewhere) focusPendingEffectButton(outcome.matched.effect_id);
+        }
+        showToast(toastMsg || '已删除流水，请完成删除核对', 'warn', 2600, owner);
+      }
+      return;
+    }
+
+    if (clearOnSuccess) {
+      liveNote.reading = false;
+      if (refreshed) {
+        clearCashNote(owner, recordId);
+        if (state.cashData) renderCashData(state.cashData);
+        else renderCashReceipts();
+        if (toastMsg) showToast(toastMsg, toastKind, 2600, owner);
+        return;
+      }
+      liveNote.kind = 'refresh';
+      liveNote.type = 'refresh';
+      liveNote.label = refreshFailLabel;
+      liveNote.detail = composeRefreshFailDetail(liveNote, false);
+      renderCashReceipts();
+      return;
+    }
+
+    const hadStaleFlag = Boolean(liveNote.listRefreshFailed);
+    const wasReading = Boolean(liveNote.reading && !liveNote.readingToken);
+    if (!liveNote.readingToken) liveNote.reading = false;
+    if (!refreshed) {
+      liveNote.listRefreshFailed = true;
+      liveNote.baseDetail = liveNote.baseDetail || liveNote.detail;
+      liveNote.detail = liveNote.baseDetail + ' 当前汇总和列表刷新失败，页面读数仍为旧数据，请刷新列表后再核对。';
+      renderCashReceipts();
+    } else if (hadStaleFlag || wasReading) {
+      liveNote.listRefreshFailed = false;
+      renderCashReceipts();
+    }
+  }
+
+  async function refreshAfterCashMutation(includeHoldings = true) {
+    const reqGen = state.generation;
+    const beforeAppliedSeq = cashDataAppliedSeq;
+    try {
+      const cashLoad = loadCash();
+      const tasks = [
+        waitForAppliedCashLoad(reqGen, beforeAppliedSeq, cashLoad),
+        refreshOverviewStatus().catch(() => false),
+      ];
+      if (includeHoldings) {
+        tasks.push(loadHoldings().catch(() => {}), loadManualHoldings().catch(() => {}));
+      }
+      const [cashFresh] = await Promise.all(tasks);
+      return Boolean(cashFresh && reqGen === state.generation);
+    } catch (_err) {
+      return false;
+    }
   }
 
   async function cashBusy(button, notice, action, opts = {}) {
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     showNotice(notice, '');
-    let failed = false;
-    try { await action(); } catch (err) { failed = true; showNotice(notice, err.message); }
+    try { await action(); } catch (err) {
+      if (!(opts.isStale && opts.isStale())) showNotice(notice, err.message);
+    }
     finally {
+      if (opts.isStale && opts.isStale()) return;
       button.removeAttribute('aria-busy');
-      if (failed && opts.keepDisabledOnError) {
-        button.disabled = true;
-      } else if (!opts.shouldStayDisabled || !opts.shouldStayDisabled()) {
-        button.disabled = false;
-      }
+      button.disabled = false;
     }
   }
 
-  $('cash-form').addEventListener('submit', event => {
+  $('cash-form').addEventListener('submit', async event => {
     event.preventDefault();
-    cashBusy($('cash-save'), 'cash-drawer-notice', async () => {
-      const flowDate = $('cash-date').value;
-      const broker = $('cash-broker').value.trim();
-      const amount = $('cash-amount').value.trim();
-      if (!flowDate) { $('cash-date').focus(); throw new Error('请选择资金日期'); }
-      if (!broker) { $('cash-broker').focus(); throw new Error('请填写券商账户'); }
-      if (!amount) { $('cash-amount').focus(); throw new Error('请填写金额'); }
-      const isEdit = Boolean(cashEditing);
-      const payload = {
-        flow_date: flowDate,
-        broker,
-        direction: $('cash-direction').value,
-        amount,
-        currency: $('cash-currency').value,
-        remark: $('cash-remark').value.trim() || null,
-      };
-      if (isEdit) payload.expected_updated_at_utc = cashEditing.updated_at_utc;
-      else payload.client_request_id = cashRequestId;
-      const { status, data: result } = await cashWrite(
-        'cash-flows' + (isEdit ? '/' + encodeURIComponent(cashEditing.record_id) : ''),
-        isEdit ? 'PATCH' : 'POST',
-        payload
-      );
-      state.formDirty = false;
-      $('cash-drawer').close();
-      cashRequestId = null;
-      await Promise.all([loadCash(), refreshOverviewStatus()]);
-      if (result.fx_status === 'pending_fx' || result.discovery_status === 'pending_fx') {
-        showCashResult('warn', '已保存原币流水，历史汇率暂不可得并标记为待补，后台将自动重试补齐；补齐前已暂停本账户后续正式净值写入。');
-        showToast('已保存原币流水，汇率待自动补齐', 'warn');
-      } else if (status === 202 || result.discovery_status === 'pending_scan') {
-        showCashResult('warn', '已保存台账，等待系统扫描，尚未完成核对，请稍后刷新查看。');
-        showToast('已保存现金流，等待系统扫描', 'warn');
-      } else if (result.replayed) {
-        showCashResult('info', '该笔现金流此前已保存，未重复入账。');
-        showToast('该笔现金流此前已保存');
-      } else {
-        showCashResult('info', '已保存现金流，请在待办区或列表操作中确认现金影响。');
-        showToast(isEdit ? '已保存现金流修改' : '已保存现金流');
-      }
+    const saveBtn = $('cash-save');
+    if (saveBtn.disabled) return;
+    const flowDate = $('cash-date').value;
+    const broker = $('cash-broker').value.trim();
+    const amount = $('cash-amount').value.trim();
+    if (!flowDate) { $('cash-date').focus(); showNotice('cash-drawer-notice', '请选择资金日期'); return; }
+    if (!broker) { $('cash-broker').focus(); showNotice('cash-drawer-notice', '请填写券商账户'); return; }
+    if (!amount) { $('cash-amount').focus(); showNotice('cash-drawer-notice', '请填写金额'); return; }
+
+    const capturedDrawerSeq = cashDrawerSeq;
+    const reqAccount = state.account;
+    const reqGen = state.generation;
+    const isEdit = Boolean(cashEditing);
+    const editedRow = cashEditing;
+    const submittedRequestId = cashRequestId;
+    const isSameCashDrawer = () => (
+      $('cash-drawer').open
+      && capturedDrawerSeq === cashDrawerSeq
+      && reqAccount === state.account
+      && reqGen === state.generation
+    );
+    if (isEdit && editedRow && cashNotes.has(noteKey(reqAccount, editedRow.record_id))) return;
+
+    const payload = {
+      flow_date: flowDate,
+      broker,
+      direction: $('cash-direction').value,
+      amount,
+      currency: $('cash-currency').value,
+      remark: $('cash-remark').value.trim() || null,
+    };
+    const priorEff = isEdit ? (editedRow.latest_effect || null) : null;
+    const expectedFacts = {
+      flow_date: flowDate,
+      broker,
+      flow_type: payload.direction,
+      currency: payload.currency,
+      abs_amount: parseOptionalDecimal(amount),
+      remark: payload.remark || '',
+    };
+    if (isEdit) {
+      payload.expected_updated_at_utc = editedRow.updated_at_utc;
+    } else {
+      payload.client_request_id = submittedRequestId;
+    }
+    const meta = rowShortMeta(reqAccount, {
+      flow_date: flowDate,
+      broker,
+      flow_type: payload.direction,
+      amount,
+      currency: payload.currency,
     });
+    meta.identity = [broker, flowDate, fmtDecimal(String(amount).replace(/^-/, ''), 2) + NBSP + payload.currency].filter(Boolean).join(' · ');
+    const opToken = (isEdit && editedRow)
+      ? nextCashRecordOpToken(reqAccount, editedRow.record_id)
+      : ++cashMutationSeq;
+
+    saveBtn.disabled = true;
+    saveBtn.setAttribute('aria-busy', 'true');
+    showNotice('cash-drawer-notice', '');
+    if (isEdit && editedRow) {
+      setCashNote({
+        owner: reqAccount,
+        recordId: editedRow.record_id,
+        opToken,
+        inFlightWrite: true,
+        reading: true,
+        kind: 'edit_inflight',
+        type: 'processing',
+        label: '保存中',
+        detail: '正在提交修改，请稍候，勿重复提交。',
+        meta,
+      });
+      renderCashReceipts();
+    }
+
+    let writeResp = null;
+    let writeErr = null;
+    try {
+      writeResp = await cashWrite(
+        'cash-flows' + (isEdit ? '/' + encodeURIComponent(editedRow.record_id) : ''),
+        isEdit ? 'PATCH' : 'POST',
+        payload,
+        { allowSwitched: true, account: reqAccount }
+      );
+    } catch (err) {
+      writeErr = err;
+    } finally {
+      if (isSameCashDrawer()) {
+        saveBtn.removeAttribute('aria-busy');
+        saveBtn.disabled = false;
+      }
+    }
+
+    if (writeErr) {
+      if (writeErr.ambiguous && isEdit && editedRow && editedRow.record_id) {
+        if (isSameCashDrawer()) {
+          state.formDirty = false;
+          cashRequestId = null;
+          closeModal($('cash-drawer'));
+        }
+        if (isCurrentCashRecordOp(reqAccount, editedRow.record_id, opToken)) {
+          setCashNote({
+            owner: reqAccount,
+            recordId: editedRow.record_id,
+            opToken,
+            inFlightWrite: false,
+            reading: false,
+            kind: 'edit_uncertain',
+            priorEffectId: priorEff ? (priorEff.effect_id || null) : null,
+            priorEffectVersion: priorEff ? (priorEff.version ?? null) : null,
+            expectedFacts,
+            type: 'alert',
+            label: '修改结果待核实',
+            detail: '未收到修改保存结果，修改可能已生效。请先重新检查，勿重复提交。',
+            meta,
+          });
+          if (reqAccount === state.account) renderCashReceipts();
+        }
+        return;
+      }
+      if (isSameCashDrawer()) {
+        if (isEdit && editedRow && editedRow.record_id) {
+          releaseInFlightCashNote(reqAccount, editedRow.record_id, opToken);
+        }
+        showNotice('cash-drawer-notice', writeErr.message || '保存未完成，请重新核对');
+        return;
+      }
+      if (writeErr.ambiguous && !isEdit) {
+        const createKeyId = '__create_' + (submittedRequestId || opToken);
+        setCashNote({
+          owner: reqAccount,
+          recordId: createKeyId,
+          opToken,
+          inFlightWrite: false,
+          reading: false,
+          kind: 'create_uncertain',
+          rejectKind: 'create',
+          expectedFacts,
+          type: 'alert',
+          label: '新增结果待核实',
+          shortReason: '未收到保存结果，请核对',
+          actionLabel: '刷新核对',
+          detail: '未收到新增流水结果，可能已入账。请先刷新列表核实后再决定是否重新录入，勿盲目重复提交。',
+          meta,
+        });
+        if (reqAccount === state.account) {
+          renderCashReceipts();
+          renderCashDrawerExternalReject();
+        }
+        return;
+      }
+      const rejectId = (isEdit && editedRow && editedRow.record_id)
+        ? editedRow.record_id
+        : ('__create_' + (submittedRequestId || opToken));
+      if (isCurrentCashRecordOp(reqAccount, rejectId, opToken)) {
+        const isVerConflict = writeErr.code === 'VERSION_CONFLICT';
+        const isDupConflict = writeErr.code === 'CASH_FLOW_DUPLICATE';
+        const shortReason = isEdit
+          ? (isVerConflict ? '版本冲突，未保存' : (writeErr.message || '修改未保存'))
+          : (isDupConflict ? '流水重复，未新增' : (writeErr.message || '新增未保存'));
+        const actionLabel = isEdit ? '查看最新版' : (isDupConflict ? '查看原流水' : '刷新列表');
+        setCashNote({
+          owner: reqAccount,
+          recordId: rejectId,
+          opToken,
+          inFlightWrite: false,
+          reading: false,
+          kind: 'write_rejected',
+          rejectKind: isEdit ? 'edit' : 'create',
+          expectedFacts,
+          type: 'alert',
+          label: isEdit ? '修改未保存' : '新增未保存',
+          shortReason,
+          actionLabel,
+          viewedLatest: false,
+          latestSummary: '',
+          detail: (writeErr.message || shortReason) + ' 本次提交未生效，可刷新查看最新记录后重新操作。',
+          meta,
+        });
+        if (reqAccount === state.account) {
+          renderCashReceipts();
+          renderCashDrawerExternalReject();
+        }
+      }
+      return;
+    }
+
+    const { status, data: result } = writeResp;
+    const recordId = result.record_id || (editedRow && editedRow.record_id) || ('cf-' + Date.now());
+    const sameDrawer = isSameCashDrawer();
+    if (sameDrawer) {
+      state.formDirty = false;
+      cashRequestId = null;
+    }
+    if (reqAccount === state.account) showCashResult('', '');
+
+    if (status === 202 || result.discovery_status === 'pending_scan') {
+      void settleCashWriteMutation({
+        owner: reqAccount,
+        recordId,
+        opToken,
+        includeHoldings: false,
+        clearOnSuccess: false,
+        noteSpec: {
+          kind: isEdit ? 'edit_scan' : 'create_scan',
+          priorEffectId: priorEff ? (priorEff.effect_id || null) : null,
+          priorEffectVersion: priorEff ? (priorEff.version ?? null) : null,
+          expectedFacts,
+          type: 'processing',
+          label: isEdit ? '修改已保存 · 等待扫描' : '已保存 · 等待扫描',
+          detail: isEdit
+            ? '修改已保存，新现金影响待扫描。请稍后重新检查。'
+            : '流水已保存，现金影响待扫描。请稍后重新检查。',
+          meta,
+        },
+      });
+      if (sameDrawer) closeModal($('cash-drawer'));
+      return;
+    }
+
+    const isPendingFx = result.fx_status === 'pending_fx' || result.discovery_status === 'pending_fx';
+    const savedSummary = isPendingFx
+      ? '已保存原币流水，汇率待补'
+      : (result.replayed ? '此前已保存，未重复入账' : (isEdit ? '修改已保存' : '流水已保存'));
+    const toastMsg = isPendingFx
+      ? '已保存原币，汇率待补'
+      : (result.replayed ? '此前已保存，未重复入账' : (isEdit ? '已保存修改' : '流水已保存'));
+    void settleCashWriteMutation({
+      owner: reqAccount,
+      recordId,
+      opToken,
+      includeHoldings: false,
+      clearOnSuccess: true,
+      toastMsg,
+      toastKind: isPendingFx ? 'warn' : 'info',
+      refreshFailLabel: '已保存 · 刷新失败',
+      provenSummary: savedSummary,
+      noteSpec: {
+        kind: 'refresh',
+        type: 'refresh',
+        label: '已保存 · 刷新中',
+        detail: savedSummary + '，正在刷新列表…',
+        reading: true,
+        meta,
+      },
+    });
+    if (sameDrawer) closeModal($('cash-drawer'));
   });
 
-  /* Unified Delete + Reversal Single Modal (Preview First, One Confirmation) */
-  function renderBalanceRows(container, targetRows, headline) {
+  /* Per-Target Lossless Balance Preview (Items 01, 02, 16, 17) */
+  function renderBalanceRows(container, targetRows, headline, opts = {}) {
     container.replaceChildren();
-    if (headline) container.append(node('p', headline));
-    for (const row of targetRows || []) {
-      const line = node('p', (row.target?.broker || '') + ' · ' + (row.target?.currency || '') + ' · 当前 ' + fmtDecimal(row.before?.quantity || '0', 2));
+    if (headline) container.append(node('p', headline, 'cf-preview-head'));
+    const afterLabel = opts.afterLabel || '确认后余额';
+    const rows = Array.isArray(targetRows) ? targetRows : [];
+    let hasMissing = false;
+    let hasNegative = false;
+    let hasNegativeAdjusted = false;
+    let allZeroDelta = rows.length > 0;
+    for (const row of rows) {
+      const target = row.target || {};
+      const broker = target.broker || row.broker || '';
+      const currency = target.currency || row.currency || '';
+      const beforeQty = parseOptionalDecimal(row.before ? row.before.quantity : undefined);
+      const afterQty = parseOptionalDecimal(row.target_quantity);
+      const actualDelta = (beforeQty !== null && afterQty !== null) ? decimalSub(afterQty, beforeQty) : null;
+      if (beforeQty === null || afterQty === null || actualDelta === null) hasMissing = true;
+      if (afterQty !== null && decimalSign(afterQty) < 0) {
+        hasNegative = true;
+        if (actualDelta !== null && decimalSign(actualDelta) !== 0) hasNegativeAdjusted = true;
+      }
+      if (actualDelta === null || decimalSign(actualDelta) !== 0) allZeroDelta = false;
+
+      const wrap = node('div', undefined, 'cf-target');
+      const titleParts = [];
+      if (target.account && target.account !== state.account) titleParts.push(target.account);
+      if (broker) titleParts.push(broker);
+      if (currency) titleParts.push(currency);
+      wrap.append(node('strong', titleParts.join(' · ') || '现金账户', 'cf-target-title'));
+
+      const beforeText = beforeQty !== null ? fmtDecimal(beforeQty, 2) + (currency ? NBSP + currency : '') : '—';
+      const deltaSign = actualDelta !== null ? decimalSign(actualDelta) : 0;
+      const deltaText = actualDelta !== null
+        ? ((deltaSign > 0 ? '+' : '') + fmtDecimal(actualDelta, 2) + (currency ? NBSP + currency : ''))
+        : '—';
+      const afterText = afterQty !== null ? fmtDecimal(afterQty, 2) + (currency ? NBSP + currency : '') : '—';
+
+      const line1 = node('div', undefined, 'cf-line');
+      line1.append(node('span', '当前余额'), node('b', beforeText));
+      const line2 = node('div', undefined, 'cf-line');
+      line2.append(node('span', '本次变化'), node('b', deltaText));
+      const line3 = node('div', undefined, 'cf-total');
+      const totalLabel = node('span', afterLabel);
       const arrowWrap = node('span', undefined, 'impact-arrow');
       arrowWrap.append(icon('arrow-right', { size: 16 }));
-      line.append(arrowWrap, document.createTextNode('确认后 ' + fmtDecimal(row.target_quantity, 2) + ' · 差额 ' + fmtDecimal(row.delta, 2)));
-      container.append(line);
+      line3.append(totalLabel, arrowWrap, node('strong', afterText));
+      wrap.append(line1, line2, line3);
+      container.append(wrap);
     }
-    container.hidden = false;
+    container.hidden = !headline && !rows.length;
+    return { valid: !hasMissing && !hasNegativeAdjusted, hasMissing, hasNegative, hasNegativeAdjusted, allZeroDelta, count: rows.length };
   }
+
+  /* Unified Delete + Reversal Single Modal (Preview First, One Confirmation) */
+  function setDeleteRetry(label, mode = 'preview') {
+    setModalRetry('delete', label, mode);
+  }
+
+  function renderDeleteReversalPrompt(targetRow, card) {
+    const isFutu = targetRow.broker === '富途';
+    card.classList.add('is-flat');
+    card.replaceChildren(node('p', isFutu
+      ? '富途现金余额本身不参与冲销；该笔流水此前曾调整过原手工券商余额，请先选择是否同步冲销原手工现金余额以预览变更结果。'
+      : '该笔流水此前已调整过手工现金余额，请先选择是否同步冲销现金余额以预览变更结果。'));
+    card.hidden = false;
+  }
+
+  function lockDeleteDialog(locked) {
+    deleteWriting = locked;
+    $('delete-reversal-action').disabled = locked;
+    $('cash-delete-submit').disabled = locked;
+    $('cash-delete-submit').textContent = locked ? '删除中…' : '确认删除';
+    $('delete-confirm-dialog').querySelectorAll('[data-close]').forEach(btn => { btn.disabled = locked; });
+  }
+
+  $('delete-confirm-dialog').addEventListener('cancel', e => {
+    if (deleteWriting) e.preventDefault();
+  });
 
   async function runDeletePreview(action) {
     const seq = ++deletePreviewSeq;
+    const dialogSeq = deleteDialogSeq;
+    const reqGen = state.generation;
+    const reqAccount = state.account;
+    const targetRow = cashDeleting;
     const card = $('delete-preview-card');
     const submitBtn = $('cash-delete-submit');
+    deletePreviewAuth = null;
     showNotice('cash-delete-notice', '');
-    if (!cashDeleting) return;
+    setDeleteRetry('');
+    if (!targetRow || holdingDeleting) return;
     if (deletePreviewMeta && deletePreviewMeta.requires_reversal_choice && !action) {
-      card.hidden = true;
-      card.replaceChildren();
+      renderDeleteReversalPrompt(targetRow, card);
       submitBtn.disabled = true;
       return;
     }
     submitBtn.disabled = true;
-    card.replaceChildren(node('p', '正在预览删除与余额影响…'));
-    card.hidden = false;
+    card.hidden = true;
+    card.classList.remove('is-flat');
+    card.replaceChildren();
+    showNotice('cash-delete-notice', '正在读取冲销预览…', { muted: true });
+    const isStillActive = () => (
+      seq === deletePreviewSeq
+      && dialogSeq === deleteDialogSeq
+      && reqGen === state.generation
+      && reqAccount === state.account
+      && $('delete-confirm-dialog').open
+      && !holdingDeleting
+      && cashDeleting === targetRow
+    );
     try {
       const { data } = await cashWrite(
-        'cash-flows/' + encodeURIComponent(cashDeleting.record_id) + '/delete-preview',
+        'cash-flows/' + encodeURIComponent(targetRow.record_id) + '/delete-preview',
         'POST',
-        action ? { external_action: action } : {}
+        action ? { external_action: action } : {},
+        { account: reqAccount }
       );
-      if (seq !== deletePreviewSeq) return;
+      if (!isStillActive()) return;
+      if (data.record_id && data.record_id !== targetRow.record_id) {
+        deletePreviewAuth = null;
+        card.hidden = true;
+        card.classList.remove('is-flat');
+        card.replaceChildren();
+        submitBtn.disabled = true;
+        showNotice('cash-delete-notice', '预览对象与当前记录不一致，请刷新流水后再删除');
+        setDeleteRetry('刷新流水', 'refresh_row');
+        return;
+      }
+      if (data.updated_at_utc && targetRow.updated_at_utc && data.updated_at_utc !== targetRow.updated_at_utc) {
+        deletePreviewAuth = null;
+        card.hidden = true;
+        card.classList.remove('is-flat');
+        card.replaceChildren();
+        submitBtn.disabled = true;
+        $('delete-reversal-action').disabled = true;
+        showNotice('cash-delete-notice', '该笔流水已被其他操作更新，请先刷新流水核对最新版本后再删除');
+        setDeleteRetry('刷新流水', 'refresh_row');
+        return;
+      }
+      const verifiedUpdatedAtUtc = data.updated_at_utc || targetRow.updated_at_utc;
+      showNotice('cash-delete-notice', '');
       deletePreviewMeta = data;
+      renderDeleteDialogContent(targetRow, deletePrevRow, data);
       if (data.requires_reversal_choice) {
         $('delete-reversal-wrap').hidden = false;
         if (!action) {
-          card.replaceChildren(node('p', '该笔流水此前已调整过手工现金余额，请先选择是否同步冲销现金余额以预览变更结果。'));
-          card.hidden = false;
+          renderDeleteReversalPrompt(targetRow, card);
           submitBtn.disabled = true;
           return;
         }
-        renderBalanceRows(
+        const rows = Array.isArray(data.target_rows) ? data.target_rows : [];
+        if (!rows.length) {
+          card.hidden = true;
+          card.classList.remove('is-flat');
+          card.replaceChildren();
+          submitBtn.disabled = true;
+          showNotice('cash-delete-notice', '余额缺失，暂不能删除');
+          setDeleteRetry('重新预览', 'preview');
+          return;
+        }
+        card.classList.remove('is-flat');
+        const isFutu = targetRow.broker === '富途';
+        const previewHeadline = action === 'apply_delta'
+          ? (isFutu ? '确认删除后富途余额不变，仅按以下原手工目标冲销现金余额：' : '确认删除后将按以下各目标冲销现金余额：')
+          : '仅删除记录，以下现金余额保持不变：';
+        const check = renderBalanceRows(
           card,
-          data.target_rows,
-          action === 'apply_delta' ? '确认删除后将同步冲销以下现金余额：' : '仅删除记录，以下现金余额保持不变：'
+          rows,
+          previewHeadline,
+          { afterLabel: '预计余额' }
         );
+        if (action === 'apply_delta' && check.hasNegativeAdjusted) {
+          card.hidden = true;
+          card.replaceChildren();
+          submitBtn.disabled = true;
+          showNotice('cash-delete-notice', '冲销后余额将为负数，暂不能删除');
+          setDeleteRetry('重新预览', 'preview');
+          return;
+        }
+        if (check.hasMissing) {
+          card.hidden = true;
+          card.replaceChildren();
+          submitBtn.disabled = true;
+          showNotice('cash-delete-notice', '余额缺失，暂不能删除');
+          setDeleteRetry('重新预览', 'preview');
+          return;
+        }
+        // Highlight if prior applied reversal differs from current edited face broker/amount
+        if (action === 'apply_delta' && rows.length === 1) {
+          const leg = rows[0];
+          const legBroker = (leg.target && leg.target.broker) || '';
+          const legCcy = (leg.target && leg.target.currency) || '';
+          const legDelta = parseOptionalDecimal(leg.delta);
+          const curAmt = parseOptionalDecimal(String(targetRow.amount || '').replace(/^-/, ''));
+          const absLeg = legDelta ? legDelta.replace(/^-/, '') : null;
+          if ((legBroker && legBroker !== targetRow.broker) || (legCcy && legCcy !== targetRow.currency) || (absLeg && curAmt && decimalCompare(absLeg, curAmt) !== 0)) {
+            card.append(node('p', '原实际调整目标为 ' + legBroker + ' ' + fmtDecimal(absLeg || '0', 2) + NBSP + legCcy + '，本次将按原实际调整冲销。', 'cf-preview-note'));
+          }
+        }
+        deletePreviewAuth = {
+          dialogSeq,
+          account: reqAccount,
+          recordId: data.record_id || targetRow.record_id,
+          updatedAtUtc: verifiedUpdatedAtUtc,
+          requiresReversalChoice: true,
+          action,
+        };
         submitBtn.disabled = false;
       } else {
         $('delete-reversal-wrap').hidden = true;
-        card.replaceChildren(node('p', '本次删除不冲销现金余额，也不会自动重算历史净值。'));
+        const isFutu = targetRow.broker === '富途';
+        const willCreateEffect = data.will_create_effect !== undefined ? Boolean(data.will_create_effect) : data.mode !== 'none';
+        const noteText = !willCreateEffect
+          ? '本次删除无需额外核对，不调整现金余额，也不会自动重算历史净值。'
+          : isFutu
+            ? '富途现金余额不参与冲销，删除后不会自动重算历史净值；若删除核对未能自动闭环，本账户后续正式净值写入将暂停直至核对完成。'
+            : '本次删除不冲销现金余额，也不会自动重算历史净值；若删除核对未能自动闭环，本账户后续正式净值写入将暂停直至核对完成。';
+        card.classList.add('is-flat');
+        card.replaceChildren(node('p', noteText));
         card.hidden = false;
+        deletePreviewAuth = {
+          dialogSeq,
+          account: reqAccount,
+          recordId: data.record_id || targetRow.record_id,
+          updatedAtUtc: verifiedUpdatedAtUtc,
+          requiresReversalChoice: false,
+          action: null,
+        };
         submitBtn.disabled = false;
       }
     } catch (err) {
-      if (seq !== deletePreviewSeq) return;
+      if (!isStillActive()) return;
+      deletePreviewAuth = null;
       card.hidden = true;
+      card.classList.remove('is-flat');
       card.replaceChildren();
       submitBtn.disabled = true;
-      showNotice('cash-delete-notice', err.message || '预览失败，请刷新后重试');
+      if (err && err.code === 'LEDGER_MISMATCH') {
+        $('delete-reversal-action').disabled = true;
+        showNotice('cash-delete-notice', '账本不匹配，删除预览被拒绝。仍可查看流水，请核对服务配置。');
+        setDeleteRetry('');
+      } else if (err && err.code === 'EFFECT_IN_PROGRESS') {
+        showNotice('cash-delete-notice', '该记录关联的现金变动正在处理中，流水未删除。请稍后刷新。');
+        setDeleteRetry('刷新状态', 'refresh_row');
+      } else if (err && err.code === 'ACCOUNT_ARCHIVED') {
+        showNotice('cash-delete-notice', err.message || '该账户已归档，无法删除。');
+        setDeleteRetry('');
+      } else {
+        showNotice('cash-delete-notice', (err && err.message) || '暂时无法读取删除影响，暂不能删除');
+        setDeleteRetry('重新预览', 'preview');
+      }
     }
   }
 
+  function formatCashFlowDirLabel(row) {
+    if (!row) return '待核实';
+    if (row.flow_type === 'DEPOSIT') return '入金';
+    if (row.flow_type === 'WITHDRAW') return '出金';
+    const rawAmt = String(row.amount || '');
+    if (rawAmt.startsWith('-')) return '出金';
+    return '待核实';
+  }
+
+  function renderDeleteDialogContent(row, prevRow = null, previewData = null) {
+    const dirLabel = formatCashFlowDirLabel(row);
+    const absAmt = fmtDecimal(String(row.amount || '').replace(/^-/, ''), 2);
+    const remarkText = (row.remark || '').trim();
+    const metaParts = [row.flow_date, row.broker, dirLabel];
+    if (remarkText) metaParts.push(remarkText);
+    const signedPrefix = dirLabel === '入金' ? '+' : dirLabel === '出金' ? '-' : '';
+    const sumEl = $('cash-delete-summary');
+    sumEl.replaceChildren(
+      node('span', metaParts.join(' · '), 'cf-del-meta'),
+      node('span', signedPrefix + absAmt + NBSP + row.currency, 'cf-del-amount')
+    );
+
+    const isFutu = row.broker === '富途';
+    const requiresReversal = previewData !== null
+      ? Boolean(previewData.requires_reversal_choice)
+      : Boolean(row.delete_requires_reversal_choice);
+    const willCreateEffect = previewData !== null
+      ? (previewData.will_create_effect !== undefined ? Boolean(previewData.will_create_effect) : previewData.mode !== 'none')
+      : Boolean(row.latest_effect || row.delete_requires_reversal_choice);
+    let changePrefix = '';
+    if (prevRow) {
+      const diffs = [];
+      if (prevRow.flow_date !== row.flow_date) diffs.push('日期');
+      if (prevRow.broker !== row.broker) diffs.push('券商');
+      if (formatCashFlowDirLabel(prevRow) !== dirLabel) diffs.push('方向');
+      const prevAbs = parseOptionalDecimal(String(prevRow.amount || '').replace(/^-/, ''));
+      const curAbs = parseOptionalDecimal(String(row.amount || '').replace(/^-/, ''));
+      const amtDiff = (prevAbs !== null && curAbs !== null)
+        ? decimalCompare(prevAbs, curAbs) !== 0
+        : String(prevRow.amount || '') !== String(row.amount || '');
+      if (amtDiff || prevRow.currency !== row.currency) diffs.push('金额/币种');
+      if ((prevRow.remark || '').trim() !== remarkText) diffs.push('说明');
+      if (Boolean(prevRow.delete_requires_reversal_choice) !== requiresReversal) diffs.push('冲销要求');
+      changePrefix = diffs.length
+        ? ('已刷新最新流水（变动：' + diffs.join('、') + '）。')
+        : '已刷新最新流水版本。';
+    }
+    const reversalGuidance = !willCreateEffect
+      ? (isFutu
+          ? ' 富途流水不冲销余额，删除无需额外核对。'
+          : ' 无关联现金影响，不冲销余额，删除无需额外核对。')
+      : (isFutu && requiresReversal)
+        ? ' 当前为富途流水，但此前曾调过原手工券商余额；请在下方选择是否冲销。'
+        : isFutu
+          ? ' 富途流水不冲销余额。'
+          : requiresReversal
+            ? ' 请选择是否同步冲销原手工余额。'
+            : ' 未调整手工余额，不冲销余额。';
+    const navPauseGuidance = willCreateEffect
+      ? ' 若删除核对未能自动闭环，将暂停本账户后续正式净值写入。'
+      : '';
+    $('cash-delete-note').textContent = changePrefix + '删除不可撤销，不自动重算历史净值。' + reversalGuidance + navPauseGuidance;
+    $('delete-reversal-wrap').hidden = !requiresReversal;
+  }
+
   function openDelete(row, triggerEl = null) {
+    if (cashNotes.has(noteKey(state.account, row.record_id))) return;
+    deleteDialogSeq += 1;
+    deletePreviewSeq += 1;
     holdingDeleting = null;
     cashAccount = state.account;
     cashDeleting = row;
+    deletePrevRow = null;
     deletePreviewMeta = null;
+    deletePreviewAuth = null;
     $('delete-confirm-title').textContent = '删除现金流';
-    $('cash-delete-summary').textContent = row.flow_date + ' · ' + row.broker + ' · ' + fmtDecimal(String(row.amount).replace(/^-/, ''), 2) + NBSP + row.currency;
-    const isFutu = row.broker === '富途';
-    $('cash-delete-note').textContent = '删除后将永久移除该条现金流并保留审计日志，绝不自动重算历史净值。' + (
-      isFutu
-        ? ' 富途流水不冲销余额。'
-        : row.delete_requires_reversal_choice
-          ? ' 请在下方选择是否同步冲销手工现金余额，确认后一次完成。'
-          : ' 该笔流水未调整过手工现金余额，不涉及余额冲销。'
-    );
+    renderDeleteDialogContent(row, null, null);
     $('delete-reversal-action').value = '';
-    $('delete-reversal-wrap').hidden = !row.delete_requires_reversal_choice;
+    $('delete-reversal-action').disabled = false;
     $('delete-preview-card').hidden = true;
+    $('delete-preview-card').classList.remove('is-flat');
     $('delete-preview-card').replaceChildren();
+    setDeleteRetry('');
+    $('cash-delete-submit').textContent = '确认删除';
+    $('cash-delete-submit').removeAttribute('aria-busy');
     $('cash-delete-submit').disabled = true;
     showNotice('cash-delete-notice', '');
     openModal($('delete-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('delete-confirm-title'));
@@ -3863,45 +5023,343 @@ document.addEventListener('DOMContentLoaded', function () {
     runDeletePreview($('delete-reversal-action').value || null);
   });
 
-  $('cash-delete-submit').addEventListener('click', () => cashBusy($('cash-delete-submit'), 'cash-delete-notice', async () => {
-    if (holdingDeleting) { await deleteManualHolding(); return; }
-    const deletedRow = cashDeleting;
-    const reversalAction = deletePreviewMeta && deletePreviewMeta.requires_reversal_choice
-      ? $('delete-reversal-action').value
-      : null;
-    if (deletePreviewMeta && deletePreviewMeta.requires_reversal_choice && !reversalAction) {
-      throw new Error('请先选择是否冲销现金余额');
+  if ($('delete-retry')) {
+    $('delete-retry').addEventListener('click', async () => {
+      const retryBtn = $('delete-retry');
+      if (deleteWriting || !cashDeleting || holdingDeleting || retryBtn.disabled) return;
+      const mode = retryBtn.dataset.mode || 'preview';
+      if (mode === 'refresh_row') {
+        const capturedDialogSeq = deleteDialogSeq;
+        const capturedGen = state.generation;
+        const capturedAccount = state.account;
+        const capturedRow = cashDeleting;
+        const targetId = capturedRow.record_id;
+        const beforeAppliedSeq = cashDataAppliedSeq;
+        const isStillSameDialog = () => (
+          $('delete-confirm-dialog').open
+          && capturedDialogSeq === deleteDialogSeq
+          && capturedGen === state.generation
+          && capturedAccount === state.account
+          && !holdingDeleting
+          && cashDeleting === capturedRow
+        );
+        retryBtn.disabled = true;
+        const ok = await waitForAppliedCashLoad(capturedGen, beforeAppliedSeq, loadCash());
+        if (!isStillSameDialog()) return;
+        retryBtn.disabled = false;
+        if (!ok) {
+          showNotice('cash-delete-notice', '列表刷新失败，请稍后重试。');
+          return;
+        }
+        const fresh = state.cashData && (state.cashData.items || []).find(r => r.record_id === targetId);
+        if (!fresh) {
+          closeModal($('delete-confirm-dialog'));
+          showToast('该笔流水已不在当前列表中', 'warn', 2600, capturedAccount);
+          return;
+        }
+        cashDeleting = fresh;
+        deletePrevRow = capturedRow;
+        deletePreviewMeta = null;
+        $('delete-reversal-action').value = '';
+        $('delete-reversal-action').disabled = false;
+        renderDeleteDialogContent(fresh, capturedRow, null);
+        runDeletePreview(null);
+        return;
+      }
+      runDeletePreview($('delete-reversal-action').value || null);
+    });
+  }
+
+  $('cash-delete-submit').addEventListener('click', async () => {
+    if (deleteWriting || $('cash-delete-submit').disabled) return;
+    if (holdingDeleting) {
+      const capturedHoldingDialogSeq = deleteDialogSeq;
+      const targetHolding = holdingDeleting;
+      const reqAccount = state.account;
+      const reqGen = state.generation;
+      await cashBusy(
+        $('cash-delete-submit'),
+        'cash-delete-notice',
+        () => deleteManualHolding(capturedHoldingDialogSeq, targetHolding, reqAccount, reqGen),
+        {
+          isStale: () => (
+            capturedHoldingDialogSeq !== deleteDialogSeq
+            || reqGen !== state.generation
+            || Boolean(cashDeleting)
+            || holdingDeleting !== targetHolding
+          ),
+        }
+      );
+      return;
     }
+    const deletedRow = cashDeleting;
+    if (!deletedRow) return;
+    const reqAccount = state.account;
+    const capturedDialogSeq = deleteDialogSeq;
+    const reqGen = state.generation;
+    const isSameDeleteDialog = () => (
+      $('delete-confirm-dialog').open
+      && capturedDialogSeq === deleteDialogSeq
+      && reqGen === state.generation
+      && !holdingDeleting
+      && cashDeleting === deletedRow
+    );
+    const selectedAction = $('delete-reversal-action').value || null;
+    const hasValidPreview = Boolean(
+      deletePreviewAuth
+      && deletePreviewAuth.dialogSeq === capturedDialogSeq
+      && deletePreviewAuth.account === reqAccount
+      && deletePreviewAuth.recordId === deletedRow.record_id
+      && deletePreviewAuth.updatedAtUtc === deletedRow.updated_at_utc
+      && (deletePreviewAuth.requiresReversalChoice
+        ? (Boolean(selectedAction) && deletePreviewAuth.action === selectedAction)
+        : deletePreviewAuth.action === null)
+    );
+    if (!hasValidPreview) {
+      $('cash-delete-submit').disabled = true;
+      return;
+    }
+    const reversalAction = deletePreviewAuth.requiresReversalChoice ? selectedAction : null;
     const payload = {
       expected_updated_at_utc: deletedRow.updated_at_utc,
       confirm: true,
       auto_close_delete_effect: true,
     };
     if (reversalAction) payload.reversal_action = reversalAction;
-    const { status, data: result } = await cashWrite('cash-flows/' + encodeURIComponent(deletedRow.record_id), 'DELETE', payload);
-    $('delete-confirm-dialog').close();
-    cashDeleting = null;
-    deletePreviewMeta = null;
-    await Promise.all([loadCash(), loadHoldings(), loadManualHoldings(), refreshOverviewStatus()]);
-    const desc = deletedRow.flow_date + ' · ' + deletedRow.broker + ' · ' + fmtDecimal(String(deletedRow.amount).replace(/^-/, ''), 2) + NBSP + deletedRow.currency;
-    if (status === 202 || result.discovery_status === 'pending_scan' || result.reversal_status === 'pending_reconcile') {
-      showCashResult('warn', '已删除台账 · ' + desc + '，现金影响尚未完成闭环，已保留在上方待办核对区，请核对后继续确认。');
-      showToast('已删除现金流，待完成余额核对', 'warn');
-    } else if (result.reversal_status === 'completed' && reversalAction === 'apply_delta') {
-      showCashResult('info', '已删除现金流并同步冲销现金余额 · ' + desc + '。');
-      showToast('已删除现金流并冲销余额');
-    } else {
-      showCashResult('info', '已删除现金流 · ' + desc + '，未改动现金余额。');
-      showToast('已删除现金流');
+
+    const meta = rowShortMeta(reqAccount, deletedRow);
+    const opToken = nextCashRecordOpToken(reqAccount, deletedRow.record_id);
+
+    showNotice('cash-delete-notice', '');
+    setDeleteRetry('');
+    lockDeleteDialog(true);
+    setCashNote({
+      owner: reqAccount,
+      recordId: deletedRow.record_id,
+      opToken,
+      inFlightWrite: true,
+      reading: true,
+      kind: 'delete_inflight',
+      type: 'processing',
+      label: '删除中',
+      detail: '正在提交删除，请稍候，勿重复提交。',
+      meta,
+    });
+    renderCashReceipts();
+    let writeResp = null;
+    let writeErr = null;
+    try {
+      writeResp = await cashWrite(
+        'cash-flows/' + encodeURIComponent(deletedRow.record_id),
+        'DELETE',
+        payload,
+        { allowSwitched: true, account: reqAccount }
+      );
+    } catch (err) {
+      writeErr = err;
+    } finally {
+      if (capturedDialogSeq === deleteDialogSeq && reqGen === state.generation) {
+        lockDeleteDialog(false);
+      }
     }
-  }));
+
+    if (writeErr) {
+      if (writeErr.ambiguous) {
+        if (isSameDeleteDialog()) {
+          closeModal($('delete-confirm-dialog'));
+          cashDeleting = null;
+          deletePrevRow = null;
+          deletePreviewMeta = null;
+        }
+        if (isCurrentCashRecordOp(reqAccount, deletedRow.record_id, opToken)) {
+          setCashNote({
+            owner: reqAccount,
+            recordId: deletedRow.record_id,
+            opToken,
+            inFlightWrite: false,
+            reading: false,
+            kind: 'delete_uncertain',
+            type: 'alert',
+            label: '删除结果待核实',
+            detail: '未收到删除结果。请先重新检查，勿重复删除。',
+            meta,
+          });
+          if (reqAccount === state.account) renderCashReceipts();
+        }
+        return;
+      }
+      releaseInFlightCashNote(reqAccount, deletedRow.record_id, opToken);
+      if (writeErr.switched || writeErr.code === 'ACCOUNT_SWITCHED' || !isSameDeleteDialog()) return;
+      if (writeErr.code === 'LEDGER_MISMATCH') {
+        $('delete-reversal-action').disabled = true;
+        $('cash-delete-submit').disabled = true;
+        showNotice('cash-delete-notice', '账本不匹配，本次删除被拒绝，流水未删除。请核对服务配置。');
+        setDeleteRetry('');
+        return;
+      }
+      if (writeErr.code === 'VERSION_CONFLICT') {
+        deletePreviewAuth = null;
+        $('delete-reversal-action').value = '';
+        $('delete-reversal-wrap').hidden = true;
+        $('delete-preview-card').hidden = true;
+        $('cash-delete-submit').disabled = true;
+        showNotice('cash-delete-notice', '流水已更新，本次未删除。请刷新后重新核对。');
+        setDeleteRetry('刷新流水', 'refresh_row');
+        $('delete-retry').focus({ preventScroll: true });
+        return;
+      }
+      if (writeErr.code === 'EFFECT_IN_PROGRESS' || writeErr.code === 'EFFECT_APPLYING_IN_PROGRESS') {
+        deletePreviewAuth = null;
+        $('cash-delete-submit').disabled = true;
+        showNotice('cash-delete-notice', '该记录关联的现金变动正在处理中，流水未删除。请稍后刷新。');
+        setDeleteRetry('刷新状态', 'refresh_row');
+        return;
+      }
+      deletePreviewAuth = null;
+      $('cash-delete-submit').disabled = true;
+      showNotice('cash-delete-notice', writeErr.message || '删除未完成，请刷新后重试。');
+      setDeleteRetry('重新预览', 'preview');
+      return;
+    }
+
+    const { status, data: result } = writeResp;
+    const sameDialog = isSameDeleteDialog();
+    if (sameDialog) {
+      cashDeleting = null;
+      deletePrevRow = null;
+      deletePreviewMeta = null;
+    }
+    if (reqAccount === state.account) showCashResult('', '');
+
+    if (status === 202 && result.discovery_status === 'pending_scan') {
+      const p = settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: deletedRow.record_id,
+        opToken,
+        includeHoldings: true,
+        clearOnSuccess: false,
+        noteSpec: {
+          kind: 'delete_scan',
+          isPendingScan: true,
+          type: 'processing',
+          label: '已删除 · 等待扫描',
+          detail: '流水已删除，现金影响待扫描。请检查账户阻断状态。',
+          meta,
+        },
+      });
+      if (sameDialog) closeModal($('delete-confirm-dialog'));
+      await p;
+      return;
+    }
+
+    if (status === 202 || result.reversal_status === 'pending_reconcile') {
+      const latestEff = result.latest_effect || {};
+      const isManualReview = result.reversal_error_code === 'compensation_pending' || latestEff.outcome_detail === 'compensation_pending' || latestEff.state === 'compensation_pending';
+      if (isManualReview) {
+        const p = settleCashWriteMutation({
+          owner: reqAccount,
+          recordId: deletedRow.record_id,
+          opToken,
+          includeHoldings: true,
+          clearOnSuccess: false,
+          noteSpec: {
+            effectId: latestEff.effect_id || null,
+            version: latestEff.version ?? null,
+            isDeletedEffect: true,
+            kind: 'confirm',
+            type: 'alert',
+            label: '需人工复核',
+            detail: '流水已删除，余额处理未完成，请人工核查现金余额，勿重复提交。',
+            meta,
+          },
+        });
+        if (sameDialog) closeModal($('delete-confirm-dialog'));
+        await p;
+        return;
+      }
+      const p = settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: deletedRow.record_id,
+        opToken,
+        includeHoldings: true,
+        handoffDeletedPending: true,
+        toastMsg: '已删除流水，请完成删除核对',
+        provenSummary: '流水已删除，冲销仍待核对',
+        noteSpec: {
+          effectId: latestEff.effect_id || null,
+          version: latestEff.version ?? null,
+          isDeletedEffect: true,
+          kind: 'delete_scan',
+          type: 'processing',
+          label: '已删除 · 待核对',
+          detail: '流水已删除，冲销仍待核对，正在刷新待办列表…',
+          reading: true,
+          meta,
+        },
+      });
+      if (sameDialog) closeModal($('delete-confirm-dialog'));
+      await p;
+      return;
+    }
+
+    const doneMsg = result.reversal_status === 'completed' && reversalAction === 'apply_delta'
+      ? '已删除，余额已冲销'
+      : '已删除，余额未变';
+    const p = settleCashWriteMutation({
+      owner: reqAccount,
+      recordId: deletedRow.record_id,
+      opToken,
+      includeHoldings: true,
+      clearOnSuccess: true,
+      toastMsg: doneMsg,
+      toastKind: 'info',
+      refreshFailLabel: '已删除 · 刷新失败',
+      provenSummary: doneMsg,
+      noteSpec: {
+        kind: 'refresh',
+        type: 'refresh',
+        label: '已删除 · 刷新中',
+        detail: doneMsg + '，正在刷新列表…',
+        reading: true,
+        meta,
+      },
+    });
+    if (sameDialog) closeModal($('delete-confirm-dialog'));
+    await p;
+  });
 
   /* Unified Auto-Preview Cash Effect Confirmation Modal (Race-Guarded, Routine Futu Date Mode) */
-  function invalidateEffectPreview() {
+  function setEffectRetry(label) {
+    setModalRetry('effect', label);
+  }
+
+  function lockEffectDialog(locked) {
+    effectWriting = locked;
+    if ($('effect-fieldset')) $('effect-fieldset').disabled = locked;
+    $('effect-confirm').disabled = locked || !cashPreview;
+    $('effect-confirm').textContent = locked ? '确认中…' : '确认';
+    $('effect-confirm-dialog').querySelectorAll('[data-close]').forEach(btn => { btn.disabled = locked; });
+  }
+
+  $('effect-confirm-dialog').addEventListener('cancel', e => {
+    if (effectWriting) e.preventDefault();
+  });
+
+  function invalidateEffectPreview(preserveStaleSummary = false) {
     cashPreview = null;
     $('effect-confirm').disabled = true;
-    $('effect-preview-detail').hidden = true;
-    $('effect-preview-detail').replaceChildren();
+    const detail = $('effect-preview-detail');
+    if (preserveStaleSummary && cashLastPreviewSummary) {
+      detail.classList.add('is-stale');
+      detail.replaceChildren(node('div', '原预览  ' + cashLastPreviewSummary, 'cf-stale-preview-line'));
+      detail.hidden = false;
+    } else {
+      cashLastPreviewSummary = '';
+      detail.classList.remove('is-stale');
+      detail.hidden = true;
+      detail.replaceChildren();
+    }
+    setEffectRetry('');
   }
 
   function buildEffectPayload(strict = false) {
@@ -3933,41 +5391,376 @@ document.addEventListener('DOMContentLoaded', function () {
     return payload;
   }
 
+  function revealFutuVoucherForError(err, hadRef) {
+    $('effect-voucher-wrap').hidden = false;
+    if (err && err.code === 'FUTU_POSTING_ALREADY_CLAIMED') {
+      if (!hadRef) {
+        $('effect-voucher-reason').textContent = '该入账日期与金额已被本账户另一笔现金流认领。若确属独立入账，请核对并填写富途凭证编号以重新预览；若为重复流水请勿继续确认。';
+        showNotice('effect-notice', err.message || '该笔富途入账记录已被其他现金流认领，请核对凭证编号避免重复');
+      } else {
+        $('effect-voucher-reason').textContent = '该富途凭证编号已被本账户其他现金流认领，请核对真实凭证编号，勿重复确认。';
+        showNotice('effect-notice', err.message || '该富途凭证编号已被其他现金流认领，请核对凭证编号避免重复');
+      }
+      setEffectRetry('');
+      $('effect-reference').focus({ preventScroll: true });
+      return;
+    }
+    $('effect-voucher-reason').textContent = '系统检测到异常核对场景，请补充填写富途凭证编号后自动刷新预览。';
+    showNotice('effect-notice', (err && err.message) || '请补充填写富途凭证编号');
+    setEffectRetry('');
+    $('effect-reference').focus({ preventScroll: true });
+  }
+
+  function evaluateConfirmEffectSnapshot(note, freshAll) {
+    const owner = note.owner;
+    if (freshAll && freshAll.effects_available === false) {
+      return {
+        resolved: false,
+        label: note.isDeletedEffect ? '核对结果待核实' : (note.label === '状态待核实' ? '状态待核实' : '确认结果待核实'),
+        type: 'alert',
+        detail: '现金影响状态暂不可用，无法核实最新处理结果。请稍后重新检查，勿重复提交。',
+        modalNotice: '现金影响状态暂不可用，暂无法核实受保护状态，请关闭弹窗并稍后在回执中重新检查。',
+      };
+    }
+    const items = (freshAll && freshAll.items) || [];
+    const pendings = (freshAll && freshAll.pending_effects) || [];
+    const row = items.find(r => r.record_id === note.recordId) || null;
+    const pending = pendings.find(e => e.record_id === note.recordId) || null;
+
+    if (note.isDeletedEffect) {
+      const matchDel = pendings.find(e => (
+        (!e.account || e.account === owner)
+        && ((note.effectId && e.effect_id === note.effectId) || (e.record_id === note.recordId && e.deleted))
+      ));
+      const verMatch = matchDel && (note.version === null || note.version === undefined || matchDel.version === note.version);
+      if (matchDel && verMatch) {
+        if (isEffectApplying(matchDel)) {
+          return {
+            resolved: false,
+            label: '核对处理中',
+            type: 'processing',
+            detail: '流水已删除，核对仍在处理中。请勿重复提交。',
+            modalNotice: '该条删除核对正在处理中，请稍后在回执中只读检查，勿重复提交。',
+          };
+        }
+        if (isEffectCompensationPending(matchDel)) {
+          return {
+            resolved: false,
+            label: '需人工复核',
+            type: 'alert',
+            detail: '流水已删除，余额需人工复核。请勿重复提交。',
+            modalNotice: '该条删除核对已进入待人工复核状态，请人工核查现金余额，勿重复提交。',
+          };
+        }
+        return {
+          resolved: false,
+          label: note.label === '状态待核实' ? '核对结果待核实' : note.label,
+          type: 'alert',
+          detail: '流水已删除，核对记录仍待确认。请人工核查余额，勿重复提交。',
+          modalNotice: '该条删除核对状态未完成，请关闭弹窗并在回执中继续核实。',
+        };
+      }
+      return {
+        resolved: false,
+        label: '核对结果待核实',
+        type: 'alert',
+        detail: '流水已删除，列表未见匹配的核对项。余额处理结果未知。请人工核查流水与余额，勿重复提交。',
+        modalNotice: '未能匹配到同版本删除核对项，请关闭弹窗并在回执中继续核实。',
+      };
+    }
+
+    const latest = (row && row.latest_effect) || pending;
+    const acctMatch = latest && (!latest.account || latest.account === owner);
+    const idMatch = latest && (!note.effectId || latest.effect_id === note.effectId);
+    const verMatch = latest && (note.version === null || note.version === undefined || latest.version === note.version);
+
+    if (row && latest && acctMatch && idMatch && verMatch) {
+      if (latest.outcome_kind === 'balance_adjusted') {
+        return { resolved: true, msg: '已核实，余额已调整' };
+      }
+      if (latest.outcome_kind === 'record_only') {
+        const msg = latest.outcome_detail === 'already_reflected'
+          ? '已核实，余额已包含'
+          : latest.outcome_detail === 'futu_record_only'
+            ? '已核实，富途已核对'
+            : '已核实，仅记录';
+        return { resolved: true, msg };
+      }
+      if (isEffectApplying(latest)) {
+        return {
+          resolved: false,
+          label: '处理中',
+          type: 'processing',
+          detail: '最新记录仍在处理中，余额变动尚未确认。请勿重复提交。',
+          modalNotice: '该条现金影响正在处理中，本次未重复提交，请关闭弹窗并在回执中重新检查。',
+        };
+      }
+      if (isEffectCompensationPending(latest)) {
+        return {
+          resolved: false,
+          label: '需人工核查',
+          type: 'alert',
+          detail: '仍需人工核查本笔流水与现金余额，请勿重复提交。',
+          modalNotice: '该条现金影响已进入待人工核查状态，请核查现金余额，勿重复提交。',
+        };
+      }
+      if (note.label === '已受理') {
+        return {
+          resolved: false,
+          label: '已受理',
+          type: note.type || 'processing',
+          detail: '请求已受理，尚无完成回执。请勿重复提交。',
+        };
+      }
+      return {
+        resolved: false,
+        label: note.label === '状态待核实' ? '确认结果待核实' : note.label,
+        type: 'alert',
+        detail: '列表仍有这笔流水，未能核实确认结果。请人工核查余额，勿重复提交。',
+        modalNotice: '未能从当前列表核实受保护状态，请关闭弹窗并在回执中重新检查。',
+      };
+    }
+
+    if (row && latest && (!idMatch || !verMatch)) {
+      return {
+        resolved: false,
+        label: '确认结果待核实',
+        type: 'alert',
+        detail: '流水影响版本已变化，未能核实原确认结果。请人工核查余额，勿重复提交。',
+        modalNotice: '该条现金影响版本已变化，请关闭弹窗并在回执中核实最新状态。',
+      };
+    }
+
+    return {
+      resolved: false,
+      label: note.label === '状态待核实' ? '确认结果待核实' : note.label,
+      type: 'alert',
+      detail: row
+        ? '列表仍有这笔流水，未能核实确认结果。请人工核查余额，勿重复提交。'
+        : '列表未见这笔流水，确认结果未知。请人工核查流水与余额，勿重复提交。',
+      modalNotice: '未能核实该条现金影响最新状态，请关闭弹窗并在回执中重新检查。',
+    };
+  }
+
+  async function handleProtectedEffectConflict(reqAccount, activeEffect, isSameDialog, opToken) {
+    const key = noteKey(reqAccount, activeEffect.record_id);
+    const token = opToken || nextCashRecordOpToken(reqAccount, activeEffect.record_id);
+    if (!isCurrentCashRecordOp(reqAccount, activeEffect.record_id, token)) return;
+    const meta = rowShortMeta(reqAccount, activeEffect);
+    const onOwnerAccount = reqAccount === state.account;
+    const noteObj = {
+      owner: reqAccount,
+      recordId: activeEffect.record_id,
+      opToken: token,
+      effectId: activeEffect.effect_id,
+      version: activeEffect.version ?? null,
+      isDeletedEffect: Boolean(activeEffect.deleted),
+      kind: 'confirm',
+      type: 'alert',
+      label: '状态待核实',
+      detail: onOwnerAccount
+        ? '该条现金影响当前受保护，正在只读核实最新状态，勿重复提交。'
+        : '该条现金影响当前受保护，请点击重新检查以只读核实最新状态，勿重复提交。',
+      inFlightWrite: false,
+      reading: onOwnerAccount,
+      meta,
+    };
+    setCashNote(noteObj);
+    const live = cashNotes.get(key);
+    if (!onOwnerAccount) return;
+    renderCashReceipts();
+    if (isSameDialog()) {
+      if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+      $('effect-confirm').disabled = true;
+      setEffectRetry('');
+      showNotice('effect-notice', '该条现金影响当前受保护（可能正在处理或需人工核查），本次未提交，正在只读核实最新状态…');
+    }
+
+    const checkGen = state.generation;
+    let freshAll = null;
+    let readFailed = false;
+    try {
+      freshAll = await api('/api/accounts/' + encodeURIComponent(reqAccount) + '/cash-flows', checkGen);
+    } catch (_err) {
+      readFailed = true;
+    }
+    const curNote = cashNotes.get(key);
+    if (!curNote || curNote !== live || curNote.opToken !== token) return;
+
+    if (!freshAll) {
+      curNote.reading = false;
+      curNote.label = '状态待核实';
+      curNote.type = 'alert';
+      curNote.detail = readFailed
+        ? '该条现金影响当前受保护，列表读取失败，暂无法区分处理中或人工核查。请点击重新检查，勿重复提交。'
+        : '该条现金影响当前受保护，请点击重新检查以只读核实最新状态，勿重复提交。';
+      if (reqAccount === state.account) renderCashReceipts();
+      if (isSameDialog()) {
+        showNotice('effect-notice', '该条现金影响当前受保护且暂未能读取最新状态，请关闭弹窗并在回执中只读重新检查。');
+      }
+      return;
+    }
+
+    const verdict = evaluateConfirmEffectSnapshot(curNote, freshAll);
+    if (verdict.resolved) {
+      if (isSameDialog()) {
+        showNotice('effect-notice', verdict.msg + '，请关闭弹窗查看最新列表。');
+      }
+      await settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: activeEffect.record_id,
+        opToken: token,
+        includeHoldings: true,
+        clearOnSuccess: true,
+        toastMsg: verdict.msg,
+        toastKind: 'info',
+        refreshFailLabel: '已核实 · 刷新失败',
+        provenSummary: verdict.msg,
+        noteSpec: {
+          effectId: activeEffect.effect_id,
+          version: activeEffect.version ?? null,
+          isDeletedEffect: Boolean(activeEffect.deleted),
+          kind: 'refresh',
+          type: 'refresh',
+          label: '已核实 · 刷新中',
+          detail: verdict.msg + '，正在刷新列表…',
+          reading: true,
+          meta,
+        },
+      });
+      return;
+    }
+
+    curNote.reading = false;
+    curNote.label = verdict.label;
+    curNote.type = verdict.type;
+    curNote.detail = verdict.detail;
+    if (reqAccount === state.account) renderCashReceipts();
+    if (isSameDialog()) {
+      showNotice('effect-notice', verdict.modalNotice || verdict.detail);
+    }
+  }
+
   async function triggerAutoEffectPreview() {
+    if (effectWriting) return;
     const seq = ++effectPreviewSeq;
+    const dialogSeq = effectDialogSeq;
+    const reqGen = state.generation;
+    const reqAccount = state.account;
+    const targetEffect = cashEffect;
     invalidateEffectPreview();
     showNotice('effect-notice', '');
-    if (!cashEffect) return;
+    if (!targetEffect) return;
     const payload = buildEffectPayload(false);
     if (!payload) return;
     const detail = $('effect-preview-detail');
     detail.replaceChildren(node('p', '正在实时预览现金影响…'));
     detail.hidden = false;
+    const isStillActive = () => (
+      seq === effectPreviewSeq
+      && dialogSeq === effectDialogSeq
+      && reqGen === state.generation
+      && $('effect-confirm-dialog').open
+      && cashEffect === targetEffect
+    );
+    const isSameDialog = () => (
+      dialogSeq === effectDialogSeq
+      && reqGen === state.generation
+      && $('effect-confirm-dialog').open
+      && cashEffect === targetEffect
+    );
     try {
       const { data: result } = await cashWrite(
-        'cash-flows/effects/' + encodeURIComponent(cashEffect.effect_id) + '/preview',
+        'cash-flows/effects/' + encodeURIComponent(targetEffect.effect_id) + '/preview',
         'POST',
-        payload
+        payload,
+        { account: reqAccount }
       );
-      if (seq !== effectPreviewSeq) return;
-      cashPreview = { payload, hash: result.preview_hash };
-      const headline = result.mode === 'record_only' || result.target_source === 'futu_posting_record_only'
-        ? '仅登记核对，不改动现金余额'
-        : '请核对以下现金余额变化后确认：';
-      renderBalanceRows(detail, result.target_rows, headline);
-      if (!(result.target_rows || []).length && result.before) {
+      if (!isStillActive()) return;
+      const isRecordOnly = result.mode === 'record_only' || result.target_source === 'futu_posting_record_only';
+      const rows = Array.isArray(result.target_rows) ? result.target_rows : [];
+      if (!isRecordOnly && !rows.length) {
+        detail.hidden = true;
+        detail.replaceChildren();
+        showNotice('effect-notice', '余额资料不完整，暂时无法确认。');
+        setEffectRetry('重新预览');
+        return;
+      }
+      const headline = isRecordOnly
+        ? (payload.futu_posting ? '仅核对富途入账，不改动富途现金余额。' : '仅登记核对，不改动现金余额。')
+        : payload.external_action === 'already_reflected'
+          ? '余额已包含这笔变动，本次不再调整：'
+          : '请核对以下现金余额变化后确认：';
+      const check = renderBalanceRows(detail, rows, headline, { afterLabel: '确认后余额' });
+      if (!rows.length && result.before && parseOptionalDecimal(result.before.quantity) !== null) {
         detail.append(node('p', '当前现金余额 ' + fmtDecimal(result.before.quantity, 2)));
+      }
+      if (!isRecordOnly && payload.external_action === 'apply_delta' && check.hasNegativeAdjusted) {
+        showNotice('effect-notice', '调整后余额为负，请核对金额。');
+        setEffectRetry('重新预览');
+        return;
+      }
+      if (!isRecordOnly && check.hasMissing) {
+        showNotice('effect-notice', '余额资料不完整，暂时无法确认。');
+        setEffectRetry('重新预览');
+        return;
+      }
+      cashPreview = { payload, hash: result.preview_hash };
+      if (rows.length) {
+        cashLastPreviewSummary = rows.map(row => {
+          const t = row.target || {};
+          const b = parseOptionalDecimal(row.before ? row.before.quantity : undefined);
+          const a = parseOptionalDecimal(row.target_quantity);
+          const ccy = t.currency ? (NBSP + t.currency) : '';
+          return (t.broker ? (t.broker + ' ') : '') + (b !== null ? fmtDecimal(b, 2) : '—') + ' → ' + (a !== null ? fmtDecimal(a, 2) : '—') + ccy;
+        }).join('；');
+      } else {
+        cashLastPreviewSummary = isRecordOnly ? '仅登记核对，不改动现金余额' : '';
       }
       $('effect-confirm').disabled = false;
     } catch (err) {
-      if (seq !== effectPreviewSeq) return;
+      if (!isStillActive()) return;
       detail.hidden = true;
       detail.replaceChildren();
-      if (err && err.code === 'FUTU_VOUCHER_REQUIRED') {
-        $('effect-voucher-wrap').hidden = false;
-        $('effect-voucher-reason').textContent = '系统检测到异常核对场景，请补充填写富途凭证编号后自动刷新预览。';
+      const hadRef = Boolean(payload && payload.futu_posting && payload.futu_posting.reference);
+      if (err && (err.code === 'FUTU_VOUCHER_REQUIRED' || err.code === 'FUTU_POSTING_ALREADY_CLAIMED')) {
+        revealFutuVoucherForError(err, hadRef);
+      } else if (err && (err.code === 'EFFECT_IN_PROGRESS' || err.code === 'EFFECT_APPLYING_IN_PROGRESS')) {
+        void handleProtectedEffectConflict(reqAccount, targetEffect, isSameDialog, 0);
+      } else if (err && err.code === 'EFFECT_COMPENSATION_PENDING') {
+        const opToken = nextCashRecordOpToken(reqAccount, targetEffect.record_id);
+        setCashNote({
+          owner: reqAccount,
+          recordId: targetEffect.record_id,
+          opToken,
+          effectId: targetEffect.effect_id,
+          version: targetEffect.version ?? null,
+          isDeletedEffect: Boolean(targetEffect.deleted),
+          kind: 'confirm',
+          type: 'alert',
+          label: '需人工核查',
+          detail: '确认未完全完成，需人工核查现金余额与待处理记录，请勿重复提交。',
+          meta: rowShortMeta(reqAccount, targetEffect),
+        });
+        if (reqAccount === state.account) renderCashReceipts();
+        if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+        setEffectRetry('');
+        showNotice('effect-notice', err.message || '该条现金影响已进入待人工核查状态，请刷新后核对现金余额');
+      } else if (err && (err.code === 'EFFECT_ALREADY_FINALIZED' || err.code === 'EFFECT_CORRECTION_REQUIRED' || err.code === 'ACCOUNT_ARCHIVED')) {
+        if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+        setEffectRetry('');
+        showNotice('effect-notice', err.message || '该条现金影响状态已变化，请刷新查看最新状态。');
+        if (reqAccount === state.account && reqGen === state.generation) {
+          void loadCash().catch(() => {});
+        }
+      } else if (err && err.code === 'LEDGER_MISMATCH') {
+        if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+        showNotice('effect-notice', '账本不匹配，预览被拒绝。仍可查看流水，请核对服务配置。');
+        setEffectRetry('');
+      } else {
+        showNotice('effect-notice', (err && err.message) || '未能读取余额，尚未提交。');
+        setEffectRetry('重新预览');
       }
-      showNotice('effect-notice', err.message || '预览失败，无法确认');
     }
   }
 
@@ -3975,25 +5768,40 @@ document.addEventListener('DOMContentLoaded', function () {
 
   $('delete-confirm-dialog').addEventListener('close', () => {
     if ($('delete-confirm-dialog').open) return;
+    deleteDialogSeq += 1;
     deletePreviewSeq += 1;
+    deleteWriting = false;
     cashDeleting = null;
     holdingDeleting = null;
     deletePreviewMeta = null;
+    deletePreviewAuth = null;
+    if ($('delete-retry')) $('delete-retry').disabled = false;
+    setDeleteRetry('');
   });
 
   $('effect-confirm-dialog').addEventListener('close', () => {
+    if ($('effect-confirm-dialog').open) return;
+    effectDialogSeq += 1;
     effectPreviewSeq += 1;
+    effectWriting = false;
     if (effectRefTimer) { clearTimeout(effectRefTimer); effectRefTimer = null; }
     cashEffect = null;
     cashPreview = null;
+    cashLastPreviewSummary = '';
+    setEffectRetry('');
+    if ($('effect-fieldset')) $('effect-fieldset').disabled = false;
   });
 
   function openEffect(effect, triggerEl = null) {
+    if (cashNotes.has(noteKey(state.account, effect.record_id))) return;
     cashAccount = state.account;
     cashEffect = effect;
+    effectDialogSeq += 1;
     effectPreviewSeq += 1;
     if (effectRefTimer) { clearTimeout(effectRefTimer); effectRefTimer = null; }
     invalidateEffectPreview();
+    if ($('effect-fieldset')) $('effect-fieldset').disabled = false;
+    $('effect-confirm').textContent = '确认';
     const baseSummary = effectContextLabel(effect, pendingDuplicateKeys);
     const legs = (effect.operation_legs || []).map(leg => leg.broker + ' ' + leg.currency + NBSP + leg.delta).join('；');
     $('effect-summary').textContent = legs ? (baseSummary + ' · 变动 ' + legs) : baseSummary;
@@ -4019,7 +5827,6 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     showNotice('effect-notice', '');
     openModal($('effect-confirm-dialog'), triggerEl || document.activeElement, $('cash-table').closest('.table-scroll'), $('effect-confirm-title'));
-    // If neither external_action nor futu_posting is required (e.g., pure record_only closure), auto-preview immediately!
     if (!effect.requires_external_action && !effect.requires_futu_posting) {
       triggerAutoEffectPreview();
     }
@@ -4036,8 +5843,13 @@ document.addEventListener('DOMContentLoaded', function () {
   });
   $('effect-arrival-confirmed').addEventListener('change', triggerAutoEffectPreview);
   $('effect-reference').addEventListener('input', () => {
+    effectPreviewSeq += 1;
     invalidateEffectPreview();
-    if (effectRefTimer) clearTimeout(effectRefTimer);
+    showNotice('effect-notice', '');
+    if (effectRefTimer) {
+      clearTimeout(effectRefTimer);
+      effectRefTimer = null;
+    }
     if ($('effect-reference').value.trim()) {
       effectRefTimer = setTimeout(() => {
         effectRefTimer = null;
@@ -4045,76 +5857,1176 @@ document.addEventListener('DOMContentLoaded', function () {
       }, 250);
     }
   });
+  if ($('effect-retry')) {
+    $('effect-retry').addEventListener('click', () => {
+      if (!effectWriting && cashEffect) triggerAutoEffectPreview();
+    });
+  }
 
-  $('effect-confirm').addEventListener('click', () => cashBusy($('effect-confirm'), 'effect-notice', async () => {
-    if (!cashPreview) throw new Error('请等待预览完成');
+  $('effect-confirm').addEventListener('click', async () => {
+    if (effectWriting || !cashPreview || !cashEffect || $('effect-confirm').disabled) return;
+    let currentPayload;
     try {
-      const { status, data: result } = await cashWrite(
-        'cash-flows/effects/' + encodeURIComponent(cashEffect.effect_id) + '/confirm',
-        'POST',
-        { ...cashPreview.payload, preview_hash: cashPreview.hash, confirm: true }
-      );
-      invalidateEffectPreview();
-      $('effect-confirm-dialog').close();
-      await Promise.all([loadCash(), loadHoldings(), loadManualHoldings(), refreshOverviewStatus()]);
-      const eff = result.latest_effect || {};
-      if (status === 202 || !eff.outcome_kind || eff.outcome_kind === 'applying' || eff.outcome_kind === 'pending') {
-        showCashResult('warn', '确认请求已受理，当前处于待处理状态，尚未完成余额调整，请稍后刷新核对。');
-        showToast('确认请求已受理，处理中', 'warn');
-      } else if (result.idempotent_replay === true || (result.already_applied === true && eff.outcome_kind === 'balance_adjusted')) {
-        showCashResult('info', '该流水此前已完成确认，本次未重复调整现金余额。');
-        showToast('该流水此前已完成确认');
-      } else if (eff.outcome_kind === 'balance_adjusted') {
-        showCashResult('info', '确认完成：已按差额调整对应券商现金余额。');
-        showToast('已确认影响并调整现金余额');
-      } else if (eff.outcome_kind === 'record_only') {
-        if (eff.outcome_detail === 'already_reflected') showCashResult('info', '确认完成：余额已包含此变动，本次仅记录未重复调整余额。');
-        else if (eff.outcome_detail === 'futu_record_only') showCashResult('info', '确认完成：已核对富途外部出入金，未改动富途现金持仓。');
-        else showCashResult('info', '确认完成：仅记录核对，未调整现金余额。');
-        showToast('已完成现金影响核对');
-      } else if (eff.outcome_kind === 'failed') {
-        showCashResult('error', '确认未完全完成，请刷新核查该条记录状态。');
-      } else {
-        showCashResult('warn', '确认请求已提交，当前状态待核对，请稍后刷新确认。');
-      }
+      currentPayload = buildEffectPayload(true);
     } catch (err) {
-      invalidateEffectPreview();
-      if (err && (err.code === 'EFFECT_COMPENSATION_PENDING' || err.code === 'EFFECT_CORRECTION_REQUIRED')) {
-        await loadCash().catch(() => {});
-      }
-      throw err;
+      showNotice('effect-notice', err.message);
+      return;
     }
-  }, { keepDisabledOnError: true, shouldStayDisabled: () => !cashPreview }));
+    if (JSON.stringify(currentPayload) !== JSON.stringify(cashPreview.payload)) {
+      triggerAutoEffectPreview();
+      return;
+    }
+
+    const activeEffect = cashEffect;
+    const capturedDialogSeq = effectDialogSeq;
+    const capturedGen = state.generation;
+    const submittedPayload = cashPreview.payload;
+    const submittedHash = cashPreview.hash;
+    const reqAccount = state.account;
+    const meta = rowShortMeta(reqAccount, activeEffect);
+    const isSameEffectDialog = () => (
+      $('effect-confirm-dialog').open
+      && capturedDialogSeq === effectDialogSeq
+      && capturedGen === state.generation
+      && cashEffect === activeEffect
+    );
+
+    const opToken = nextCashRecordOpToken(reqAccount, activeEffect.record_id);
+    showNotice('effect-notice', '');
+    setEffectRetry('');
+    lockEffectDialog(true);
+    setCashNote({
+      owner: reqAccount,
+      recordId: activeEffect.record_id,
+      opToken,
+      effectId: activeEffect.effect_id,
+      version: activeEffect.version ?? null,
+      isDeletedEffect: Boolean(activeEffect.deleted),
+      inFlightWrite: true,
+      reading: true,
+      kind: 'confirm_inflight',
+      type: 'processing',
+      label: activeEffect.deleted ? '核对提交中' : '确认提交中',
+      detail: '正在提交确认，请稍候，勿重复提交。',
+      meta,
+    });
+    renderCashReceipts();
+    let writeResp = null;
+    let writeErr = null;
+    try {
+      writeResp = await cashWrite(
+        'cash-flows/effects/' + encodeURIComponent(activeEffect.effect_id) + '/confirm',
+        'POST',
+        { ...submittedPayload, preview_hash: submittedHash, confirm: true },
+        { allowSwitched: true, account: reqAccount }
+      );
+    } catch (err) {
+      writeErr = err;
+    } finally {
+      if (capturedDialogSeq === effectDialogSeq) {
+        lockEffectDialog(false);
+      }
+    }
+
+    if (writeErr) {
+      if (isSameEffectDialog()) invalidateEffectPreview(!writeErr.ambiguous);
+      if (writeErr.ambiguous) {
+        if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+        if (isCurrentCashRecordOp(reqAccount, activeEffect.record_id, opToken)) {
+          setCashNote({
+            owner: reqAccount,
+            recordId: activeEffect.record_id,
+            opToken,
+            effectId: activeEffect.effect_id,
+            version: activeEffect.version ?? null,
+            isDeletedEffect: Boolean(activeEffect.deleted),
+            inFlightWrite: false,
+            reading: false,
+            kind: 'confirm',
+            type: 'alert',
+            label: activeEffect.deleted ? '核对结果待核实' : '确认结果待核实',
+            detail: '未收到确认结果，请先重新检查，勿重复提交。',
+            meta,
+          });
+          if (reqAccount === state.account) renderCashReceipts();
+        }
+        return;
+      }
+      if (writeErr.code === 'EFFECT_IN_PROGRESS' || writeErr.code === 'EFFECT_APPLYING_IN_PROGRESS') {
+        await handleProtectedEffectConflict(reqAccount, activeEffect, isSameEffectDialog, opToken);
+        return;
+      }
+      if (writeErr.code === 'EFFECT_COMPENSATION_PENDING') {
+        if (isCurrentCashRecordOp(reqAccount, activeEffect.record_id, opToken)) {
+          setCashNote({
+            owner: reqAccount,
+            recordId: activeEffect.record_id,
+            opToken,
+            effectId: activeEffect.effect_id,
+            version: activeEffect.version ?? null,
+            isDeletedEffect: Boolean(activeEffect.deleted),
+            inFlightWrite: false,
+            reading: false,
+            kind: 'confirm',
+            type: 'alert',
+            label: '需人工核查',
+            detail: '确认未完全完成，需人工核查现金余额与待处理记录，请勿重复提交。',
+            meta,
+          });
+          if (reqAccount === state.account) renderCashReceipts();
+        }
+        if (isSameEffectDialog()) {
+          if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+          setEffectRetry('');
+          showNotice('effect-notice', writeErr.message || '确认执行未完全成功，已进入失败待人工核查状态，请刷新后核对现金余额与待处理记录');
+        }
+        if (reqAccount === state.account && capturedGen === state.generation) {
+          await loadCash().catch(() => {});
+        }
+        return;
+      }
+      releaseInFlightCashNote(reqAccount, activeEffect.record_id, opToken);
+      if (writeErr.switched || writeErr.code === 'ACCOUNT_SWITCHED') return;
+      if (writeErr.code === 'FUTU_VOUCHER_REQUIRED' || writeErr.code === 'FUTU_POSTING_ALREADY_CLAIMED') {
+        if (isSameEffectDialog()) {
+          const hadRef = Boolean(submittedPayload && submittedPayload.futu_posting && submittedPayload.futu_posting.reference);
+          revealFutuVoucherForError(writeErr, hadRef);
+        }
+        return;
+      }
+      if (writeErr.code === 'LEDGER_MISMATCH' || writeErr.code === 'ACCOUNT_ARCHIVED') {
+        if (isSameEffectDialog()) {
+          if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+          showNotice('effect-notice', writeErr.code === 'LEDGER_MISMATCH'
+            ? '账本不匹配，本次确认被拒绝，余额未调整。请核对服务配置。'
+            : (writeErr.message || '该账户已归档，无法确认。'));
+          setEffectRetry('');
+        }
+        return;
+      }
+      if (writeErr.code === 'EFFECT_PREVIEW_STALE') {
+        if (isSameEffectDialog()) {
+          showNotice('effect-notice', writeErr.message || '余额依据已变化，本次未确认。请重新预览。');
+          setEffectRetry('重新预览');
+          $('effect-retry').focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (writeErr.code === 'EFFECT_ALREADY_FINALIZED' || writeErr.code === 'EFFECT_CORRECTION_REQUIRED') {
+        if (isSameEffectDialog()) {
+          if ($('effect-fieldset')) $('effect-fieldset').disabled = true;
+          setEffectRetry('');
+          showNotice('effect-notice', writeErr.message || '该条现金影响状态已变化，未重复调整，请刷新查看最新状态。');
+        }
+        if (reqAccount === state.account && capturedGen === state.generation) {
+          await loadCash().catch(() => {});
+        }
+        return;
+      }
+      if (isSameEffectDialog()) {
+        showNotice('effect-notice', writeErr.message || '确认未完成，请刷新后核对');
+        setEffectRetry('重新预览');
+      }
+      return;
+    }
+
+    const { status, data: result } = writeResp;
+    if (isSameEffectDialog()) invalidateEffectPreview();
+    if (reqAccount === state.account) showCashResult('', '');
+    const eff = result.latest_effect || {};
+    const effId = eff.effect_id || activeEffect.effect_id;
+    const effVer = eff.version ?? activeEffect.version ?? null;
+    const isDeletedEff = Boolean(activeEffect.deleted);
+
+    if (status === 202 || eff.state === 'applying' || eff.outcome_kind === 'applying' || eff.outcome_kind === 'pending' || (!eff.outcome_kind && !(result.idempotent_replay || result.already_applied))) {
+      const isApplying = eff.state === 'applying' || eff.outcome_kind === 'applying';
+      const p = settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: activeEffect.record_id,
+        opToken,
+        includeHoldings: true,
+        clearOnSuccess: false,
+        noteSpec: {
+          effectId: effId,
+          version: effVer,
+          isDeletedEffect: isDeletedEff,
+          kind: 'confirm',
+          type: 'processing',
+          label: isDeletedEff ? (isApplying ? '核对处理中' : '已受理') : (isApplying ? '处理中' : '已受理'),
+          detail: isApplying
+            ? '正在处理，余额变动尚未完成。请勿重复提交。'
+            : '确认请求已受理，尚无完成回执。请勿重复提交。',
+          meta,
+        },
+      });
+      if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+      await p;
+      return;
+    }
+
+    if (isEffectCompensationPending(eff)) {
+      const p = settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: activeEffect.record_id,
+        opToken,
+        includeHoldings: true,
+        clearOnSuccess: false,
+        noteSpec: {
+          effectId: effId,
+          version: effVer,
+          isDeletedEffect: isDeletedEff,
+          kind: 'confirm',
+          type: 'alert',
+          label: '需人工核查',
+          detail: '确认未完全完成，需人工核查现金余额与待处理记录，请勿重复提交。',
+          meta,
+        },
+      });
+      if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+      await p;
+      return;
+    }
+
+    if (result.idempotent_replay === true || (result.already_applied === true && eff.outcome_kind === 'balance_adjusted')) {
+      const requestedAction = submittedPayload.external_action || '';
+      const actionMismatch = (requestedAction === 'apply_delta' && eff.outcome_kind === 'record_only' && eff.outcome_detail === 'already_reflected')
+        || (requestedAction === 'already_reflected' && eff.outcome_kind === 'balance_adjusted');
+      if (actionMismatch || (eff.outcome_kind !== 'balance_adjusted' && eff.outcome_kind !== 'record_only')) {
+        const p = settleCashWriteMutation({
+          owner: reqAccount,
+          recordId: activeEffect.record_id,
+          opToken,
+          includeHoldings: true,
+          clearOnSuccess: false,
+          noteSpec: {
+            effectId: effId,
+            version: effVer,
+            isDeletedEffect: isDeletedEff,
+            kind: 'confirm',
+            type: 'alert',
+            label: '原调整待核实',
+            detail: actionMismatch
+              ? '此前已按另一种方式确认，未重复调整。请人工核查流水与余额，勿重复提交。'
+              : '此前已确认，仍缺原调整记录。请人工核查余额，勿重复提交。',
+            meta,
+          },
+        });
+        if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+        await p;
+        return;
+      }
+      const replayMsg = eff.outcome_detail === 'already_reflected'
+        ? '此前已确认，余额已包含'
+        : '此前已确认，未重复调整';
+      const p = settleCashWriteMutation({
+        owner: reqAccount,
+        recordId: activeEffect.record_id,
+        opToken,
+        includeHoldings: true,
+        clearOnSuccess: true,
+        toastMsg: replayMsg,
+        toastKind: 'info',
+        refreshFailLabel: '已确认 · 刷新失败',
+        provenSummary: replayMsg,
+        noteSpec: {
+          effectId: effId,
+          version: effVer,
+          isDeletedEffect: isDeletedEff,
+          kind: 'refresh',
+          type: 'refresh',
+          label: '已确认 · 刷新中',
+          detail: replayMsg + '，正在刷新列表…',
+          reading: true,
+          meta,
+        },
+      });
+      if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+      await p;
+      return;
+    }
+
+    const doneMsg = eff.outcome_kind === 'balance_adjusted'
+      ? (isDeletedEff ? '核对完成，余额已冲销' : '余额已调整')
+      : eff.outcome_detail === 'already_reflected'
+        ? '余额已包含，未重复调整'
+        : eff.outcome_detail === 'futu_record_only'
+          ? '富途已核对'
+          : (isDeletedEff ? '核对完成，余额未变' : '已仅记录核对，余额未变');
+    const p = settleCashWriteMutation({
+      owner: reqAccount,
+      recordId: activeEffect.record_id,
+      opToken,
+      includeHoldings: true,
+      clearOnSuccess: true,
+      toastMsg: doneMsg,
+      toastKind: 'info',
+      refreshFailLabel: '已确认 · 刷新失败',
+      provenSummary: doneMsg,
+      noteSpec: {
+        effectId: effId,
+        version: effVer,
+        isDeletedEffect: isDeletedEff,
+        kind: 'refresh',
+        type: 'refresh',
+        label: '已确认 · 刷新中',
+        detail: doneMsg + '，正在刷新列表…',
+        reading: true,
+        meta,
+      },
+    });
+    if (isSameEffectDialog()) closeModal($('effect-confirm-dialog'));
+    await p;
+  });
+
+  function cashRowMatchesDedupIdentity(row, expected, owner = '') {
+    if (!row || !expected) return false;
+    if (owner && row.account && row.account !== owner) return false;
+    if (row.flow_date !== expected.flow_date) return false;
+    if (String(row.broker || '').trim() !== String(expected.broker || '').trim()) return false;
+    if (String(row.currency || '').toUpperCase() !== String(expected.currency || '').toUpperCase()) return false;
+    const rowType = row.flow_type || (String(row.amount || '').startsWith('-') ? 'WITHDRAW' : 'DEPOSIT');
+    if (rowType !== expected.flow_type) return false;
+    const rowAbs = parseOptionalDecimal(String(row.amount || '').replace(/^-/, ''));
+    if (rowAbs === null || expected.abs_amount === null) return false;
+    return decimalCompare(rowAbs, expected.abs_amount) === 0;
+  }
+
+  function cashFactsMatch(entity, expected, rawAmount) {
+    if (!entity || !expected) return false;
+    if (entity.flow_date !== expected.flow_date) return false;
+    if (entity.broker !== expected.broker) return false;
+    if (entity.flow_type !== expected.flow_type) return false;
+    if (entity.currency !== expected.currency) return false;
+    if ((entity.remark || '') !== (expected.remark || '')) return false;
+    const absVal = parseOptionalDecimal(String(rawAmount ?? '').replace(/^-/, ''));
+    if (absVal === null || expected.abs_amount === null) return false;
+    return decimalCompare(absVal, expected.abs_amount) === 0;
+  }
+
+  function describeFocusTrigger(el) {
+    if (!el || el === document.body || el === document.documentElement) return null;
+    if (el.id && (el.id.startsWith('cf-check-') || el.id.startsWith('cf-toggle-') || el.id === 'cash-reconcile-fx-btn' || el.id === 'cash-add-deposit-btn' || el.id === 'cash-add-withdraw-btn' || el.id === 'holding-add-btn')) {
+      return { kind: 'id', id: el.id };
+    }
+    const rowTr = el.closest('tr[data-record-id]');
+    if (rowTr) {
+      const table = rowTr.closest('table');
+      return {
+        kind: 'rowBtn',
+        tableId: (table && table.id) || 'cash-table',
+        recordId: rowTr.dataset.recordId,
+        action: el.dataset.action || (el.classList.contains('is-primary') ? 'confirm' : ''),
+      };
+    }
+    if (el.dataset && el.dataset.effectId && el.closest('#cash-pending')) {
+      const bar = el.closest('[data-record-id]');
+      return { kind: 'effect', effectId: el.dataset.effectId, recordId: (bar && bar.dataset.recordId) || '' };
+    }
+    if (el.id) return { kind: 'id', id: el.id };
+    return null;
+  }
+
+  function restoreModalTriggerFocus(snap) {
+    if (!snap || document.querySelector('dialog[open]')) return false;
+    let target = null;
+    if (snap.kind === 'id') {
+      target = document.getElementById(snap.id);
+    } else if (snap.kind === 'effect') {
+      const host = $('cash-pending');
+      if (host) {
+        target = [...host.querySelectorAll('button[data-effect-id]')].find(b => b.dataset.effectId === snap.effectId) || null;
+      }
+      if (!isCashFocusTargetUsable(target) && snap.recordId) {
+        target = document.getElementById('cf-check-' + snap.recordId);
+      }
+    } else if (snap.kind === 'rowBtn') {
+      const tableEl = $(snap.tableId || 'cash-table');
+      const tbody = tableEl && tableEl.tBodies[0];
+      const tr = tbody && [...tbody.querySelectorAll('tr[data-record-id]')].find(r => r.dataset.recordId === snap.recordId);
+      if (tr) {
+        if (snap.action === 'confirm') target = tr.querySelector('button.is-primary');
+        else if (snap.action) target = tr.querySelector('button[data-action="' + snap.action + '"]');
+        const checkEl = document.getElementById('cf-check-' + snap.recordId);
+        if (!isCashFocusTargetUsable(target)) {
+          if (checkEl && checkEl.disabled) {
+            const toggleEl = document.getElementById('cf-toggle-' + snap.recordId);
+            if (isCashFocusTargetUsable(toggleEl)) {
+              toggleEl.focus({ preventScroll: true });
+              return true;
+            }
+            return false;
+          }
+          target = checkEl;
+        }
+        if (!isCashFocusTargetUsable(target)) target = tr.querySelector('button:not([disabled])');
+      } else if (snap.recordId) {
+        const checkEl = document.getElementById('cf-check-' + snap.recordId);
+        if (checkEl && checkEl.disabled) {
+          const toggleEl = document.getElementById('cf-toggle-' + snap.recordId);
+          if (isCashFocusTargetUsable(toggleEl)) {
+            toggleEl.focus({ preventScroll: true });
+            return true;
+          }
+          return false;
+        }
+        target = checkEl;
+      }
+    }
+    if (isCashFocusTargetUsable(target)) {
+      target.focus({ preventScroll: true });
+      return true;
+    }
+    if (state.view === 'cash') {
+      return restoreCashFocusAfterResolve(snap.recordId || '');
+    }
+    return false;
+  }
+
+  function isCashFocusTargetUsable(el) {
+    return Boolean(el && el.isConnected && !el.disabled && !el.closest('[hidden]'));
+  }
+
+  function captureCashAreaFocus() {
+    if (document.querySelector('dialog[open]')) return null;
+    const ae = document.activeElement;
+    if (!ae || ae === document.body || ae === document.documentElement) return null;
+    if (!ae.closest('#cash-table, #cash-pending, #cash-receipt-feed')) return null;
+    if (ae.id && (ae.id.startsWith('cf-check-') || ae.id.startsWith('cf-toggle-') || ae.id === 'cash-reconcile-fx-btn')) {
+      return { kind: 'id', id: ae.id };
+    }
+    const rowTr = ae.closest('tr[data-record-id]');
+    if (rowTr) {
+      return {
+        kind: 'rowBtn',
+        recordId: rowTr.dataset.recordId,
+        action: ae.dataset.action || (ae.classList.contains('is-primary') ? 'confirm' : ''),
+      };
+    }
+    if (ae.dataset && ae.dataset.effectId && ae.closest('#cash-pending')) {
+      return { kind: 'effect', effectId: ae.dataset.effectId };
+    }
+    return null;
+  }
+
+  function restoreCapturedCashFocus(snap) {
+    if (!snap || document.querySelector('dialog[open]')) return false;
+    const cur = document.activeElement;
+    if (cur && cur !== document.body && cur !== document.documentElement && cur.isConnected) return false;
+    let target = null;
+    if (snap.kind === 'id') {
+      target = document.getElementById(snap.id);
+    } else if (snap.kind === 'effect') {
+      const host = $('cash-pending');
+      if (host) {
+        target = [...host.querySelectorAll('button[data-effect-id]')].find(b => b.dataset.effectId === snap.effectId) || null;
+      }
+    } else if (snap.kind === 'rowBtn') {
+      const tbody = $('cash-table') && $('cash-table').tBodies[0];
+      const tr = tbody && [...tbody.querySelectorAll('tr[data-record-id]')].find(r => r.dataset.recordId === snap.recordId);
+      if (tr) {
+        if (snap.action === 'confirm') target = tr.querySelector('button.is-primary');
+        else if (snap.action) target = tr.querySelector('button[data-action="' + snap.action + '"]');
+        if (!isCashFocusTargetUsable(target)) target = tr.querySelector('button:not([disabled])');
+      }
+    }
+    if (isCashFocusTargetUsable(target)) {
+      target.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
+  function shouldManageCashRecheckFocus(startedOnThisReceipt, recordId, allowBodyFocus = false) {
+    if (document.querySelector('dialog[open]')) return false;
+    const ae = document.activeElement;
+    if (!ae || ae === document.body || ae === document.documentElement) {
+      return Boolean(startedOnThisReceipt || allowBodyFocus);
+    }
+    return ae.id === 'cf-check-' + recordId || ae.id === 'cf-toggle-' + recordId;
+  }
+
+  function restoreCashFocusAfterResolve(recordId) {
+    if (document.querySelector('dialog[open]')) return false;
+    const tbody = $('cash-table') && $('cash-table').tBodies[0];
+    const pendingHost = $('cash-pending');
+    const candidates = [];
+    if (tbody) {
+      const sameRow = [...tbody.querySelectorAll('tr[data-record-id]')].find(tr => tr.dataset.recordId === recordId);
+      if (sameRow) candidates.push(sameRow.querySelector('button:not([disabled])'));
+    }
+    if (pendingHost) {
+      const sameBar = [...pendingHost.querySelectorAll('.cash-pending-bar[data-record-id]')].find(b => b.dataset.recordId === recordId);
+      if (sameBar) candidates.push(sameBar.querySelector('button:not([disabled])'));
+    }
+    candidates.push(
+      document.querySelector('#cash-table .cf-fb-check:not([disabled]), #cash-receipt-feed .cf-fb-check:not([disabled]), #cash-pending .cf-fb-check:not([disabled])'),
+      document.querySelector('#cash-pending button:not([disabled])'),
+      document.querySelector('#cash-table tbody button:not([disabled])'),
+      $('cash-add-deposit-btn')
+    );
+    for (const el of candidates) {
+      if (isCashFocusTargetUsable(el)) {
+        el.focus({ preventScroll: true });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findDeletedPendingEffect(note, owner, snapshot) {
+    if (!snapshot || snapshot.effects_available === false) return null;
+    return (snapshot.pending_effects || []).find(e => (
+      e.deleted
+      && (!e.account || e.account === owner)
+      && ((note.effectId && e.effect_id === note.effectId) || e.record_id === note.recordId)
+    )) || null;
+  }
+
+  function recordObservedDeletedEffect(note, matched) {
+    if (!note || !matched) return;
+    note.isPendingScan = false;
+    note.effectId = matched.effect_id || note.effectId || null;
+    note.version = matched.version ?? note.version ?? null;
+  }
+
+  function evaluateDeletedPendingEffect(note, owner, freshData) {
+    if (!freshData || freshData.effects_available === false) {
+      note.kind = 'delete_scan';
+      note.type = 'alert';
+      note.label = '已删除 · 冲销待核实';
+      updateCashNoteDetail(note, '流水已删除，但现金影响状态暂不可用，无法确认冲销是否完成。请稍后重新检查，无需再次删除。');
+      return { handedOff: false, matched: null, stateKind: 'unavailable' };
+    }
+    const matched = findDeletedPendingEffect(note, owner, freshData);
+    if (!matched) {
+      note.kind = 'delete_scan';
+      if (note.isPendingScan) {
+        note.type = 'processing';
+        note.label = '已删除 · 等待扫描';
+        updateCashNoteDetail(note, '流水已删除，列表暂未发现核对项。余额处理仍待核实。');
+      } else {
+        note.type = 'alert';
+        note.label = '已删除 · 冲销待核实';
+        updateCashNoteDetail(note, '流水已删除，当前列表未见对应删除核对项，余额冲销状态待核实。请人工核查余额或稍后重新检查，无需再次删除。');
+      }
+      return { handedOff: false, matched: null, stateKind: 'missing' };
+    }
+    recordObservedDeletedEffect(note, matched);
+    if (isEffectApplying(matched)) {
+      note.kind = 'delete_scan';
+      note.type = 'processing';
+      note.label = '核对处理中';
+      updateCashNoteDetail(note, '流水已删除，冲销核对仍在处理中。请稍后重新检查，勿重复提交。');
+      return { handedOff: false, matched, stateKind: 'applying' };
+    }
+    if (isEffectCompensationPending(matched)) {
+      note.kind = 'delete_scan';
+      note.type = 'alert';
+      note.label = '需人工复核';
+      updateCashNoteDetail(note, '流水已删除，余额冲销未完成，需人工复核现金余额。请勿重复提交。');
+      return { handedOff: false, matched, stateKind: 'compensation_pending' };
+    }
+    if (!matched.can_confirm_effect) {
+      note.kind = 'delete_scan';
+      note.type = 'processing';
+      note.label = '已删除 · 暂不可核对';
+      const blockedMsg = (matched.outcome_detail === 'preview_blocked' || matched.state === 'blocked')
+        ? '流水已删除，删除冲销预览受阻且当前暂不可确认。请稍后重新检查，无需再次删除。'
+        : '流水已删除，删除核对项当前暂不可确认。请稍后重新检查，无需再次删除。';
+      updateCashNoteDetail(note, blockedMsg);
+      return { handedOff: false, matched, stateKind: 'non_confirmable' };
+    }
+    clearCashNote(owner, note.recordId);
+    return { handedOff: true, matched, stateKind: 'confirmable' };
+  }
+
+  async function recheckCashNote(note, checkBtn, toggleBtn) {
+    if (note.reading) return;
+    const reqGen = state.generation;
+    const owner = note.owner;
+    const token = ++recheckReqSeq;
+    const activeBefore = document.activeElement;
+    const focusWasCheck = activeBefore === checkBtn;
+    const focusWasToggle = activeBefore === toggleBtn;
+    const startedOnThisReceipt = focusWasCheck || focusWasToggle;
+    note.reading = true;
+    note.readingToken = token;
+    checkBtn.disabled = true;
+    checkBtn.textContent = '检查中…';
+
+    const isStaleCall = () => (
+      owner !== state.account
+      || reqGen !== state.generation
+      || cashNotes.get(note.key) !== note
+      || note.readingToken !== token
+    );
+
+    const finishRecheck = (resolvedMsg = '', toastKind = 'info') => {
+      if (note.readingToken === token) {
+        note.reading = false;
+        note.readingToken = 0;
+      }
+      if (owner !== state.account || reqGen !== state.generation) return;
+      const aeBeforeFinish = document.activeElement;
+      const stayOnToggle = Boolean(aeBeforeFinish && aeBeforeFinish.id === 'cf-toggle-' + note.recordId);
+      const canManageFocus = shouldManageCashRecheckFocus(startedOnThisReceipt, note.recordId);
+      if (resolvedMsg) {
+        clearCashNote(owner, note.recordId);
+        if (state.cashData) renderCashData(state.cashData);
+        else renderCashReceipts();
+        if (canManageFocus) restoreCashFocusAfterResolve(note.recordId);
+        showToast(resolvedMsg, toastKind, 2600, owner);
+        announceCashLive(resolvedMsg);
+        return;
+      }
+      renderCashReceipts();
+      if (canManageFocus) {
+        const freshCheck = document.getElementById('cf-check-' + note.recordId);
+        const freshToggle = document.getElementById('cf-toggle-' + note.recordId);
+        if ((stayOnToggle || (!focusWasCheck && focusWasToggle)) && isCashFocusTargetUsable(freshToggle)) {
+          freshToggle.focus({ preventScroll: true });
+        } else if (isCashFocusTargetUsable(freshCheck)) {
+          freshCheck.focus({ preventScroll: true });
+        } else if (isCashFocusTargetUsable(freshToggle)) {
+          freshToggle.focus({ preventScroll: true });
+        }
+      }
+      announceCashLive(note.label + '。' + note.detail);
+    };
+
+    const handoffResolved = async (includeHoldings, toastMsg, refreshFailLabel, provenSummary) => {
+      const refreshed = await refreshAfterCashMutation(includeHoldings);
+      if (isStaleCall()) return;
+      if (!refreshed) {
+        note.kind = 'refresh';
+        note.type = 'refresh';
+        note.label = refreshFailLabel;
+        note.provenSummary = provenSummary;
+        note.detail = composeRefreshFailDetail(note, false);
+        finishRecheck('');
+        return;
+      }
+      finishRecheck(toastMsg);
+    };
+
+    const applyDeleteOutcome = (evalData, handoffMsg) => {
+      const canManageFocus = shouldManageCashRecheckFocus(startedOnThisReceipt, note.recordId, true);
+      const outcome = evaluateDeletedPendingEffect(note, owner, evalData);
+      if (outcome.handedOff) {
+        if (note.readingToken === token) {
+          note.reading = false;
+          note.readingToken = 0;
+        }
+        if (state.cashData) renderCashData(state.cashData);
+        else renderCashReceipts();
+        if (canManageFocus) focusPendingEffectButton(outcome.matched.effect_id, note.recordId);
+        showToast(handoffMsg, 'warn', 2600, owner);
+        announceCashLive(handoffMsg);
+        return;
+      }
+      finishRecheck('');
+    };
+
+    const settleDeleteRecheck = async (firstSnapshot, handoffMsg) => {
+      const firstMatched = findDeletedPendingEffect(note, owner, firstSnapshot);
+      recordObservedDeletedEffect(note, firstMatched);
+
+      const oldListHasDeletedRow = Boolean(
+        state.cashData && (state.cashData.items || []).some(r => r.record_id === note.recordId)
+      );
+      const firstConfirmable = isDeletedEffectConfirmable(firstMatched);
+      const needSync = Boolean(note.listRefreshFailed || oldListHasDeletedRow || firstConfirmable);
+
+      let syncState = 'not_needed';
+      if (needSync) {
+        const refreshed = await refreshAfterCashMutation(Boolean(firstConfirmable || oldListHasDeletedRow));
+        if (isStaleCall()) return;
+        syncState = refreshed ? 'applied' : 'failed';
+        if (!refreshed) note.listRefreshFailed = true;
+      }
+
+      if (syncState !== 'applied' && firstConfirmable) {
+        note.kind = 'delete_reconcile_refresh';
+        note.type = 'refresh';
+        note.label = '已删除 · 刷新失败';
+        note.provenSummary = '流水已删除，冲销仍待核对';
+        note.baseDetail = '';
+        note.detail = composeRefreshFailDetail(note, false);
+        finishRecheck('');
+        return;
+      }
+
+      const evalData = (syncState === 'applied' && state.cashData) ? state.cashData : firstSnapshot;
+      applyDeleteOutcome(evalData, handoffMsg);
+    };
+
+    try {
+      if (note.kind === 'write_rejected') {
+        const ok = await refreshAfterCashMutation(false);
+        if (isStaleCall()) return;
+        if (!ok) {
+          note.detail = (note.shortReason || note.label) + '。列表刷新失败，请稍后重试。';
+          finishRecheck('');
+          return;
+        }
+        finishRecheck('列表已刷新');
+        renderCashDrawerExternalReject();
+        return;
+      }
+
+      if (note.kind === 'create_uncertain') {
+        const ok = await refreshAfterCashMutation(false);
+        if (isStaleCall()) return;
+        if (!ok) {
+          note.detail = '未收到新增流水结果，且列表刷新失败。请稍后重新检查，勿重复提交。';
+          finishRecheck('');
+          renderCashDrawerExternalReject();
+          return;
+        }
+        const fetched = await fetchUnfilteredCashRows(owner, reqGen, isStaleCall);
+        if (!fetched) return;
+        const { allRows, unfilteredOk } = fetched;
+        const matches = note.expectedFacts
+          ? allRows.filter(r => cashRowMatchesDedupIdentity(r, note.expectedFacts, owner))
+          : [];
+        if (!unfilteredOk && matches.length === 0) {
+          note.detail = '当前仅刷新了筛选范围，未确认该笔新增是否入账，请清空筛选后人工核对，勿重复提交。';
+        } else if (matches.length === 1) {
+          note.detail = '列表已见同要素流水（' + formatCashFlowBrief(matches[0]) + '），可能已入账，请人工核对，勿重复提交。';
+        } else if (matches.length > 1) {
+          note.detail = '列表存在多笔同要素流水，无法确认本次是否已入账，请人工核对，勿重复提交。';
+        } else {
+          note.detail = '暂未在列表查到该笔流水，仍不能排除已提交，请人工核对，勿盲目重录。';
+        }
+        note.latestSummary = note.detail;
+        finishRecheck('');
+        renderCashDrawerExternalReject();
+        return;
+      }
+
+      if (note.type === 'refresh') {
+        const ok = await refreshAfterCashMutation(true);
+        if (isStaleCall()) return;
+        if (!ok) {
+          note.detail = composeRefreshFailDetail(note, true);
+          finishRecheck('');
+          return;
+        }
+        if (note.kind === 'delete_reconcile_refresh') {
+          applyDeleteOutcome(state.cashData || {}, '列表已刷新，请完成删除核对');
+          return;
+        }
+        finishRecheck('列表已刷新');
+        return;
+      }
+
+      let freshAll = null;
+      try {
+        freshAll = await api('/api/accounts/' + encodeURIComponent(owner) + '/cash-flows', reqGen);
+      } catch (_err) {
+        if (isStaleCall()) return;
+        if (note.listRefreshFailed) {
+          note.detail = (note.baseDetail || '') + ' 再次刷新列表仍失败，页面汇总与明细仍为旧数据，请稍后重试，勿重复提交。';
+        } else {
+          note.detail = '列表刷新失败，结果未知。请人工核查流水与余额，勿重复提交。';
+        }
+        finishRecheck('');
+        return;
+      }
+      if (!freshAll || isStaleCall()) return;
+
+      const syncStaleListIfNeeded = async () => {
+        if (note.listRefreshFailed) await refreshAfterCashMutation(false);
+      };
+
+      const items = freshAll.items || [];
+      const row = items.find(r => r.record_id === note.recordId) || null;
+
+      if (note.kind === 'create_scan' || note.kind === 'edit_scan' || note.kind === 'edit_uncertain') {
+        const isUncertainEdit = note.kind === 'edit_uncertain';
+        const isEditKind = note.kind === 'edit_scan' || isUncertainEdit;
+        if (!row) {
+          await syncStaleListIfNeeded();
+          if (isStaleCall()) return;
+          updateCashNoteDetail(note, isUncertainEdit
+            ? '列表未见这笔流水，修改结果未知。请人工核查流水与余额，勿重复提交。'
+            : (isEditKind
+                ? '列表暂未反映本次修改后的流水内容，请稍后重新检查，勿重复提交。'
+                : '列表暂未反映本次保存的流水内容，请稍后重新检查，勿重复提交。'));
+          finishRecheck('');
+          return;
+        }
+        if (note.expectedFacts && !cashFactsMatch(row, note.expectedFacts, row.amount)) {
+          await syncStaleListIfNeeded();
+          if (isStaleCall()) return;
+          updateCashNoteDetail(note, isUncertainEdit
+            ? '列表仍显示修改前的流水内容，未确认本次修改是否生效。请人工核查后再决定是否操作，勿盲目重复提交。'
+            : (isEditKind
+                ? '列表暂未反映本次修改后的流水内容，请稍后重新检查，勿重复提交。'
+                : '列表暂未反映本次保存的流水内容，请稍后重新检查，勿重复提交。'));
+          finishRecheck('');
+          return;
+        }
+        if (row.is_pending_reconcile) {
+          const fxMsg = isUncertainEdit ? '已核实，修改已保存（汇率待补）' : '已保存原币，汇率待补';
+          await handoffResolved(false, fxMsg, '已核实 · 刷新失败', fxMsg);
+          return;
+        }
+        const eff = row.latest_effect;
+        const effAcctMatch = eff && (!eff.account || eff.account === owner);
+        if (eff && effAcctMatch) {
+          const isNewEffect = note.kind === 'create_scan'
+            || !note.priorEffectId
+            || eff.effect_id !== note.priorEffectId
+            || (note.priorEffectVersion !== null && note.priorEffectVersion !== undefined && eff.version !== note.priorEffectVersion);
+
+          if (isEditKind && !isNewEffect) {
+            await syncStaleListIfNeeded();
+            if (isStaleCall()) return;
+            updateCashNoteDetail(note, isUncertainEdit
+              ? '列表已反映本次修改内容，但仍是修改前的旧影响记录，尚未扫描到新影响。请稍后重新检查，勿重复提交。'
+              : '列表仍是修改前的旧影响记录，尚未扫描到本次修改的新影响。请稍后重新检查，勿重复提交。');
+            finishRecheck('');
+            return;
+          }
+
+          if (note.expectedFacts && !cashFactsMatch(eff, note.expectedFacts, eff.display_amount ?? eff.signed_amount)) {
+            await syncStaleListIfNeeded();
+            if (isStaleCall()) return;
+            updateCashNoteDetail(note, '最新影响记录与本次保存内容不匹配，未能证明本次扫描完成。请人工核查后再试，勿重复提交。');
+            finishRecheck('');
+            return;
+          }
+
+          if (isEffectApplying(eff)) {
+            await syncStaleListIfNeeded();
+            if (isStaleCall()) return;
+            note.kind = 'confirm';
+            note.effectId = eff.effect_id || null;
+            note.version = eff.version ?? null;
+            note.label = '处理中';
+            note.type = 'processing';
+            updateCashNoteDetail(note, '最新记录仍在处理中，余额变动尚未确认。请勿重复提交。');
+            finishRecheck('');
+            return;
+          }
+          if (isEffectCompensationPending(eff)) {
+            await syncStaleListIfNeeded();
+            if (isStaleCall()) return;
+            note.kind = 'confirm';
+            note.effectId = eff.effect_id || null;
+            note.version = eff.version ?? null;
+            note.label = '需人工核查';
+            note.type = 'alert';
+            updateCashNoteDetail(note, '仍需人工核查本笔流水与现金余额，请勿重复提交。');
+            finishRecheck('');
+            return;
+          }
+
+          let scanMsg = isUncertainEdit ? '已核实修改已生效，请查看当前处理状态' : '已扫描，请查看当前处理状态';
+          if (row.can_confirm_effect && eff.can_confirm_effect) {
+            scanMsg = isUncertainEdit
+              ? '已核实修改已生效，可核对修改后的现金影响'
+              : (note.kind === 'edit_scan' ? '已扫描，可核对修改后的现金影响' : '已扫描，可核对现金影响');
+          } else if (eff.state === 'scheduled') {
+            scanMsg = isUncertainEdit ? '已核实修改已生效，新影响暂不可确认' : '已扫描，新影响暂不可确认';
+          } else if (eff.outcome_kind === 'balance_adjusted' || eff.outcome_kind === 'record_only') {
+            scanMsg = isUncertainEdit ? '已核实修改已生效，当前记录已完成核对' : '已扫描，当前记录已完成核对';
+          }
+          await handoffResolved(false, scanMsg, isUncertainEdit ? '已核实 · 刷新失败' : '已扫描 · 刷新失败', scanMsg);
+          return;
+        }
+        await syncStaleListIfNeeded();
+        if (isStaleCall()) return;
+        updateCashNoteDetail(note, isUncertainEdit
+          ? '列表已反映本次修改内容，但暂未发现新的现金影响记录。请稍后重新检查，勿重复提交。'
+          : (note.kind === 'edit_scan'
+              ? '列表暂未发现修改后的现金影响记录，请稍后重新检查。'
+              : '列表暂未发现现金影响记录，请稍后重新检查。'));
+        finishRecheck('');
+        return;
+      }
+
+      if (note.kind === 'delete_scan') {
+        await settleDeleteRecheck(freshAll, '已发现删除核对项，请完成核对');
+        return;
+      }
+
+      if (note.kind === 'delete_uncertain') {
+        if (row) {
+          updateCashNoteDetail(note, '列表仍存在这笔流水，删除尚未确认完成。请人工核查后再决定是否操作。');
+          finishRecheck('');
+          return;
+        }
+        if (freshAll.effects_available === false) {
+          updateCashNoteDetail(note, '列表未见这笔流水且现金影响状态暂不可用，删除与余额处理结果未知。请稍后重新检查或人工核查，勿重复提交。');
+          finishRecheck('');
+          return;
+        }
+        const matchedDel = findDeletedPendingEffect(note, owner, freshAll);
+        if (matchedDel) {
+          await settleDeleteRecheck(freshAll, '流水已删除，请完成删除核对');
+          return;
+        }
+        updateCashNoteDetail(note, '列表未见这笔流水，删除与余额处理结果未知。请人工核查流水与余额，勿重复提交。');
+        finishRecheck('');
+        return;
+      }
+
+      if (note.kind === 'confirm') {
+        const verdict = evaluateConfirmEffectSnapshot(note, freshAll);
+        if (verdict.resolved) {
+          await handoffResolved(true, verdict.msg, '已核实 · 刷新失败', verdict.msg);
+          return;
+        }
+        note.label = verdict.label;
+        note.type = verdict.type;
+        updateCashNoteDetail(note, verdict.detail);
+        finishRecheck('');
+      }
+    } finally {
+      if (note.readingToken === token) {
+        note.reading = false;
+        note.readingToken = 0;
+      }
+    }
+  }
+
+  function buildReceiptControls(note, panelEl, detailId) {
+    const controls = node('span', undefined, 'cf-fb-controls');
+    const isRefreshLike = note.type === 'refresh' || note.kind === 'write_rejected' || note.kind === 'create_uncertain';
+    const checkBtn = node('button', note.reading ? '检查中…' : (isRefreshLike ? '刷新列表' : '重新检查'), 'cf-fb-check');
+    checkBtn.type = 'button';
+    checkBtn.id = 'cf-check-' + note.recordId;
+    checkBtn.disabled = Boolean(note.reading);
+    const toggleBtn = node('button', note.expanded ? '收起' : '详情', 'cf-fb-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.id = 'cf-toggle-' + note.recordId;
+    toggleBtn.setAttribute('aria-expanded', String(Boolean(note.expanded)));
+    toggleBtn.setAttribute('aria-controls', detailId);
+    panelEl.hidden = !note.expanded;
+    const setExpanded = on => {
+      note.expanded = Boolean(on);
+      panelEl.hidden = !note.expanded;
+      toggleBtn.textContent = note.expanded ? '收起' : '详情';
+      toggleBtn.setAttribute('aria-expanded', String(note.expanded));
+    };
+    toggleBtn.addEventListener('click', () => {
+      setExpanded(!note.expanded);
+      if (note.expanded) panelEl.scrollIntoView({ block: 'nearest' });
+    });
+    toggleBtn.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && note.expanded) {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpanded(false);
+      }
+    });
+    checkBtn.addEventListener('click', () => recheckCashNote(note, checkBtn, toggleBtn));
+    controls.append(checkBtn, toggleBtn);
+    if (note.kind === 'write_rejected') {
+      const dismissBtn = node('button', '关闭', 'cf-fb-toggle cf-fb-dismiss');
+      dismissBtn.type = 'button';
+      dismissBtn.addEventListener('click', () => {
+        clearCashNote(note.owner, note.recordId);
+        if (state.cashData) renderCashData(state.cashData);
+        else renderCashReceipts();
+        renderCashDrawerExternalReject();
+      });
+      controls.append(dismissBtn);
+    }
+    return controls;
+  }
+
+  function renderCashReceipts(opts = {}) {
+    const skipSummary = Boolean(opts && opts.skipSummary);
+    const feed = $('cash-receipt-feed');
+    const tbody = $('cash-table') && $('cash-table').tBodies[0];
+    const pendingHost = $('cash-pending');
+    if (!feed || !tbody) return;
+
+    const focusSnap = captureCashAreaFocus();
+
+    // Remove previous in-table detail rows and restore clean slate on feed
+    tbody.querySelectorAll('tr.cf-receipt-panel').forEach(tr => tr.remove());
+    feed.replaceChildren();
+    feed.hidden = true;
+
+    const notes = accountNotes(state.account);
+    if (!notes.length) {
+      if (!skipSummary && state.cashData) renderCashSummary(state.cashData.summary, state.cashData.items, state.cashData);
+      syncCashBlockerAction();
+      restoreCapturedCashFocus(focusSnap);
+      return;
+    }
+
+    const rowMap = new Map();
+    tbody.querySelectorAll('tr[data-record-id]').forEach(tr => {
+      rowMap.set(tr.dataset.recordId, tr);
+    });
+    const pendingBarMap = new Map();
+    if (pendingHost) {
+      pendingHost.querySelectorAll('.cash-pending-bar[data-record-id]').forEach(bar => {
+        pendingBarMap.set(bar.dataset.recordId, bar);
+      });
+    }
+
+    for (const note of notes) {
+      const tr = rowMap.get(note.recordId);
+      const pendingBar = pendingBarMap.get(note.recordId);
+      const displayLabel = note.label;
+      const stateEl = node('span', displayLabel, 'cf-fb-state is-' + (note.type || 'alert'));
+      const detailId = 'cf-detail-' + note.recordId;
+      const detailDiv = node('div', note.detail, 'cf-fb-detail');
+      detailDiv.id = detailId;
+
+      if (tr) {
+        // Dedup: if rendered in-place in table, hide matching pending bar to avoid duplicates
+        if (pendingBar) pendingBar.hidden = true;
+        const panelTr = node('tr', undefined, 'cf-receipt-panel');
+        const td = node('td');
+        td.colSpan = 9;
+        td.append(detailDiv);
+        panelTr.append(td);
+        const controls = buildReceiptControls(note, panelTr, detailId);
+        tr.cells[7].replaceChildren(stateEl);
+        tr.cells[8].replaceChildren(controls);
+        tr.after(panelTr);
+      } else if (pendingBar && !pendingBar.hidden && pendingBar.dataset.deleted === 'true') {
+        // Dedup: render receipt inside the existing deleted-row pending bar
+        pendingBar.classList.add('is-receipt-bar');
+        const controls = buildReceiptControls(note, detailDiv, detailId);
+        const headRow = node('div', undefined, 'cf-fb-mini-head');
+        const meta = node('span', undefined, 'cf-fb-meta');
+        if (note.meta && note.meta.head) meta.append(document.createTextNode(note.meta.head + '  '));
+        if (note.meta && note.meta.amtText) meta.append(node('b', note.meta.amtText));
+        headRow.append(meta, stateEl, controls);
+        pendingBar.replaceChildren(headRow, detailDiv);
+      } else {
+        // Off-filter non-deleted row or deleted row without pending bar: single compact mini row in #cash-receipt-feed
+        if (pendingBar) pendingBar.hidden = true;
+        const mini = node('div', undefined, 'cf-fb-mini');
+        const controls = buildReceiptControls(note, detailDiv, detailId);
+        const headRow = node('div', undefined, 'cf-fb-mini-head');
+        const meta = node('span', undefined, 'cf-fb-meta');
+        if (note.meta && note.meta.head) meta.append(document.createTextNode(note.meta.head + '  '));
+        if (note.meta && note.meta.amtText) meta.append(node('b', note.meta.amtText));
+        headRow.append(meta, stateEl, controls);
+        mini.append(headRow, detailDiv);
+        feed.append(mini);
+        feed.hidden = false;
+      }
+    }
+    if (pendingHost) {
+      const anyVisibleBar = [...pendingHost.children].some(ch => !ch.hidden);
+      pendingHost.hidden = !anyVisibleBar;
+    }
+    if (!skipSummary && state.cashData) renderCashSummary(state.cashData.summary, state.cashData.items, state.cashData);
+    syncCashBlockerAction();
+    restoreCapturedCashFocus(focusSnap);
+  }
 
   async function refreshOverviewStatus() {
-    const data = await api(path('overview'));
-    if (!data) return;
+    const reqGen = state.generation;
+    const ovSeq = ++state.overviewSeq;
+    const navReadSeq = ++state.navBlockerReadSeq;
+    let data = null;
+    try {
+      data = await api(path('overview'), reqGen);
+    } catch (err) {
+      finalizeOverviewFailure(reqGen, ovSeq, err);
+      throw err;
+    }
+    if (!data || reqGen !== state.generation || ovSeq !== state.overviewSeq) return false;
+    const hadOverview = Boolean(state.overview);
     state.overview = data;
     state.quality = data.quality_summary;
     renderOverviewUpdate(data.post_snapshot_holdings_update);
     renderKpis(data);
     renderRefresh(data.sync_status);
-    renderNavBlockers(data.nav_blockers);
+    publishNavBlockers(data.nav_blockers, navReadSeq, reqGen);
     renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
     renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
     renderHeaderContext();
     renderQualityChrome();
     syncOpenQualityPopoverFooter();
+    if (!hadOverview) showNotice('business-notice', '');
+    return true;
   }
 
-  /* Cash Flows: 3 Summary Cards (净出入金 primary hero anchor + 累计入金 + 累计出金, strictly neutral) */
-  function renderCashSummary(summary, items) {
+  /* Cash Flows: 4 Summary Cards (Filtered 净出入金/累计入金/累计出金 + Account-Level 全部待核对 & NAV Blocker) */
+  function renderCashSummary(summary, items, data = state.cashData) {
     const host = $('cash-summary');
     host.removeAttribute('aria-busy');
     host.replaceChildren();
     const completed = (items || []).filter(r => !r.is_pending_reconcile);
     const depCount = completed.filter(r => r.flow_type === 'DEPOSIT').length;
     const wdCount = completed.filter(r => r.flow_type === 'WITHDRAW').length;
-    const scopeLabel = $('cash-year').value ? $('cash-year').value + NBSP + '年累计折合人民币' : '全部年份累计折合人民币';
+    const appliedFilter = state.cashAppliedFilter || { year: '', type: '' };
+    const yearVal = appliedFilter.year || '';
+    const dirVal = appliedFilter.type || '';
+    const dirNames = { DEPOSIT: '仅看入金', WITHDRAW: '仅看出金', PENDING: '仅看待核实' };
+    const scopeParts = [yearVal ? (yearVal + NBSP + '年') : '全部年份'];
+    scopeParts.push(dirNames[dirVal] || '当前筛选');
+    if (summary && Number(summary.pending_reconcile_count || 0) > 0) {
+      scopeParts.push('不含待补汇');
+    }
+    const scopeLabel = scopeParts.join(' · ');
+
+    const blockers = (data && data.nav_blockers) || null;
+    const pendingEffects = (data && data.pending_effects) || [];
+    const pendingFxCount = Number((blockers && blockers.pending_fx_count) || 0);
+    const visibleItems = items || [];
+    const visibleIds = new Set(visibleItems.map(r => r.record_id));
+    const activeNoteList = accountNotes(state.account);
+    const recordNoteList = activeNoteList.filter(n => (
+      n.kind !== 'write_rejected'
+      && !String(n.recordId || '').startsWith('__fx_')
+      && !String(n.recordId || '').startsWith('__create_')
+    ));
+    const activeNoteIds = new Set(recordNoteList.map(n => n.recordId));
+
+    // Account-level pending count (deduped across pending_effects, record notes, and visible pending FX).
+    // When off-filter pending FX exists alongside any off-filter non-deleted pending effect or local record note,
+    // aggregate pending_fx_count does not identify record IDs, so overlap cannot be disproved -> show unknown ('—').
+    const pendingIdSet = new Set();
+    for (const e of pendingEffects) pendingIdSet.add(e.record_id);
+    for (const n of recordNoteList) pendingIdSet.add(n.recordId);
+    const visiblePendingFxIds = new Set(visibleItems.filter(r => r.is_pending_reconcile).map(r => r.record_id));
+    for (const id of visiblePendingFxIds) pendingIdSet.add(id);
+    const hiddenPendingFxCount = Math.max(0, pendingFxCount - visiblePendingFxIds.size);
+    const offFilterPendingEffectCount = pendingEffects.filter(e => !e.deleted && !visibleIds.has(e.record_id)).length;
+    const offFilterLocalNoteCount = recordNoteList.filter(n => !visibleIds.has(n.recordId)).length;
+    const overlapUncertain = hiddenPendingFxCount > 0 && (offFilterPendingEffectCount > 0 || offFilterLocalNoteCount > 0);
+    const totalAccountPending = pendingIdSet.size + hiddenPendingFxCount;
+    const effectsUnavailable = Boolean(data && data.effects_available === false);
+    const pendingUnknown = effectsUnavailable;
+    const hasRefreshStale = activeNoteList.some(n => (n.type === 'refresh' && !n.reading) || n.listRefreshFailed);
+
+    host.classList.toggle('is-stale', hasRefreshStale);
+    if ($('cash-stale-bar')) {
+      $('cash-stale-bar').hidden = !hasRefreshStale;
+    }
+
+    // Off-filter pending items not already visible in table, deleted pending bar, or receipt feed
+    const hiddenEffectCount = pendingEffects.filter(e => !e.deleted && !visibleIds.has(e.record_id) && !activeNoteIds.has(e.record_id)).length;
+    const offFilterCount = hiddenEffectCount + hiddenPendingFxCount;
+
+    const navBlockers = state.navBlockers || blockers;
+    const staleCard4Sub = (navBlockers && navBlockers.nav_paused && Number(navBlockers.total_blocker_count || 0) > 0)
+      ? navBlockerStatusText(navBlockers)
+      : '待核对 · 净值写入状态待核实';
     const specs = [
       { label: '净出入金', hero: true, value: fmtCny(summary.net_cny, true), sub: scopeLabel },
       { label: '累计入金', value: fmtCny(summary.total_deposit_cny, true), sub: '共 ' + depCount + NBSP + '笔入金' },
       { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + NBSP + '笔出金' },
+      {
+        label: '全部待核对',
+        value: (pendingUnknown || hasRefreshStale || overlapUncertain) ? '—' : (totalAccountPending + NBSP + '笔'),
+        sub: hasRefreshStale ? staleCard4Sub : navBlockerStatusText(navBlockers),
+        offFilterCount,
+        offFilterUncertain: overlapUncertain || effectsUnavailable,
+      },
     ];
     for (const item of specs) {
       const box = node('div', undefined, 'cash-stat');
@@ -4123,6 +7035,23 @@ document.addEventListener('DOMContentLoaded', function () {
         node('strong', item.value, 'cash-stat-value' + (item.hero ? ' is-hero' : '')),
         node('span', item.sub, 'cash-stat-sub')
       );
+      if (item.offFilterCount > 0) {
+        const jumpText = item.offFilterUncertain
+          ? '查看筛选外待办'
+          : ('查看筛选外待办 ' + item.offFilterCount + NBSP + '笔');
+        const jumpBtn = node('button', jumpText, 'link-btn cash-stat-jump');
+        jumpBtn.type = 'button';
+        jumpBtn.id = 'cash-hidden-tasks-btn';
+        jumpBtn.append(icon('chevron-right'));
+        jumpBtn.addEventListener('click', guarded(async () => {
+          const applied = await applyCashFilterChange('', '');
+          if (applied === 'applied') {
+            const target = document.querySelector('#cash-table .row-act.is-primary, #cash-pending button:not([disabled]), #cash-receipt-feed .cf-fb-check');
+            if (target) target.focus({ preventScroll: true });
+          }
+        }));
+        box.append(jumpBtn);
+      }
       host.append(box);
     }
   }
@@ -4139,41 +7068,9 @@ document.addEventListener('DOMContentLoaded', function () {
     return FX_SOURCE_LABELS[source] || '系统核验历史汇率';
   }
 
-  async function loadCash() {
-    const seq = ++state.cashSeq;
-    const year = $('cash-year').value, type = $('cash-type').value;
-    const query = new URLSearchParams();
-    if (year) query.set('year', year);
-    if (type) query.set('flow_type', type);
-    const data = await api(path('cash-flows', query.size ? '?' + query.toString() : ''));
-    if (!data || seq !== state.cashSeq) return;
-    if (state.pendingInitialYear) {
-      const requestedYear = state.pendingInitialYear;
-      state.pendingInitialYear = '';
-      const validYears = (data.available_years || []).map(Number);
-      if (!validYears.includes(Number(requestedYear))) {
-        const allOpt = node('option', '全部年份');
-        allOpt.value = '';
-        $('cash-year').replaceChildren(allOpt);
-        $('cash-year').value = '';
-        syncCustomSelect($('cash-year'));
-        return loadCash();
-      }
-    }
-    setTableSkeleton('cash-table-skeleton', 'cash-table-card', false);
-    state.cashData = data;
-    const allYears = [...new Set([...(year ? [Number(year)] : []), ...(data.available_years || [])])].sort((a, b) => b - a);
-    const allOption = node('option', '全部年份');
-    allOption.value = '';
-    $('cash-year').replaceChildren(allOption, ...allYears.map(y => {
-      const o = node('option', String(y));
-      o.value = String(y);
-      return o;
-    }));
-    $('cash-year').value = year;
-    syncCustomSelect($('cash-year'));
-    renderCashSummary(data.summary, data.items);
-    if (data.nav_blockers) renderNavBlockers(data.nav_blockers);
+  function renderCashData(data) {
+    if (!data) return;
+    const focusSnap = captureCashAreaFocus();
     $('cash-broker-options').replaceChildren(...(data.known_brokers || []).map(v => {
       const o = node('option');
       o.value = v;
@@ -4194,6 +7091,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
     pendingList.forEach((e, idx) => {
       const bar = node('div', undefined, 'cash-pending-bar');
+      bar.dataset.recordId = e.record_id;
+      bar.dataset.deleted = String(Boolean(e.deleted));
       bar.dataset.confirmable = String(Boolean(e.can_confirm_effect));
       bar.dataset.priority = (e.deleted && e.can_confirm_effect) ? '1' : '0';
       bar.dataset.origIdx = String(idx);
@@ -4215,28 +7114,103 @@ document.addEventListener('DOMContentLoaded', function () {
       pendingHost.append(bar);
     });
     if (pendingFxCount > 0) {
+      const fxNoteId = '__fx_' + state.account;
+      const fxBusy = fxReconcileInFlight.has(state.account);
       const bar = node('div', undefined, 'cash-pending-bar');
+      bar.dataset.recordId = fxNoteId;
       bar.dataset.confirmable = 'false';
       bar.dataset.priority = '0';
       bar.dataset.origIdx = String(pendingList.length);
       const left = node('div', undefined, 'cash-pending-text');
-      left.append(icon('alert', { size: 16 }), node('span', '汇率待补 · 共 ' + pendingFxCount + NBSP + '笔外币流水等待历史报价补齐'));
-      const retryBtn = node('button', '重试补齐汇率', 'alert-bar-action');
+      left.append(icon('alert', { size: 16 }), node('span', '汇率待补 · 本账户共 ' + pendingFxCount + NBSP + '笔外币流水等待历史报价补齐'));
+      const retryBtn = node('button', fxBusy ? '补汇中…' : '补齐本账户汇率', 'alert-bar-action');
       retryBtn.type = 'button';
-      retryBtn.addEventListener('click', () => cashBusy(retryBtn, 'business-notice', async () => {
+      retryBtn.id = 'cash-reconcile-fx-btn';
+      retryBtn.disabled = fxBusy;
+      if (fxBusy) retryBtn.setAttribute('aria-busy', 'true');
+      retryBtn.addEventListener('click', async () => {
         const reqAcct = state.account;
+        const reqFxId = '__fx_' + reqAcct;
+        if (retryBtn.disabled || fxReconcileInFlight.has(reqAcct) || cashNotes.has(noteKey(reqAcct, reqFxId))) return;
+        const opToken = nextCashRecordOpToken(reqAcct, reqFxId);
+        fxReconcileInFlight.add(reqAcct);
         cashAccount = reqAcct;
-        const { data: res } = await cashWrite('cash-flows/reconcile-fx', 'POST', {});
-        if (reqAcct !== state.account) return;
-        await Promise.all([loadCash(), refreshOverviewStatus()]);
-        if (reqAcct !== state.account) return;
-        if (res.backfilled > 0) {
-          showCashResult('info', '已补齐 ' + res.backfilled + NBSP + '笔外币汇率并触发核对。');
-          showToast('已补齐 ' + res.backfilled + NBSP + '笔外币汇率');
-        } else {
-          showCashResult('warn', '历史汇率暂仍不可得，已保留待补状态并继续等待后台重试。');
+        retryBtn.disabled = true;
+        retryBtn.setAttribute('aria-busy', 'true');
+        retryBtn.textContent = '补汇中…';
+        showNotice('business-notice', '');
+        let fxResp = null;
+        let fxErr = null;
+        try {
+          fxResp = await cashWrite('cash-flows/reconcile-fx', 'POST', {}, { allowSwitched: true, account: reqAcct });
+        } catch (err) {
+          fxErr = err;
+        } finally {
+          fxReconcileInFlight.delete(reqAcct);
+          if (reqAcct === state.account) {
+            const liveBtn = $('cash-reconcile-fx-btn');
+            if (liveBtn) {
+              liveBtn.removeAttribute('aria-busy');
+              liveBtn.disabled = false;
+              liveBtn.textContent = '补齐本账户汇率';
+            }
+          }
         }
-      }));
+        if (fxErr) {
+          if (reqAcct !== state.account) return;
+          showNotice('business-notice', fxErr.message || '补汇暂时不可用，请稍后重试。');
+          return;
+        }
+        const res = fxResp.data || {};
+        const scanned = Number(res.scanned || 0);
+        const backfilled = Number(res.backfilled || 0);
+        const stillPending = Number(res.still_pending || 0);
+        const skipped = Math.max(0, scanned - backfilled - stillPending);
+        const timedOut = Boolean(res.timed_out);
+        let fxSummary = '';
+        let fxToastKind = 'warn';
+        if (backfilled > 0 && stillPending === 0 && skipped === 0 && !timedOut) {
+          fxSummary = '已补齐本账户 ' + backfilled + NBSP + '笔汇率，待核对';
+          fxToastKind = 'info';
+        } else if (backfilled > 0 && stillPending === 0 && skipped > 0 && !timedOut) {
+          fxSummary = '已补齐本账户 ' + backfilled + NBSP + '笔汇率，另有 ' + skipped + NBSP + '笔因状态变化或冲突跳过，请以刷新后列表为准';
+        } else if (backfilled > 0 && timedOut) {
+          fxSummary = '已补齐本账户 ' + backfilled + NBSP + '笔汇率，本次补汇超时，仍有 ' + stillPending + NBSP + '笔待补' + (skipped > 0 ? ('，另有 ' + skipped + NBSP + '笔跳过') : '');
+        } else if (backfilled > 0 && stillPending > 0) {
+          fxSummary = '已补齐本账户 ' + backfilled + NBSP + '笔汇率，仍有 ' + stillPending + NBSP + '笔待补' + (skipped > 0 ? ('，另有 ' + skipped + NBSP + '笔跳过') : '');
+        } else if (timedOut) {
+          fxSummary = '本账户补汇超时，本次补齐 0' + NBSP + '笔' + (stillPending > 0 ? ('，仍有 ' + stillPending + NBSP + '笔待补') : '') + (skipped > 0 ? ('，另有 ' + skipped + NBSP + '笔跳过') : '');
+        } else if (scanned === 0 && stillPending === 0) {
+          fxSummary = '本账户当前无待补汇率记录';
+          fxToastKind = 'info';
+        } else if (skipped > 0 && stillPending === 0) {
+          fxSummary = '本账户本次补齐 0' + NBSP + '笔，' + skipped + NBSP + '笔因状态变化或冲突跳过，请以刷新后列表为准';
+        } else {
+          fxSummary = '本账户本次补齐 0' + NBSP + '笔' + (stillPending > 0 ? ('，仍有 ' + stillPending + NBSP + '笔待补') : '，仍保持待补') + (skipped > 0 ? ('，另有 ' + skipped + NBSP + '笔跳过') : '');
+        }
+        const refreshLabel = (backfilled > 0 && stillPending === 0 && skipped === 0 && !timedOut)
+          ? '已补汇 · 刷新失败'
+          : (backfilled > 0 ? '已补齐部分 · 刷新失败' : '补汇已返回 · 刷新失败');
+        await settleCashWriteMutation({
+          owner: reqAcct,
+          recordId: reqFxId,
+          opToken,
+          includeHoldings: false,
+          clearOnSuccess: true,
+          toastMsg: fxSummary,
+          toastKind: fxToastKind,
+          refreshFailLabel: refreshLabel,
+          provenSummary: fxSummary,
+          noteSpec: {
+            kind: 'refresh',
+            type: 'refresh',
+            label: '补汇已返回 · 刷新中',
+            detail: fxSummary + '，正在刷新列表…',
+            reading: true,
+            meta: { head: reqAcct + ' · 本账户汇率补齐', amtText: '' },
+          },
+        });
+      });
       bar.append(left, retryBtn);
       pendingHost.append(bar);
     }
@@ -4247,6 +7221,7 @@ document.addEventListener('DOMContentLoaded', function () {
     body.replaceChildren();
     for (const r of data.items) {
       const tr = node('tr');
+      tr.dataset.recordId = r.record_id;
       cell(tr, r.flow_date);
       cell(tr, r.broker);
       cell(tr, r.flow_type === 'DEPOSIT' ? '入金' : r.flow_type === 'WITHDRAW' ? '出金' : '待核实');
@@ -4307,32 +7282,257 @@ document.addEventListener('DOMContentLoaded', function () {
       td.colSpan = 9;
       body.append(tr);
     }
+    renderCashReceipts({ skipSummary: true });
+    renderCashSummary(data.summary, data.items, data);
+    syncCashBlockerAction();
+    restoreCapturedCashFocus(focusSnap);
   }
+
+  async function loadCash() {
+    const seq = ++state.cashSeq;
+    const reqGen = state.generation;
+    const navReadSeq = ++state.navBlockerReadSeq;
+    const loadStartMutationSeq = cashMutationSeq;
+    const year = $('cash-year').value, type = $('cash-type').value;
+    const query = new URLSearchParams();
+    if (year) query.set('year', year);
+    if (type) query.set('flow_type', type);
+    const run = (async () => {
+      const data = await api(path('cash-flows', query.size ? '?' + query.toString() : ''), reqGen);
+      if (!data || reqGen !== state.generation || seq !== state.cashSeq) return 'superseded';
+      if (state.pendingInitialYear) {
+        const requestedYear = state.pendingInitialYear;
+        state.pendingInitialYear = '';
+        const validYears = (data.available_years || []).map(Number);
+        if (!validYears.includes(Number(requestedYear))) {
+          const allOpt = node('option', '全部年份');
+          allOpt.value = '';
+          $('cash-year').replaceChildren(allOpt);
+          $('cash-year').value = '';
+          syncCustomSelect($('cash-year'));
+          return loadCash();
+        }
+      }
+      setTableSkeleton('cash-table-skeleton', 'cash-table-card', false);
+      state.cashData = data;
+      state.cashAppliedFilter = { year, type };
+      cashDataAppliedSeq += 1;
+      for (const n of accountNotes(state.account)) {
+        if (n.listRefreshFailed && Number(n.opToken || 0) <= loadStartMutationSeq) {
+          n.listRefreshFailed = false;
+          if (n.baseDetail) {
+            n.detail = n.baseDetail;
+            n.baseDetail = '';
+          }
+        }
+      }
+      const allYears = [...new Set([...(year ? [Number(year)] : []), ...(data.available_years || [])])].sort((a, b) => b - a);
+      const allOption = node('option', '全部年份');
+      allOption.value = '';
+      $('cash-year').replaceChildren(allOption, ...allYears.map(y => {
+        const o = node('option', String(y));
+        o.value = String(y);
+        return o;
+      }));
+      $('cash-year').value = year;
+      $('cash-type').value = type;
+      syncCustomSelect($('cash-year'));
+      syncCustomSelect($('cash-type'));
+      if (state.urlHydrated) syncUrlState();
+      if (data.nav_blockers) publishNavBlockers(data.nav_blockers, navReadSeq, reqGen, { syncSummary: false });
+      renderCashData(data);
+      return 'applied';
+    })();
+    activeCashLoadPromise = run;
+    return run;
+  }
+
+  async function applyCashFilterChange(nextYear, nextType) {
+    const reqGen = state.generation;
+    $('cash-year').value = nextYear;
+    $('cash-type').value = nextType;
+    syncCustomSelect($('cash-year'));
+    syncCustomSelect($('cash-type'));
+    const loadPromise = loadCash();
+    const mySeq = state.cashSeq;
+    try {
+      const res = await loadPromise;
+      if (res === 'applied' && reqGen === state.generation && mySeq === state.cashSeq) {
+        syncUrlState();
+      }
+      return res;
+    } catch (err) {
+      if (reqGen === state.generation && mySeq === state.cashSeq) {
+        const applied = state.cashAppliedFilter || { year: '', type: '' };
+        $('cash-year').value = applied.year || '';
+        $('cash-type').value = applied.type || '';
+        syncCustomSelect($('cash-year'));
+        syncCustomSelect($('cash-type'));
+        syncUrlState();
+        throw err;
+      }
+      return 'superseded';
+    }
+  }
+
   $('cash-year').addEventListener('change', guarded(async () => {
     state.pendingInitialYear = '';
-    syncUrlState();
-    await loadCash();
+    await applyCashFilterChange($('cash-year').value, $('cash-type').value);
   }));
   $('cash-type').addEventListener('change', guarded(async () => {
-    syncUrlState();
-    await loadCash();
+    await applyCashFilterChange($('cash-year').value, $('cash-type').value);
   }));
+  if ($('cash-stale-refresh-btn')) {
+    $('cash-stale-refresh-btn').addEventListener('click', async () => {
+      const btn = $('cash-stale-refresh-btn');
+      if (btn.disabled) return;
+      const mySeq = ++staleRefreshSeq;
+      const reqAcct = state.account;
+      const reqGen = state.generation;
+      const capturedTargets = new Map();
+      let needHoldings = false;
+      for (const n of accountNotes(reqAcct)) {
+        if ((n.type === 'refresh' && !n.reading) || n.listRefreshFailed) {
+          capturedTargets.set(n.key, {
+            note: n,
+            opToken: n.opToken,
+            kind: n.kind,
+            type: n.type,
+          });
+          if (n.kind === 'delete_reconcile_refresh' || n.type === 'refresh') {
+            needHoldings = true;
+          }
+        }
+      }
+      btn.disabled = true;
+      btn.textContent = '刷新中…';
+      try {
+        const ok = await refreshAfterCashMutation(needHoldings);
+        if (mySeq !== staleRefreshSeq || reqAcct !== state.account || reqGen !== state.generation) return;
+        let handedOffMatched = null;
+        let keptDeleteNote = null;
+        let keptDeleteStateKind = '';
+        let needsFullCashRedraw = false;
+        if (ok) {
+          for (const [k, snap] of capturedTargets.entries()) {
+            const live = cashNotes.get(k);
+            if (!live || live !== snap.note || live.opToken !== snap.opToken) continue;
+            if (snap.kind === 'delete_reconcile_refresh' && live.kind === 'delete_reconcile_refresh') {
+              const res = evaluateDeletedPendingEffect(live, reqAcct, state.cashData || {});
+              needsFullCashRedraw = true;
+              if (res.handedOff && !handedOffMatched) {
+                handedOffMatched = res.matched;
+              } else if (!res.handedOff && !keptDeleteNote) {
+                keptDeleteNote = live;
+                keptDeleteStateKind = res.stateKind || '';
+              }
+            } else if (snap.type === 'refresh' && live.type === 'refresh') {
+              clearCashNote(reqAcct, live.recordId);
+              needsFullCashRedraw = true;
+            }
+          }
+          if (needsFullCashRedraw) {
+            if (state.cashData) renderCashData(state.cashData);
+            else renderCashReceipts();
+          }
+          const stillStale = accountNotes(reqAcct).some(n => (n.type === 'refresh' && !n.reading) || n.listRefreshFailed);
+          const ae = document.activeElement;
+          const userMovedElsewhere = Boolean(ae && ae !== document.body && ae !== document.documentElement && ae !== btn && !ae.closest('#cash-stale-bar'));
+          if (handedOffMatched) {
+            if (!stillStale) showToast('列表已刷新，请完成删除核对', 'warn', 2600, reqAcct);
+            if (!document.querySelector('dialog[open]') && !userMovedElsewhere) {
+              focusPendingEffectButton(handedOffMatched.effect_id);
+            }
+          } else if (keptDeleteNote) {
+            if (!stillStale) {
+              const delToast = keptDeleteStateKind === 'compensation_pending'
+                ? '列表已刷新，余额需人工复核'
+                : '列表已刷新，请查看删除回执';
+              showToast(delToast, 'warn', 2600, reqAcct);
+            }
+            const checkBtn = document.getElementById('cf-check-' + keptDeleteNote.recordId);
+            if (isCashFocusTargetUsable(checkBtn) && !document.querySelector('dialog[open]') && !userMovedElsewhere) {
+              checkBtn.focus({ preventScroll: true });
+            }
+          } else if (!stillStale) {
+            showToast('列表已刷新', 'info', 2600, reqAcct);
+          }
+        } else {
+          let anyMutated = false;
+          for (const [k, snap] of capturedTargets.entries()) {
+            const live = cashNotes.get(k);
+            if (!live || live !== snap.note || live.opToken !== snap.opToken) continue;
+            if (live.listRefreshFailed) {
+              live.detail = (live.baseDetail || '') + ' 再次刷新列表仍失败，页面汇总与明细仍为旧数据，请稍后重试，勿重复提交。';
+              anyMutated = true;
+            } else if (live.type === 'refresh') {
+              live.detail = composeRefreshFailDetail(live, true);
+              anyMutated = true;
+            }
+          }
+          if (anyMutated) renderCashReceipts();
+        }
+      } finally {
+        if (mySeq === staleRefreshSeq && reqAcct === state.account && reqGen === state.generation) {
+          btn.disabled = false;
+          btn.textContent = '刷新';
+        }
+      }
+    });
+  }
 
   /* Account Switch & Bootstrap (Equal-Height Skeletons + P1-7 URL Hydration) */
   async function switchAccount(initialRestore = null) {
     const generation = ++state.generation;
+    cashDrawerSeq += 1;
+    deleteDialogSeq += 1;
     deletePreviewSeq += 1;
+    effectDialogSeq += 1;
     effectPreviewSeq += 1;
+    staleRefreshSeq += 1;
+    if ($('cash-stale-refresh-btn')) {
+      $('cash-stale-refresh-btn').disabled = false;
+      $('cash-stale-refresh-btn').textContent = '刷新';
+    }
     if (effectRefTimer) { clearTimeout(effectRefTimer); effectRefTimer = null; }
+    for (const [k, note] of [...cashNotes.entries()]) {
+      if (note.transientRefresh) {
+        cashNotes.delete(k);
+        continue;
+      }
+      if (note.inFlightWrite) continue;
+      note.reading = false;
+      note.readingToken = 0;
+      if (note.pendingHandoff) {
+        note.pendingHandoff = false;
+        note.kind = 'delete_scan';
+        note.type = 'processing';
+        note.label = '已删除 · 待核对';
+        note.detail = '流水已删除，冲销仍待核对。请重新检查以核对冲销待办，无需再次删除。';
+      }
+    }
     state.historySeq += 1;
     state.holdingsSeq += 1;
     state.manualHoldingsSeq += 1;
     state.cashSeq += 1;
+    state.overviewSeq += 1;
+    state.navBlockerReadSeq += 1;
+    state.navBlockersSeq = 0;
+    state.navBlockers = null;
+    state.cashAppliedFilter = { year: '', type: '' };
     cashDeleting = null;
     cashEffect = null;
     cashPreview = null;
+    cashLastPreviewSummary = '';
     holdingDeleting = null;
     deletePreviewMeta = null;
+    deletePreviewAuth = null;
+    if ($('cash-stale-bar')) $('cash-stale-bar').hidden = true;
+    if ($('cash-summary')) $('cash-summary').classList.remove('is-stale');
+    if ($('cash-drawer-external-reject')) {
+      $('cash-drawer-external-reject').replaceChildren();
+      $('cash-drawer-external-reject').hidden = true;
+    }
     state.account = $('investment-account').value;
     syncCustomSelect($('investment-account'));
 
@@ -4415,11 +7615,19 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     // Immediately clear old account business DOM (zero stale data / zero cross-account mis-actions)
+    clearToasts();
+    if ($('cash-live')) $('cash-live').textContent = '';
     $('holdings-table').tBodies[0].replaceChildren();
     $('cash-table').tBodies[0].replaceChildren();
     showNotice('refresh-notice', '');
     showNotice('business-notice', '');
     showCashResult('', '');
+    if ($('cash-receipt-feed')) {
+      $('cash-receipt-feed').replaceChildren();
+      $('cash-receipt-feed').hidden = true;
+    }
+    if ($('cash-stale-bar')) $('cash-stale-bar').hidden = true;
+    if ($('cash-summary')) $('cash-summary').classList.remove('is-stale');
     renderOverviewUpdate(null);
     renderNavBlockers(null);
     $('quality-banner').hidden = true;
@@ -4450,22 +7658,34 @@ document.addEventListener('DOMContentLoaded', function () {
     segments('chart-ranges', chartRanges, 'range');
 
     const initialHistorySeq = state.historySeq;
+    const ovSeq = ++state.overviewSeq;
+    const navReadSeq = ++state.navBlockerReadSeq;
     try {
-      const data = await api(path('overview'), generation);
-      if (!data) return;
-      state.overview = data;
-      state.quality = data.quality_summary;
-      renderKpis(data);
-      renderOverviewUpdate(data.post_snapshot_holdings_update);
-      renderHeaderContext();
-      renderQualityChrome();
-      renderNavBlockers(data.nav_blockers);
-      renderRefresh(data.sync_status);
-      renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
-      renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
+      let data = null;
+      try {
+        data = await api(path('overview'), generation);
+      } catch (ovErr) {
+        if (generation !== state.generation) return;
+        if (ovSeq === state.overviewSeq) throw ovErr;
+      }
+      if (generation !== state.generation) return;
+      if (data && ovSeq === state.overviewSeq) {
+        state.overview = data;
+        state.quality = data.quality_summary;
+        renderKpis(data);
+        renderOverviewUpdate(data.post_snapshot_holdings_update);
+        renderHeaderContext();
+        renderQualityChrome();
+        publishNavBlockers(data.nav_blockers, navReadSeq, generation);
+        renderRefresh(data.sync_status);
+        renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
+        renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
+      } else if (!data && ovSeq === state.overviewSeq) {
+        return;
+      }
 
       const snapshots = await api(path('snapshots'), generation);
-      if (!snapshots) return;
+      if (!snapshots || generation !== state.generation) return;
       const snapDates = (snapshots.snapshots || []).map(r => r.as_of);
       const latestOpt = node('option', '当前持仓 · 最新');
       latestOpt.value = '';

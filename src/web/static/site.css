@@ -1550,10 +1550,10 @@ body[data-page="workspace"] {
 .group-subtotal { display: inline-flex; align-items: baseline; gap: 12px; font-variant-numeric: tabular-nums; font-size: 13px; }
 .group-subtotal-weight { color: var(--muted); font-weight: 500; }
 
-/* Cash Flows: Strictly 3 Summary Cards */
+/* Cash Flows: 4 Summary Cards (Filtered Totals + Account-Level Pending & NAV Blocker) */
 .cash-summary-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(248px, 1fr) repeat(3, minmax(0, 1fr));
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -1574,7 +1574,7 @@ body[data-page="workspace"] {
 .cash-stat::before { content: ""; position: absolute; inset: 0; pointer-events: none; border-left: 1px solid var(--border-subtle); }
 .cash-stat:first-child::before { border-left: 0; }
 .cash-stat-label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
-.cash-stat-value { font-size: 22px; font-weight: 600; line-height: 1.25; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--text); }
+.cash-stat-value { font-size: 22px; font-weight: 600; line-height: 1.25; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--text); overflow-wrap: anywhere; }
 .cash-stat-value.is-hero { font-size: 28px; letter-spacing: -0.025em; }
 .cash-stat-sub { font-size: 12px; color: var(--muted); }
 
@@ -1719,6 +1719,22 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .btn-danger-solid { background: #C81E1E; border-color: #C81E1E; }
 }
+.btn-danger-solid:disabled,
+[data-theme="dark"] .btn-danger-solid:disabled {
+  background: var(--surface-muted);
+  border-color: var(--border);
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .btn-danger-solid:disabled {
+    background: var(--surface-muted);
+    border-color: var(--border);
+    color: var(--muted);
+    opacity: 1;
+  }
+}
 
 /* Unified 624px Side Drawers with Fixed Header & Footer */
 .side-drawer {
@@ -1758,6 +1774,7 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
 .drawer-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); }
 .drawer-body {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 20px 24px;
   display: flex;
@@ -1954,9 +1971,16 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
 /* Focus Rings */
 .mino-workspace button:focus-visible, .mino-workspace a:focus-visible,
 .business-main select:focus-visible, .business-main input:focus-visible,
-.side-drawer button:focus-visible, .side-drawer input:focus-visible, .side-drawer select:focus-visible {
+.side-drawer button:focus-visible, .side-drawer input:focus-visible, .side-drawer select:focus-visible,
+.modal-dialog button:focus-visible, .modal-dialog select:focus-visible, .modal-dialog input:focus-visible {
   outline: 2px solid transparent;
   box-shadow: var(--focus-ring);
+}
+@media (max-width: 899px) {
+  .mino-workspace button:focus-visible, .mino-workspace a:focus-visible,
+  .side-drawer button:focus-visible, .modal-dialog button:focus-visible {
+    box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent);
+  }
 }
 
 /* Hover States (strictly fine pointer + hover capable + enabled) */
@@ -2042,7 +2066,9 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
   .kpi:nth-child(even):not(:nth-child(2))::before { border-left-width: 1px; }
   .kpi:nth-child(n+3)::before { border-top-width: 1px; }
   .allocation-grid { grid-template-columns: 1fr; }
-  .cash-summary-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cash-summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cash-stat:nth-child(odd)::before { border-left: 0; }
+  .cash-stat:nth-child(n+3)::before { border-top: 1px solid var(--border-subtle); }
   .side-drawer { width: min(672px, 100vw); }
 }
 @media (min-width: 481px) and (max-width: 899px) {
@@ -2051,9 +2077,13 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
 @media (max-width: 480px) {
   .kpi:nth-child(1), .kpi:nth-child(2) { grid-column: 1 / -1; }
   .kpi:nth-child(2)::before { border-top-width: 1px; }
-  .cash-summary-grid { grid-template-columns: 1fr; }
-  .cash-stat::before { border-left: 0; border-top: 1px solid var(--border-subtle); }
-  .cash-stat:first-child::before { border-top: 0; }
+  .cash-stat:nth-child(1), .cash-stat:nth-child(2) { grid-column: 1 / -1; }
+  .cash-stat:nth-child(1)::before { border-left: 0; border-top: 0; }
+  .cash-stat:nth-child(2)::before { border-left: 0; border-top: 1px solid var(--border-subtle); }
+  .cash-stat:nth-child(3)::before { border-left: 0; border-top: 1px solid var(--border-subtle); }
+  .cash-stat:nth-child(4)::before { border-left: 1px solid var(--border-subtle); border-top: 1px solid var(--border-subtle); }
+  .cash-stat-value, .cash-stat-sub { overflow-wrap: anywhere; }
+  .cash-stat-jump { max-width: 100%; white-space: normal; text-align: left; }
 }
 @media (max-width: 700px) {
   .sidebar { padding: 8px 12px; }
@@ -2703,6 +2733,23 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
       border-color: #C81E1E;
     }
   }
+  body[data-page="workspace"] .btn-danger-solid:disabled,
+  :root[data-theme="dark"] body[data-page="workspace"] .btn-danger-solid:disabled {
+    background: var(--surface-muted);
+    border-color: var(--border);
+    color: var(--muted);
+    box-shadow: none;
+    opacity: 1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body[data-page="workspace"] .btn-danger-solid:disabled {
+      background: var(--surface-muted);
+      border-color: var(--border);
+      color: var(--muted);
+      box-shadow: none;
+      opacity: 1;
+    }
+  }
   .mino-workspace .btn-primary:disabled,
   .mino-workspace .btn-secondary:disabled,
   .side-drawer .btn-primary:disabled,
@@ -2711,6 +2758,23 @@ body[data-page="workspace"] .modal-dialog .modal-actions button { height: 40px; 
     opacity: 0.48;
     cursor: not-allowed;
     box-shadow: none;
+  }
+  body[data-page="workspace"] .modal-dialog .btn-danger-solid:disabled,
+  :root[data-theme="dark"] body[data-page="workspace"] .modal-dialog .btn-danger-solid:disabled {
+    background: var(--surface-muted);
+    border-color: var(--border);
+    color: var(--muted);
+    box-shadow: none;
+    opacity: 1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) body[data-page="workspace"] .modal-dialog .btn-danger-solid:disabled {
+      background: var(--surface-muted);
+      border-color: var(--border);
+      color: var(--muted);
+      box-shadow: none;
+      opacity: 1;
+    }
   }
   .modal-close-btn {
     transition: color 220ms ease, background-color 220ms ease;
@@ -3454,4 +3518,371 @@ tr.is-clickable-row .allocation-name::after {
 :root[data-input-modality="pointer"] #workspace-nav .nav-item[aria-current="page"]:focus-visible {
   outline: 2px solid transparent;
   box-shadow: inset 0 0 0 1px var(--nav-active-border);
+}
+
+/* ============================================================================
+ * V18 Phase 1: Cash Flow Per-Target Preview & In-Place Receipts
+ * ============================================================================ */
+.cash-stat-jump {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 2px 0;
+  font-size: 12.5px;
+}
+
+.modal-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-inline-size: 0;
+}
+.preview-summary-card.is-flat {
+  margin: 12px 0 0;
+  padding: 12px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.preview-summary-card.is-stale {
+  margin: 12px 0 0;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.cf-stale-preview-line {
+  font-size: 13px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.modal-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.modal-status-row[hidden] {
+  display: none;
+}
+.modal-status-row p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+#cash-delete-notice,
+#effect-notice {
+  color: var(--warn);
+}
+#cash-delete-notice.is-muted,
+#effect-notice.is-muted {
+  color: var(--muted);
+}
+.modal-retry-btn {
+  margin: 0;
+  padding: 4px 2px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cf-external-reject {
+  flex: 0 1 auto;
+  max-height: min(30vh, 168px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 24px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.cf-external-reject-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.cf-external-reject-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.cf-external-reject-id {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.cf-external-reject-reason {
+  font-size: 13px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--warn);
+  overflow-wrap: anywhere;
+}
+.cf-external-reject-reason.is-muted {
+  color: var(--text-2);
+  font-weight: 450;
+}
+.cf-external-reject-action {
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.cash-stale-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 2px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--warn);
+}
+.cash-stale-refresh {
+  padding: 4px 2px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.cash-summary-grid.is-stale .cash-stat-value {
+  color: var(--muted);
+}
+.cf-preview-head {
+  font-size: 13px;
+  color: var(--text-2);
+  margin: 0 0 4px;
+}
+.cf-preview-note {
+  font-size: 12px;
+  color: var(--warn);
+  margin: 6px 0 0;
+}
+.cf-target {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.cf-target + .cf-target {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.cf-target-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.cf-line,
+.cf-total {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--muted);
+}
+.cf-line b {
+  font-weight: 500;
+  color: var(--text);
+  margin-left: auto;
+  overflow-wrap: anywhere;
+}
+.cf-total {
+  margin-top: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-2);
+  font-weight: 500;
+}
+.cf-total strong {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  margin-left: auto;
+  overflow-wrap: anywhere;
+}
+
+/* Cash Flow In-Place & Off-Filter Receipts */
+.cash-receipt-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cf-fb-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+.cf-fb-mini-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  width: 100%;
+}
+.cash-pending-bar.is-receipt-bar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+.cf-fb-meta {
+  font-size: 13px;
+  color: var(--muted);
+  flex: 1 1 200px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cf-fb-meta b {
+  font-weight: 500;
+  color: var(--text);
+  display: inline-block;
+}
+.cf-fb-state {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: var(--warn);
+}
+.cf-fb-state.is-processing {
+  color: var(--muted);
+}
+.cf-fb-controls {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  white-space: nowrap;
+}
+.cf-fb-check,
+.cf-fb-toggle {
+  border: 0;
+  background: transparent;
+  padding: 4px 2px;
+  min-height: 32px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.cf-fb-check {
+  color: var(--text);
+}
+.cf-fb-toggle {
+  color: var(--muted);
+}
+.cf-fb-check:hover,
+.cf-fb-toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.cf-fb-check:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+#cash-table tbody tr.cf-receipt-panel td {
+  padding: 0 24px;
+  background: var(--surface-subtle);
+  white-space: normal;
+  text-align: left;
+}
+.cf-fb-detail {
+  padding: 8px 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#delete-confirm-dialog #cash-delete-summary {
+  margin: 10px 0 8px;
+}
+#delete-confirm-dialog .cf-del-meta {
+  display: block;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--muted);
+}
+#delete-confirm-dialog .cf-del-amount {
+  display: block;
+  margin-top: 4px;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+#delete-confirm-dialog #cash-delete-note {
+  margin: 0 0 12px;
+  line-height: 1.55;
+}
+
+@media (max-width: 700px) {
+  .cash-stat-jump,
+  .cf-fb-check,
+  .cf-fb-toggle,
+  .modal-retry-btn,
+  .cf-external-reject-action,
+  .cash-stale-refresh {
+    min-height: 44px;
+  }
+  .cf-external-reject {
+    max-height: min(28vh, 148px);
+    padding: 12px 14px 14px;
+  }
+  .cf-fb-check,
+  .cf-fb-toggle {
+    min-width: 44px;
+    padding-inline: 6px;
+  }
+  #cash-table tbody tr.cf-receipt-panel td {
+    padding: 0 12px;
+  }
+}
+
+@media (pointer: coarse) {
+  .cash-stat-jump,
+  .cf-fb-check,
+  .cf-fb-toggle,
+  .modal-retry-btn,
+  .cf-external-reject-action,
+  .cash-stale-refresh {
+    min-height: 44px;
+  }
 }

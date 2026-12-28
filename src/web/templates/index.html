@@ -119,6 +119,11 @@
             <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="cash-nav-blocker-text"></span></div>
             <button type="button" class="alert-bar-action" id="cash-blocker-focus">查看待办{{ icon.chevron_right() }}</button>
           </div>
+          <div id="cash-receipt-feed" class="cash-receipt-feed" role="status" hidden></div>
+          <div id="cash-stale-bar" class="cash-stale-bar" role="status" hidden>
+            <span id="cash-stale-text">汇总和列表未更新</span>
+            <button type="button" id="cash-stale-refresh-btn" class="link-btn cash-stale-refresh">刷新</button>
+          </div>
           <div id="cash-summary" class="cash-summary-grid" aria-label="出入金汇总"></div>
           <div class="toolbar cash-toolbar">
             <span class="icon-field toolbar-select-wrap">{{ icon.calendar() }}<select id="cash-year" aria-label="自然年"></select>{{ icon.chevron_down() }}</span>
@@ -127,6 +132,7 @@
           </div>
           <p id="cash-result-notice" class="subtle-notice" role="status" hidden></p>
           <div id="cash-pending" class="cash-pending-stack" hidden></div>
+          <div id="cash-live" class="sr-only" role="status" aria-live="polite"></div>
           <datalist id="cash-broker-options"></datalist>
           <div class="business-card table-scroll" id="cash-table-card"><table id="cash-table"><thead><tr><th>日期</th><th>券商</th><th>方向</th><th class="num">原币金额</th><th class="num">汇率</th><th class="num">折合人民币</th><th>说明</th><th>处理结果</th><th class="num">操作</th></tr></thead><tbody></tbody></table><div id="cash-table-skeleton" class="table-skeleton" aria-hidden="true" hidden></div></div>
         </section>
@@ -262,6 +268,7 @@
         <button type="button" class="btn-secondary" data-close="cash-drawer">取消</button>
         <button id="cash-save" class="btn-primary btn-inline" type="submit">保存</button>
       </div>
+      <div id="cash-drawer-external-reject" class="cf-external-reject" role="status" hidden></div>
     </form>
   </dialog>
 
@@ -277,7 +284,10 @@
       <span class="icon-field"><select id="delete-reversal-action"><option value="">请选择是否冲销现金余额</option><option value="apply_delta">冲销现金余额</option><option value="already_reflected">不冲销，仅删除记录</option></select>{{ icon.chevron_down() }}</span>
     </div>
     <div id="delete-preview-card" class="preview-summary-card" hidden></div>
-    <p id="cash-delete-notice" role="alert" hidden></p>
+    <div id="delete-status-row" class="modal-status-row" hidden>
+      <p id="cash-delete-notice" role="alert" hidden></p>
+      <button id="delete-retry" type="button" class="link-btn modal-retry-btn" hidden>重新预览</button>
+    </div>
     <div class="modal-actions">
       <button type="button" class="btn-secondary" data-close="delete-confirm-dialog">取消</button>
       <button id="cash-delete-submit" type="button" class="btn-danger-solid">确认删除</button>
@@ -290,23 +300,28 @@
       <button type="button" class="modal-close-btn" data-close="effect-confirm-dialog" data-tip="关闭" data-tip-pos="bottom-end" aria-label="关闭">{{ icon.close() }}</button>
     </div>
     <p id="effect-summary" class="modal-summary-line"></p>
-    <div id="effect-action-label" class="field">
-      <label for="effect-action">现金余额处理</label>
-      <span class="icon-field"><select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">调整余额</option><option value="already_reflected">余额已包含</option></select>{{ icon.chevron_down() }}</span>
-    </div>
-    <div id="effect-posting-fields" class="effect-posting-box" hidden>
-      <label class="form-field"><span>实际入账日期</span><span class="icon-field"><input id="effect-posted-date" type="date">{{ icon.calendar() }}</span></label>
-      <label class="checkbox-field"><input type="checkbox" id="effect-arrival-confirmed"><span>确认属于富途外部出入金且资金已到账</span></label>
-      <p id="effect-futu-hint" class="field-help">日常核对免填凭证编号与时分秒，系统将核验入账日之后的富途已核验余额同步。</p>
-      <div id="effect-voucher-wrap" class="form-field" hidden>
-        <label for="effect-reference">富途凭证编号</label>
-        <input id="effect-reference" maxlength="128" placeholder="请输入富途出入金凭证编号">
-        <span id="effect-voucher-reason" class="field-help"></span>
+    <fieldset id="effect-fieldset" class="modal-fieldset">
+      <div id="effect-action-label" class="field">
+        <label for="effect-action">现金余额处理</label>
+        <span class="icon-field"><select id="effect-action"><option value="">请选择处理方式</option><option value="apply_delta">调整余额</option><option value="already_reflected">余额已包含</option></select>{{ icon.chevron_down() }}</span>
       </div>
-    </div>
+      <div id="effect-posting-fields" class="effect-posting-box" hidden>
+        <label class="form-field"><span>实际入账日期</span><span class="icon-field"><input id="effect-posted-date" type="date">{{ icon.calendar() }}</span></label>
+        <label class="checkbox-field"><input type="checkbox" id="effect-arrival-confirmed"><span>确认属于富途外部出入金且资金已到账</span></label>
+        <p id="effect-futu-hint" class="field-help">日常核对免填凭证编号与时分秒，系统将核验入账日之后的富途已核验余额同步。</p>
+        <div id="effect-voucher-wrap" class="form-field" hidden>
+          <label for="effect-reference">富途凭证编号</label>
+          <input id="effect-reference" maxlength="128" placeholder="请输入富途出入金凭证编号">
+          <span id="effect-voucher-reason" class="field-help"></span>
+        </div>
+      </div>
+    </fieldset>
     <p id="effect-record-note" class="modal-sub" hidden>本次仅确认核对记录，不改动现金余额。</p>
     <div id="effect-preview-detail" class="preview-summary-card" hidden></div>
-    <p id="effect-notice" role="alert" hidden></p>
+    <div id="effect-status-row" class="modal-status-row" hidden>
+      <p id="effect-notice" role="alert" hidden></p>
+      <button id="effect-retry" type="button" class="link-btn modal-retry-btn" hidden>重新预览</button>
+    </div>
     <div class="modal-actions">
       <button type="button" class="btn-secondary" data-close="effect-confirm-dialog">取消</button>
       <button id="effect-confirm" type="button" class="btn-primary btn-inline" disabled>确认</button>
