@@ -195,12 +195,12 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             assert await evaluate("[...document.querySelectorAll('#holdings-table tbody tr')].find(r=>r.cells[0].textContent.includes('CNY-FUTU-PENDING')).querySelector('[data-col=quantity]').textContent==='—'")
             await evaluate("document.querySelector('#holdings-view-switch [data-holdings-view=broker]').click()")
 
-            # Cash Flows view: 3 summary cards, 9 cols, URL hash sync
+            # Cash Flows view: 4 summary cards (filtered totals + account-level pending), 9 cols, URL hash sync
             await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
             await wait("document.querySelectorAll('#cash-table tbody tr').length > 0")
             assert await evaluate("location.hash") == '#cashflows'
-            assert await evaluate("document.querySelectorAll('#cash-summary .cash-stat').length") == 3
-            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['净出入金', '累计入金', '累计出金']
+            assert await evaluate("document.querySelectorAll('#cash-summary .cash-stat').length") == 4
+            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['净出入金', '累计入金', '累计出金', '全部待核对']
             assert await evaluate("parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[0]).fontSize) > parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[1]).fontSize)")
             assert await evaluate("document.querySelectorAll('#cash-table th').length") == 9
             assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].every(r=>r.cells[7].textContent==='—')")
@@ -318,10 +318,10 @@ def test_cash_write_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
                 assert await evaluate("document.getElementById('cash-delete-submit').disabled") is True
                 expected_modal_btn = 44 if mobile else 40
                 assert await evaluate("document.getElementById('cash-delete-submit').offsetHeight") == expected_modal_btn
+                await evaluate("document.getElementById('delete-reversal-action').value='apply_delta';document.getElementById('delete-reversal-action').dispatchEvent(new Event('change'))")
+                await wait("!document.getElementById('cash-delete-submit').disabled && !document.getElementById('delete-preview-card').hidden && document.getElementById('cash-delete-submit').getAnimations().every(a => a.playState !== 'running')")
                 contrast = await evaluate(r"""(()=>{const c=getComputedStyle(document.getElementById('cash-delete-submit')).backgroundColor.match(/\d+/g).slice(0,3).map(Number).map(x=>{x/=255;return x<=.04045?x/12.92:((x+.055)/1.055)**2.4});return 1.05/(.2126*c[0]+.7152*c[1]+.0722*c[2]+.05)})()""")
                 contrast_results.append((label, theme, contrast))
-                await evaluate("document.getElementById('delete-reversal-action').value='apply_delta';document.getElementById('delete-reversal-action').dispatchEvent(new Event('change'))")
-                await wait("!document.getElementById('cash-delete-submit').disabled && !document.getElementById('delete-preview-card').hidden")
                 await evaluate("document.getElementById('cash-delete-submit').click()")
                 await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('cash-pending').hidden")
 
@@ -619,30 +619,29 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         assert '中金财富 · 2026-07-26 · 入金 · 100.00\u00a0CNY · 第一笔' in pending_text
         assert '中金财富 · 2026-07-26 · 入金 · 200.00\u00a0CNY · 第二笔' in pending_text
 
-        # 1. Confirm 第一笔 with apply_delta (auto-preview!) -> 已调余额
+        # 1. Confirm 第一笔 with apply_delta (auto-preview!) -> 已调余额 + ~2.6s toast
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && !document.getElementById('cash-result-notice').hidden")
-        assert await evaluate("document.getElementById('cash-result-notice').textContent.includes('已按差额调整')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('余额已调整')")
 
-        # 2. Confirm 第二笔 with already_reflected -> never claims balance adjusted
+        # 2. Confirm 第二笔 with already_reflected -> preview shows 0.00 delta and toast never claims balance adjusted
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第二笔')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='already_reflected';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
-        await wait("!document.getElementById('effect-confirm').disabled")
+        await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('0.00')")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('余额已包含')")
-        assert not await evaluate("document.getElementById('cash-result-notice').textContent.includes('已按差额调整')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && (document.getElementById('mino-toast-host').lastElementChild?.textContent || '').includes('余额已包含')")
+        assert await evaluate("(() => { const t = document.getElementById('mino-toast-host').lastElementChild?.textContent || ''; return t.includes('余额已包含') && !t.includes('余额已调整'); })()")
 
         # 3. Confirm 历史期 (record_only auto-previews immediately on open!)
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('历史期')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
         await wait("document.getElementById('effect-confirm-dialog').open && !document.getElementById('effect-confirm').disabled")
         assert await evaluate("document.getElementById('effect-action-label').hidden")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未调整现金余额')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('余额未变')")
 
         # 4. Confirm 富途入金: historical backfill (>14d) automatically shows anomaly voucher field!
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('富途入金')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
@@ -651,7 +650,7 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         await evaluate("document.getElementById('effect-posted-date').value='2026-07-26';document.getElementById('effect-arrival-confirmed').checked=true;document.getElementById('effect-reference').value='ft-ui-p1b';document.getElementById('effect-reference').dispatchEvent(new Event('input'))")
         await wait("!document.getElementById('effect-confirm').disabled")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('已核对富途外部出入金')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('富途已核对')")
 
         # All blockers resolved -> NAV blocker banner hidden!
         assert await evaluate("document.getElementById('cash-nav-blocker').hidden")
@@ -678,7 +677,7 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未调整现金余额')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('余额未变')")
         assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('第一笔改备注')).cells[7].textContent.trim()") == '仅记录'
 
         # 6. Mocked HTTP 202, idempotent_replay, 409 compensation_pending, and duplicate pending #id[-6:]
@@ -717,25 +716,26 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         })()""")
         await wait("document.getElementById('cash-pending').textContent.includes('#111111') && document.getElementById('cash-pending').textContent.includes('#222222')")
 
-        # 202 never shows completed
-        await evaluate("document.querySelector('#cash-pending button').click()")
+        # 202 never shows completed; renders in-place processing receipt with 重新检查 + 详情
+        await evaluate("document.querySelector('#cash-pending button[data-effect-id=\"e1\"]').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('尚未完成')")
-        assert not await evaluate("document.getElementById('cash-result-notice').textContent.includes('确认完成')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.querySelector('#cash-pending .cf-fb-state')?.textContent === '核对处理中'")
+        assert not await evaluate("document.getElementById('mino-toast-host').textContent.includes('核对完成')")
 
-        # Replay never claims re-adjusted
-        await evaluate("window.__confirmMode='replay';document.querySelector('#cash-pending button').click()")
+        # Replay on e2 never claims re-adjusted (and keeps e1's in-place processing receipt intact!)
+        await evaluate("window.__confirmMode='replay';document.querySelector('#cash-pending button[data-effect-id=\"e2\"]').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled")
         await evaluate("document.getElementById('effect-confirm').click()")
-        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('cash-result-notice').textContent.includes('未重复调整现金余额')")
+        await wait("!document.getElementById('effect-confirm-dialog').open && document.getElementById('mino-toast-host').textContent.includes('未重复调整')")
+        assert await evaluate("document.querySelector('#cash-pending .cf-fb-state')?.textContent === '核对处理中'")
 
         # 409 compensation_pending shows red error + refreshes
-        await evaluate("window.__confirmMode='409';window.__cashReloads=0;document.querySelector('#cash-pending button').click()")
+        await evaluate("window.__confirmMode='409';window.__cashReloads=0;document.querySelector('#cash-pending button[data-effect-id=\"e2\"]').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='apply_delta';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
         await wait("!document.getElementById('effect-confirm').disabled")
@@ -877,15 +877,16 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
             const sb = document.querySelector('.sidebar').getBoundingClientRect();
             const m = document.getElementById('account-menu').getBoundingClientRect();
             const items = [...document.querySelectorAll('#account-menu .account-menu-item')];
-            const themeIcon = items[0].querySelector('svg').getBoundingClientRect();
-            const themeLabel = items[0].querySelector('span').getBoundingClientRect();
+            const themeBtn = document.getElementById('workspace-theme-toggle');
+            const themeIcon = themeBtn.querySelector('svg').getBoundingClientRect();
+            const themeLabel = themeBtn.querySelector('span').getBoundingClientRect();
             return {
                 withinSidebar: m.right <= sb.right + 1,
                 svgs: items.map(b => b.querySelectorAll('svg').length),
                 iconRightOfText: themeIcon.left > themeLabel.right,
             };
         })()""")
-        assert menu['withinSidebar'] and menu['svgs'] == [1, 0, 0] and menu['iconRightOfText'], menu
+        assert menu['withinSidebar'] and menu['svgs'] == [0, 1, 0, 0] and menu['iconRightOfText'], menu
         await evaluate("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
         assert await evaluate("document.getElementById('account-menu').hidden && document.activeElement===document.getElementById('account-menu-btn')")
 
@@ -1505,10 +1506,20 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open && document.getElementById('holdings-table').textContent.includes('沪深300ETF')")
 
+        # Clear pointer hover from holdings delete icon before switching views (same viewport X/Y can overlap cash delete icon)
+        await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 10, 'y': 10})
+
         # 3. Cash-flow table pure-icon edit/delete buttons (neutral at rest, red on hover, [data-tip]) + neutral cash-flow cards
         await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click()")
         await wait("!document.getElementById('cash-view').hidden && document.querySelectorAll('#cash-table tbody tr').length === 1")
         await send('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 10, 'y': 10})
+        await wait("""(() => {
+            const row = document.querySelector('#cash-table tbody tr');
+            const editBtn = row && row.querySelector('button[data-action=edit]');
+            const delBtn = row && row.querySelector('button[data-action=delete]');
+            return Boolean(editBtn && delBtn && !editBtn.matches(':hover') && !delBtn.matches(':hover')
+                && editBtn.getAnimations().length === 0 && delBtn.getAnimations().length === 0);
+        })()""")
         cash_icons = await evaluate(r"""(() => {
             const row = document.querySelector('#cash-table tbody tr');
             const editBtn = row.querySelector('button[data-action=edit]');
