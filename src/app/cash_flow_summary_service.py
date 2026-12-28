@@ -68,6 +68,7 @@ class CashFlowSummaryService:
         cash_flow_effect_service: Any = None,
         operation_state_store: Any = None,
         data_dir: Optional[str | Path] = None,
+        calendar: Any = None,
     ) -> CashFlowDatasetSnapshot:
         """Build one fresh, frozen source/evidence set for a target NAV run."""
 
@@ -231,11 +232,24 @@ class CashFlowSummaryService:
             )
 
         try:
-            gate = cash_flow_effect_service.nav_gate(
-                account=requested_account,
-                nav_date=requested_nav_date,
-                cash_flow_dataset=preliminary,
-            )
+            nav_gate_kwargs: dict[str, Any] = {
+                "account": requested_account,
+                "nav_date": requested_nav_date,
+                "cash_flow_dataset": preliminary,
+            }
+            if calendar is not None:
+                import inspect
+
+                try:
+                    sig = inspect.signature(cash_flow_effect_service.nav_gate)
+                    if "calendar" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig.parameters.values()
+                    ):
+                        nav_gate_kwargs["calendar"] = calendar
+                except (TypeError, ValueError):
+                    pass
+            gate = cash_flow_effect_service.nav_gate(**nav_gate_kwargs)
         except Exception as exc:
             return replace(
                 preliminary,

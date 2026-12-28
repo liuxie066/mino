@@ -438,15 +438,57 @@ def evaluate_option_market_session(
         "session_date": None, "market_open": None, "closed": False,
         "eligible": False, "reason": "no_recent_option_market_session",
     }
+    explain_market = getattr(calendar, "explain_market", None)
     for offset in range(31):
         candidate = eligible_date - timedelta(days=offset)
-        explanation = calendar.explain(candidate)
+        if callable(explain_market):
+            market_info = explain_market(candidate, market)
+            if market_info["reason"] == "weekend":
+                continue
+            state = market_info.get("market_open")
+            result.update(session_date=candidate.isoformat(), market_open=state)
+            if state is None:
+                result["reason"] = "option_market_calendar_unavailable"
+                upstream_error = market_info.get("upstream_error")
+                if not upstream_error:
+                    last_error_fn = getattr(calendar, "last_market_error", None)
+                    upstream_error = last_error_fn(market) if callable(last_error_fn) else None
+                if upstream_error:
+                    result["upstream_error"] = upstream_error
+                return result
+            if state:
+                closed = local_now > datetime.combine(candidate, cutoff, zone)
+                result.update(closed=closed, eligible=closed,
+                              reason="closed" if closed else "option_market_session_not_closed")
+                return result
+            continue
+        try:
+            explanation = calendar.explain(candidate)
+        except RuntimeError as exc:
+            if "trading calendar unavailable" not in str(exc):
+                raise
+            result.update(
+                session_date=candidate.isoformat(),
+                market_open=None,
+                reason="option_market_calendar_unavailable",
+            )
+            last_error_fn = getattr(calendar, "last_market_error", None)
+            upstream_error = last_error_fn(market) if callable(last_error_fn) else None
+            if upstream_error:
+                result["upstream_error"] = upstream_error
+            return result
         if explanation["reason"] == "weekend":
             continue
         state = explanation.get("markets", {}).get(market)
         result.update(session_date=candidate.isoformat(), market_open=state)
         if state is None:
             result["reason"] = "option_market_calendar_unavailable"
+            upstream_error = (explanation.get("market_errors") or {}).get(market)
+            if not upstream_error:
+                last_error_fn = getattr(calendar, "last_market_error", None)
+                upstream_error = last_error_fn(market) if callable(last_error_fn) else None
+            if upstream_error:
+                result["upstream_error"] = upstream_error
             return result
         if state:
             closed = local_now > datetime.combine(candidate, cutoff, zone)
@@ -483,7 +525,11 @@ def fetch_option_closes(
             if not session["eligible"]:
                 candidate = session["session_date"]
                 if session["reason"] == "option_market_calendar_unavailable":
-                    raise ValueError(f"option market calendar unavailable: {market} {candidate}")
+                    upstream_error = session.get("upstream_error")
+                    suffix = f" ({upstream_error})" if upstream_error else ""
+                    raise ValueError(
+                        f"option market calendar unavailable: {market} {candidate}{suffix}"
+                    )
                 if session["reason"] == "option_market_session_not_closed":
                     raise ValueError(f"option market session has not closed: {market} {candidate}")
                 raise ValueError(f"no recent option market session: {market}")

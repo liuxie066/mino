@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Mapping, Optional
 from uuid import uuid4
@@ -1214,11 +1214,13 @@ class PortfolioService:
         from src.app.nav_account_scope import resolve_nav_accounts
 
         resolve_nav_accounts(kwargs.get("accounts"), account=kwargs.get("account"))
+        calendar = kwargs.pop("calendar", None)
         return DailyNavJobService(
             storage=self.storage,
             portfolio=self.portfolio,
             default_account=self._resolve_account(None),
             read_service_factory=self._read_service_factory,
+            calendar=calendar,
         ).run(**kwargs)
 
     def daily_nav_job(
@@ -1247,7 +1249,10 @@ class PortfolioService:
         except ValueError as exc:
             return {"success": False, "status": "invalid_account_scope",
                     "error_code": "NAV_ACCOUNT_SCOPE_REJECTED", "error": str(exc), "items": []}
-        from src.app.business_calendar_service import BusinessCalendarService
+        from src.app.business_calendar_service import (
+            BusinessCalendarService,
+            TradingCalendarUnavailableError,
+        )
         from src.app.nav_history_receipt_service import NavHistoryReceiptService
         from src.app.nav_receipt_outbox_service import (
             NavReceiptOutboxService,
@@ -1256,6 +1261,7 @@ class PortfolioService:
         from src.run_id import new_run_id
 
         resolved_run_id = run_id or new_run_id("daily-nav-job", account or "multi")
+        job_calendar = BusinessCalendarService.from_config()
         try:
             result = self.run_daily_nav_job(
                 nav_date=nav_date,
@@ -1273,34 +1279,50 @@ class PortfolioService:
                 include_disabled_accounts=include_disabled_accounts,
                 run_id=resolved_run_id,
                 valuation_ref=valuation_ref,
+                calendar=job_calendar,
             )
         except Exception as exc:
             error = str(exc) or exc.__class__.__name__
-            try:
+            candidate_date: Optional[str] = None
+            captured_date = getattr(exc, "resolved_nav_date", None)
+            if nav_date is not None and str(nav_date) != "auto":
+                resolved_date = str(nav_date)[:10]
+            elif isinstance(captured_date, date):
                 resolved_date = (
-                    str(nav_date)[:10]
-                    if nav_date is not None and str(nav_date) != "auto"
-                    else BusinessCalendarService.from_config()
-                    .default_nav_date(run_date=run_date)
-                    .isoformat()
+                    captured_date.date().isoformat()
+                    if isinstance(captured_date, datetime)
+                    else captured_date.isoformat()
                 )
-            except Exception:
-                resolved_date = str(nav_date or "unknown")
+            elif isinstance(exc, TradingCalendarUnavailableError):
+                candidate_date = exc.candidate_date.isoformat()
+                resolved_date = "unknown"
+            elif "trading calendar unavailable" in error:
+                import re
+
+                match = re.search(r"trading calendar unavailable for (\d{4}-\d{2}-\d{2})\b", error)
+                candidate_date = match.group(1) if match else None
+                resolved_date = "unknown"
+            else:
+                resolved_date = "unknown"
+            failure_payload: Dict[str, Any] = {
+                "stage": "daily_nav_job",
+                "exception_type": exc.__class__.__name__,
+                "message": error,
+            }
+            if candidate_date is not None:
+                failure_payload["candidate_date"] = candidate_date
             result = {
                 "success": False,
                 "status": "failed",
                 "date": resolved_date,
+                **({"candidate_date": candidate_date} if candidate_date is not None else {}),
                 "run_id": resolved_run_id,
                 "dry_run": dry_run,
                 "confirm": confirm,
                 "items": [],
                 "summary": {"failed": 1},
                 "error": error,
-                "failure": {
-                    "stage": "daily_nav_job",
-                    "exception_type": exc.__class__.__name__,
-                    "message": error,
-                },
+                "failure": failure_payload,
             }
         result = dict(result)
         result.setdefault("dry_run", dry_run)

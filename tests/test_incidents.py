@@ -8757,3 +8757,327 @@ def test_r49_phone_right_currency_code_boundary(
             cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
             for forbidden in ("138-0013-8000", "0013", "8000", "USD"):
                 assert forbidden not in cli_scrubbed, f"CLI leaked {forbidden!r}: {cli_raw}"
+
+
+def test_daily_nav_job_failed_incident_surfaces_upstream_option_calendar_root_cause_and_sanitizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case_dir = tmp_path / "nav_option_root_cause"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    case_cfg = tmp_path / "nav_option_root_cause.yaml"
+    case_cfg.write_text(f"storage:\n  backend: sqlite\ndata:\n  dir: {case_dir}\n", encoding="utf-8")
+    _set_isolated_env(monkeypatch, case_cfg, case_dir)
+
+    nav_db = case_dir / "mino_operation_state.sqlite3"
+    OperationStateStore(db_path=nav_db)
+    with sqlite3.connect(nav_db) as conn:
+        # Account sy: legacy/downstream-only error text paired with structured failure root cause
+        # Account lx: already-formatted error text carrying upstream option_calendar_unavailable
+        payload = {
+            "date": "2026-12-25",
+            "success": False,
+            "status": "partial",
+            "dry_run": False,
+            "items": [
+                {
+                    "account": "sy",
+                    "status": "failed",
+                    "success": False,
+                    "error": "holding snapshot price fields are required: HK.CNC270128P20000 token=secret999 10.2.3.4",
+                    "failure": {
+                        "exception_type": "ValueError",
+                        "first_error_category": "option_calendar_unavailable",
+                        "first_error_market": "HK",
+                        "first_error_reason": "opend_rate_limited",
+                        "missing_price_count": 13,
+                        "final_error_category": "missing_snapshot_price",
+                    },
+                },
+                {
+                    "account": "lx",
+                    "status": "failed",
+                    "success": False,
+                    "error": (
+                        "option_close_unavailable market=US missing_prices=2; "
+                        "downstream: holding snapshot price fields are required: US.AAPL260116C200"
+                    ),
+                    "failure": {
+                        "exception_type": "ValueError",
+                        "first_error_category": "option_close_unavailable",
+                        "first_error_market": "US",
+                        "missing_price_count": 2,
+                        "final_error_category": "missing_snapshot_price",
+                    },
+                },
+            ],
+        }
+        conn.execute(
+            """
+            INSERT INTO nav_receipt_outbox
+            (receipt_key, payload_json, status, attempt_count, next_attempt_at, claimed_at, last_error, created_at, updated_at)
+            VALUES
+            ('nav:2026-12-25-option-root', ?, 'sent', 1, '2026-12-28T00:10:00Z', NULL, NULL, '2026-12-28T00:10:00Z', '2026-12-28T00:10:00Z')
+            """,
+            (json.dumps(payload),),
+        )
+
+    app = create_app(service=PortfolioService())
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    resp = client.get("/incidents", params={"include_resolved": "true"})
+    assert resp.status_code == 200
+    by_account = {
+        i["account"]: i
+        for i in resp.json()["incidents"]
+        if i["error_code"] == "DAILY_NAV_JOB_FAILED"
+    }
+    assert set(by_account) == {"sy", "lx"}
+
+    sy_reason = by_account["sy"]["error_reason"]
+    assert sy_reason is not None
+    assert sy_reason.startswith(
+        "option_calendar_unavailable market=HK reason=opend_rate_limited missing_prices=13; downstream:"
+    )
+    assert "secret999" not in resp.text
+    assert "10.2.3.4" not in resp.text
+
+    lx_reason = by_account["lx"]["error_reason"]
+    assert lx_reason is not None
+    assert lx_reason.startswith("option_close_unavailable market=US missing_prices=2; downstream:")
+    assert lx_reason.count("option_close_unavailable") == 1
+
+
+def test_auto_nav_calendar_failure_buckets_on_candidate_date_and_resolves_on_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from datetime import date
+    from types import SimpleNamespace
+
+    from src.domain.incidents import compute_incident_fingerprint
+
+    case_dir = tmp_path / "nav_auto_cal_candidate_date"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    case_cfg = tmp_path / "nav_auto_cal_candidate_date.yaml"
+    case_cfg.write_text(
+        f"storage:\n  backend: sqlite\ndata:\n  dir: {case_dir}\n"
+        "notifications:\n  feishu:\n    enabled: false\n"
+        "nav:\n  accounts:\n    - lx\n",
+        encoding="utf-8",
+    )
+    _set_isolated_env(monkeypatch, case_cfg, case_dir)
+
+    nav_db = case_dir / "mino_operation_state.sqlite3"
+    op_store = OperationStateStore(db_path=nav_db)
+
+    # 1. On 2026-12-28, auto NAV calendar fails on candidate 2026-12-25 (all markets rate-limited)
+    opend_calls = []
+
+    class RateLimitedContext:
+        def request_trading_days(self, *, market, start, end):
+            opend_calls.append((market, start, end))
+            return (-1, "频率太高，请求失败，每30秒最多30次")
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: RateLimitedContext(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    svc = PortfolioService(
+        storage=object(),
+        portfolio=SimpleNamespace(reporting_service=object()),
+        default_account="lx",
+        operation_state_store=op_store,
+    )
+    fail_result = svc.daily_nav_job(
+        run_date=date(2026, 12, 28),
+        accounts=["lx"],
+        dry_run=False,
+        confirm=True,
+        run_id="run-20261228-auto-fail",
+    )
+    assert fail_result["success"] is False
+    assert fail_result["date"] == "unknown"
+    assert fail_result["candidate_date"] == "2026-12-25"
+    assert fail_result["failure"]["candidate_date"] == "2026-12-25"
+    # Must NOT re-query OpenD in the exception handler after calendar failure
+    assert len(opend_calls) == 3
+
+    # Persist the failed receipt into nav_receipt_outbox at 2026-12-28T00:10:00Z
+    with sqlite3.connect(nav_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO nav_receipt_outbox
+            (receipt_key, payload_json, status, attempt_count, next_attempt_at, claimed_at, last_error, created_at, updated_at)
+            VALUES
+            ('nav:run-20261228-auto-fail', ?, 'sent', 1, '2026-12-28T00:10:00Z', NULL, NULL, '2026-12-28T00:10:00Z', '2026-12-28T00:10:00Z')
+            """,
+            (json.dumps(fail_result),),
+        )
+
+    app = create_app(service=PortfolioService())
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    resp_fail = client.get("/incidents", params={"include_resolved": "true"})
+    assert resp_fail.status_code == 200
+    active = [i for i in resp_fail.json()["incidents"] if i["error_code"] == "DAILY_NAV_JOB_FAILED"]
+    assert len(active) == 1
+    assert active[0]["state"] == "active"
+    assert "2026-12-25" in active[0]["summary"]
+    assert active[0]["fingerprint"] == compute_incident_fingerprint(
+        "daily_nav_job", "DAILY_NAV_JOB_FAILED", "global:2026-12-25", case_sensitive_scope=False
+    )
+
+    # 2. Subsequent successful run for 2026-12-25 automatically resolves that exact incident
+    with sqlite3.connect(nav_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO nav_receipt_outbox
+            (receipt_key, payload_json, status, attempt_count, next_attempt_at, claimed_at, last_error, created_at, updated_at)
+            VALUES
+            ('nav:run-20261228-recover', ?, 'sent', 1, '2026-12-28T00:25:00Z', NULL, NULL, '2026-12-28T00:25:00Z', '2026-12-28T00:25:00Z')
+            """,
+            (
+                json.dumps({
+                    "date": "2026-12-25",
+                    "success": True,
+                    "status": "completed",
+                    "dry_run": False,
+                    "items": [{"account": "lx", "status": "written", "success": True}],
+                }),
+            ),
+        )
+
+    resp_ok = client.get("/incidents", params={"include_resolved": "true"})
+    assert resp_ok.status_code == 200
+    resolved = [i for i in resp_ok.json()["incidents"] if i["error_code"] == "DAILY_NAV_JOB_FAILED"]
+    assert len(resolved) == 1
+    assert resolved[0]["state"] == "resolved"
+    assert resolved[0]["fingerprint"] == active[0]["fingerprint"]
+
+
+def test_downstream_calendar_error_after_resolved_date_keeps_resolved_date_and_auto_resolves(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from datetime import date
+    from types import SimpleNamespace
+
+    from src.app.business_calendar_service import TradingCalendarUnavailableError
+    from src.app.daily_nav_job_service import DailyNavJobService
+    from src.domain.incidents import compute_incident_fingerprint
+
+    case_dir = tmp_path / "nav_downstream_cal_err_after_resolved_date"
+    case_dir.mkdir(parents=True, exist_ok=True)
+    case_cfg = tmp_path / "nav_downstream_cal_err_after_resolved_date.yaml"
+    case_cfg.write_text(
+        f"storage:\n  backend: sqlite\ndata:\n  dir: {case_dir}\n"
+        "notifications:\n  feishu:\n    enabled: false\n"
+        "nav:\n  accounts:\n    - lx\n",
+        encoding="utf-8",
+    )
+    _set_isolated_env(monkeypatch, case_cfg, case_dir)
+
+    nav_db = case_dir / "mino_operation_state.sqlite3"
+    op_store = OperationStateStore(db_path=nav_db)
+
+    opend_calls = []
+
+    class OpenDec25Context:
+        def request_trading_days(self, *, market, start, end):
+            opend_calls.append((market, start, end))
+            if market == "CN":
+                return (0, [{"time": "2026-12-25", "trade_date_type": "WHOLE"}])
+            return (0, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: OpenDec25Context(),
+        TradeDateMarket=SimpleNamespace(CN="CN", HK="HK", US="US"),
+        RET_OK=0,
+    ))
+
+    def _fail_with_cal_err(self, *args, **kwargs):
+        raise TradingCalendarUnavailableError(
+            "trading calendar unavailable for 2026-12-24 (HK:opend_rate_limited)",
+            candidate_date=date(2026, 12, 24),
+            market_errors={"HK": "opend_rate_limited"},
+        )
+
+    monkeypatch.setattr(DailyNavJobService, "_resolve_accounts", _fail_with_cal_err)
+
+    svc = PortfolioService(
+        storage=object(),
+        portfolio=SimpleNamespace(reporting_service=object()),
+        default_account="lx",
+        operation_state_store=op_store,
+    )
+    fail_result = svc.daily_nav_job(
+        run_date=date(2026, 12, 28),
+        accounts=["lx"],
+        dry_run=False,
+        confirm=True,
+        run_id="run-20261228-downstream-cal-err",
+    )
+
+    assert fail_result["success"] is False
+    assert fail_result["date"] == "2026-12-25"
+    assert "candidate_date" not in fail_result
+    assert "candidate_date" not in fail_result["failure"]
+    assert len(opend_calls) == 3
+
+    with sqlite3.connect(nav_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO nav_receipt_outbox
+            (receipt_key, payload_json, status, attempt_count, next_attempt_at, claimed_at, last_error, created_at, updated_at)
+            VALUES
+            ('nav:run-20261228-downstream-cal-err', ?, 'sent', 1, '2026-12-28T00:10:00Z', NULL, NULL, '2026-12-28T00:10:00Z', '2026-12-28T00:10:00Z')
+            """,
+            (json.dumps(fail_result),),
+        )
+
+    app = create_app(service=PortfolioService())
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    resp_fail = client.get("/incidents", params={"include_resolved": "true"})
+    assert resp_fail.status_code == 200
+    active = [i for i in resp_fail.json()["incidents"] if i["error_code"] == "DAILY_NAV_JOB_FAILED"]
+    assert len(active) == 1
+    assert active[0]["state"] == "active"
+    assert "2026-12-25" in active[0]["summary"]
+    assert active[0]["fingerprint"] == compute_incident_fingerprint(
+        "daily_nav_job", "DAILY_NAV_JOB_FAILED", "global:2026-12-25", case_sensitive_scope=False
+    )
+
+    with sqlite3.connect(nav_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO nav_receipt_outbox
+            (receipt_key, payload_json, status, attempt_count, next_attempt_at, claimed_at, last_error, created_at, updated_at)
+            VALUES
+            ('nav:run-20261228-downstream-recover', ?, 'sent', 1, '2026-12-28T00:25:00Z', NULL, NULL, '2026-12-28T00:25:00Z', '2026-12-28T00:25:00Z')
+            """,
+            (
+                json.dumps({
+                    "date": "2026-12-25",
+                    "success": True,
+                    "status": "completed",
+                    "dry_run": False,
+                    "items": [{"account": "lx", "status": "written", "success": True}],
+                }),
+            ),
+        )
+
+    resp_ok = client.get("/incidents", params={"include_resolved": "true"})
+    assert resp_ok.status_code == 200
+    resolved = [i for i in resp_ok.json()["incidents"] if i["error_code"] == "DAILY_NAV_JOB_FAILED"]
+    assert len(resolved) == 1
+    assert resolved[0]["state"] == "resolved"
+    assert resolved[0]["fingerprint"] == active[0]["fingerprint"]
