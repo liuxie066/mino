@@ -17,7 +17,10 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from src import config
 from src.app.account_group_service import derive_account_sync_mode
-from src.app.business_calendar_service import BusinessCalendarService
+from src.app.business_calendar_service import (
+    BusinessCalendarService,
+    fork_operation_calendar,
+)
 from src.app.cash_flow_effect_store import CashFlowEffectStore, UNRESOLVED_STATES
 from src.app.cash_flow_fx_confirmation import evaluate_cash_flow_fx_confirmation
 from src.app.compensation_service import CompensationService
@@ -332,7 +335,8 @@ class SyncStatusService:
         now_utc = self.now_utc_factory()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=UTC)
-        expected_nav_date = self.calendar.default_nav_date(run_date=run_date)
+        op_calendar = fork_operation_calendar(self.calendar)
+        expected_nav_date = op_calendar.default_nav_date(run_date=run_date)
 
         backend = str(getattr(self.storage, "backend_name", "unknown"))
         schema_version, write_seq = self._schema_and_write_seq()

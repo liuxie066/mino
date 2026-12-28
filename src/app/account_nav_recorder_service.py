@@ -5,6 +5,10 @@ from datetime import date, datetime
 from typing import Any, Dict, Optional
 
 from src import config
+from src.app.business_calendar_service import (
+    CALENDAR_FAILURE_REASONS,
+    BusinessCalendarService,
+)
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import NavWriteContext
 from src.app.nav_payload import format_nav_payload
@@ -85,23 +89,106 @@ def _cash_flow_refusal_result(
     }
 
 
-def _nav_error_category(error: Any) -> tuple[str, Optional[str]]:
-    """Map internal text to a fixed diagnostic vocabulary; never return input text."""
+_UPSTREAM_NAV_ERROR_CATEGORIES = frozenset({
+    "option_calendar_unavailable",
+    "option_close_unavailable",
+    "option_market_session_not_closed",
+    "option_fx_stale",
+    "trading_calendar_unavailable",
+})
+
+
+def _earliest_calendar_reason(text: str) -> Optional[str]:
+    """Return the earliest fixed-vocabulary calendar reason code occurring in text."""
+    best_pos: Optional[int] = None
+    best_reason: Optional[str] = None
+    for reason in CALENDAR_FAILURE_REASONS:
+        pos = text.find(reason)
+        if pos != -1 and (best_pos is None or pos < best_pos):
+            best_pos = pos
+            best_reason = reason
+    return best_reason
+
+
+def _nav_error_info(error: Any) -> tuple[str, Optional[str], Optional[str]]:
+    """Map internal text to a fixed (category, market, reason) diagnostic tuple.
+
+    Never returns raw input text. When multiple markets fail in one message,
+    ``market`` and ``reason`` are extracted atomically from the same ``MARKET:reason`` pair.
+    """
     if isinstance(error, CashFlowDatasetRefusal):
-        return "cash_flow_dataset_blocked", None
+        return "cash_flow_dataset_blocked", None, None
+
+    import re
+
     text = str(error)
-    market = None
-    if "option market" in text or "option close" in text:
-        import re
-        match = re.search(r"(?:closed:|unavailable:|session:) (US|HK)(?: |$)", text)
-        market = match.group(1) if match else None
+    segments = [seg.strip() for seg in re.split(r"[;\r\n]+", text) if seg.strip()] or [text]
+
+    if "option market session has not closed" in text:
+        for segment in segments:
+            if "option market session has not closed" not in segment:
+                continue
+            match = re.search(r"closed:\s*(US|HK)(?: |$)", segment)
+            return "option_market_session_not_closed", (match.group(1) if match else None), None
+
+    if "option market calendar unavailable" in text:
+        for segment in segments:
+            if "option market calendar unavailable" not in segment:
+                continue
+            match = re.search(
+                r"option market calendar unavailable:\s*(US|HK)\b(?:\s+[^(\s]+)?(?:\s*\(([a-z0-9_]+)\))?",
+                segment,
+            )
+            market = match.group(1) if match else None
+            raw_reason = match.group(2) if match else None
+            reason = raw_reason if raw_reason in CALENDAR_FAILURE_REASONS else None
+            return "option_calendar_unavailable", market, reason
+
+    if "no recent option market session" in text:
+        for segment in segments:
+            if "no recent option market session" not in segment:
+                continue
+            match = re.search(r"session:\s*(US|HK)(?: |$)", segment)
+            return "option_calendar_unavailable", (match.group(1) if match else None), None
+
+    if "trading calendar unavailable" in text:
+        for segment in segments:
+            if "trading calendar unavailable" not in segment:
+                continue
+            is_option_context = (
+                "期权收盘价获取失败" in segment
+                or "option market" in segment
+                or "option close" in segment
+            )
+            category = (
+                "option_calendar_unavailable"
+                if is_option_context
+                else "trading_calendar_unavailable"
+            )
+            market = None
+            reason = None
+            for m_code, r_code in re.findall(r"\b(CN|HK|US):([a-z0-9_]+)\b", segment):
+                if r_code in CALENDAR_FAILURE_REASONS:
+                    market = m_code
+                    reason = r_code
+                    break
+            if reason is None:
+                reason = _earliest_calendar_reason(segment)
+            return category, market, reason
+
+    if "stale option FX" in text:
+        return "option_fx_stale", None, None
+
+    if "期权收盘价获取失败" in text or "option close" in text:
+        for segment in segments:
+            if "期权收盘价获取失败" not in segment and "option close" not in segment:
+                continue
+            match = re.search(r"(?:closed:|unavailable:|session:)\s*(US|HK)(?: |$)", segment)
+            market = match.group(1) if match else None
+            reason = _earliest_calendar_reason(segment)
+            return "option_close_unavailable", market, reason
+
     for marker, category in (
-        ("option market session has not closed", "option_market_session_not_closed"),
-        ("option market calendar unavailable", "option_calendar_unavailable"),
-        ("no recent option market session", "option_calendar_unavailable"),
-        ("stale option FX", "option_fx_stale"),
-        ("期权收盘价获取失败", "option_close_unavailable"),
-        ("option close", "option_close_unavailable"),
         ("missing snapshot price", "missing_snapshot_price"),
         ("holding snapshot price fields are required", "missing_snapshot_price"),
         ("unpriced", "missing_snapshot_price"),
@@ -109,27 +196,55 @@ def _nav_error_category(error: Any) -> tuple[str, Optional[str]]:
         ("holdings preflight", "holdings_preflight_failed"),
     ):
         if marker in text:
-            return category, market
-    return "unexpected_error", None
+            return category, None, None
+    return "unexpected_error", None, None
+
+
+def _nav_error_category(error: Any) -> tuple[str, Optional[str]]:
+    """Map internal text to a fixed diagnostic vocabulary; never return input text."""
+    category, market, _ = _nav_error_info(error)
+    return category, market
 
 
 def _nav_failure_detail(error: Exception, snapshot: Any) -> Dict[str, Any]:
-    final_category, final_market = _nav_error_category(error)
-    first_category, first_market = final_category, final_market
+    final_category, final_market, final_reason = _nav_error_info(error)
+    first_category, first_market, first_reason = final_category, final_market, final_reason
     normalized = snapshot.get("normalized_valuation") if isinstance(snapshot, dict) else None
     valuation = snapshot.get("valuation") if isinstance(snapshot, dict) else None
     for warning in getattr(valuation, "warnings", None) or []:
-        category, market = _nav_error_category(warning)
+        category, market, reason = _nav_error_info(warning)
         if category != "unexpected_error":
-            first_category, first_market = category, market
+            first_category, first_market, first_reason = category, market, reason
             break
-    return {
+    detail: Dict[str, Any] = {
         "exception_type": type(error).__name__,
         "first_error_category": first_category,
         "first_error_market": first_market,
         "missing_price_count": sum(1 for row in normalized.rows if not row.is_priced) if normalized is not None else None,
         "final_error_category": final_category,
     }
+    if first_reason is not None:
+        detail["first_error_reason"] = first_reason
+    return detail
+
+
+def _format_nav_failure_error(error: Exception, detail: Dict[str, Any]) -> str:
+    raw = str(error) or error.__class__.__name__
+    first_category = detail.get("first_error_category")
+    final_category = detail.get("final_error_category")
+    if (
+        final_category == "missing_snapshot_price"
+        and first_category in _UPSTREAM_NAV_ERROR_CATEGORIES
+    ):
+        parts = [str(first_category)]
+        if detail.get("first_error_market"):
+            parts.append(f"market={detail['first_error_market']}")
+        if detail.get("first_error_reason"):
+            parts.append(f"reason={detail['first_error_reason']}")
+        if detail.get("missing_price_count"):
+            parts.append(f"missing_prices={detail['missing_price_count']}")
+        return f"{' '.join(parts)}; downstream: {raw}"
+    return raw
 
 
 class AccountNavRecorderService:
@@ -293,6 +408,7 @@ class AccountNavRecorderService:
                     return failure
 
             stage = "valuation_replay"
+            active_calendar = calendar if calendar is not None else self.calendar
             if valuation_ref is not None:
                 if snapshot is not None:
                     raise ValueError("NAV valuation replay does not accept caller snapshot")
@@ -338,9 +454,10 @@ class AccountNavRecorderService:
             elif snapshot is None:
                 stage = "valuation_snapshot"
                 t_snapshot = _now_ms()
+                active_calendar = calendar if calendar is not None else self.calendar
                 snapshot_kwargs = {"price_timeout_seconds": price_timeout}
                 for key, value in {
-                    "calendar": calendar if calendar is not None else self.calendar,
+                    "calendar": active_calendar,
                     "option_close_now_utc": option_close_now_utc if option_close_now_utc is not None else self.option_close_now_utc,
                     "option_close_fetcher": option_close_fetcher if option_close_fetcher is not None else self.option_close_fetcher,
                 }.items():
@@ -359,8 +476,14 @@ class AccountNavRecorderService:
                     )
                 if self.account in config.get("futu.profiles", {}) and holdings_preflight_result is not None:
                     if not dry_run:
+                        if active_calendar is None:
+                            active_calendar = BusinessCalendarService.from_config()
+                            snapshot_kwargs["calendar"] = active_calendar
                         evidence = FutuSyncEvidenceStore().require_nav_capture(
-                            self.account, today, snapshot_kwargs["holdings"],
+                            self.account,
+                            today,
+                            snapshot_kwargs["holdings"],
+                            calendar=active_calendar,
                         )
                         snapshot_kwargs["valuation_fx"] = evidence["fx"]["rates"]
                         snapshot_kwargs["holdings_provenance"] = {
@@ -371,13 +494,19 @@ class AccountNavRecorderService:
                 snapshot = self.read_service.build_snapshot(**snapshot_kwargs)
                 snapshot_ms = _now_ms() - t_snapshot
             else:
+                active_calendar = calendar if calendar is not None else self.calendar
                 snapshot_ms = 0
             snapshot["run_id"] = resolved_run_id
             stage = "cash_flow_dataset"
+            dataset_kwargs: Dict[str, Any] = {
+                "account": self.account,
+                "nav_date": today,
+                "run_id": resolved_run_id,
+            }
+            if active_calendar is not None:
+                dataset_kwargs["calendar"] = active_calendar
             cash_flow_dataset = self.portfolio.build_cash_flow_dataset(
-                account=self.account,
-                nav_date=today,
-                run_id=resolved_run_id,
+                **dataset_kwargs,
             )
             if loaded_evidence is not None:
                 artifact = loaded_evidence["artifact"]
@@ -624,11 +753,12 @@ class AccountNavRecorderService:
                     )
             return failure
         except Exception as e:
+            detail = _nav_failure_detail(e, snapshot)
             failure = {
                 "stage": stage,
-                "failure": _nav_failure_detail(e, snapshot),
+                "failure": detail,
                 "success": False,
-                "error": str(e),
+                "error": _format_nav_failure_error(e, detail),
                 **({"valuation_ref": captured_evidence["valuation_ref"]} if captured_evidence else {}),
                 "account": self.account,
                 "date": today.isoformat(),

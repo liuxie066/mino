@@ -76,3 +76,118 @@ def test_default_daily_runner_transmits_option_injections_to_fetcher(market, cur
     elif mode == 'missing':
         assert result['failure']['first_error_category'] == 'option_close_unavailable'
     assert result['stage'] == 'cash_flow_dataset'
+
+
+def test_option_calendar_rate_limit_surfaces_upstream_root_cause_over_missing_snapshot_price(monkeypatch):
+    import sys
+
+    from src.app.business_calendar_service import BusinessCalendarService
+    from src.app.portfolio_read_service import PortfolioReadService
+    from src.app.valuation_service import ValuationService
+    from src.models import AssetType, Holding
+    from src.portfolio import PortfolioManager
+
+    class RateLimitedContext:
+        def request_trading_days(self, *, market, start, end):
+            if market == 'CN':
+                return (0, [{'time': '2026-12-25', 'trade_date_type': 'WHOLE'}])
+            return (-1, '频率太高，请求失败，每30秒最多30次 token=supersecret 10.2.3.4')
+
+        def close(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, 'futu', SimpleNamespace(
+        OpenQuoteContext=lambda **_kwargs: RateLimitedContext(),
+        TradeDateMarket=SimpleNamespace(CN='CN', HK='HK', US='US'),
+        RET_OK=0,
+    ))
+
+    holding = Holding(
+        account='sy', broker='富途', asset_id='HK.CNC270128P20000',
+        asset_name='CNC Put', currency='HKD', quantity=-1,
+        asset_type=AssetType.OPTION, contract_multiplier=1000,
+    )
+    storage = SimpleNamespace(get_holdings=lambda **kw: [holding], get_total_shares=lambda account: 1)
+    prices = SimpleNamespace(
+        fx_service=SimpleNamespace(
+            fetch_exchange_rates_with_evidence=lambda: ({'HKDCNY': 0.92}, {'is_stale': False})
+        )
+    )
+    portfolio = PortfolioManager.__new__(PortfolioManager)
+    portfolio.price_fetcher = prices
+    portfolio.reporting_service = None
+    portfolio.valuation_service = ValuationService(portfolio, storage, prices)
+    portfolio.valuation_service.fetch_price_snapshot = lambda **kw: ({}, [])
+    portfolio.build_cash_flow_dataset = lambda **kw: SimpleNamespace(
+        financial_fingerprint='a' * 64,
+        effect_store_revision='rev-1',
+    )
+
+    class DatedReadService(PortfolioReadService):
+        def build_snapshot(self, **kwargs):
+            return super().build_snapshot(option_nav_date=date(2026, 12, 25), **kwargs)
+
+    recorder = AccountNavRecorderService(
+        account='sy',
+        storage=storage,
+        portfolio=portfolio,
+        read_service=DatedReadService(account='sy', storage=storage, portfolio=portfolio, reporting_service=None),
+        calendar=BusinessCalendarService.from_config(),
+        option_close_now_utc=datetime(2026, 12, 28, 0, 15, tzinfo=UTC),
+    )
+    result = recorder.record(nav_date='2026-12-25', dry_run=True)
+
+    assert result['success'] is False
+    assert result['stage'] == 'snapshot_authority'
+    assert result['failure']['first_error_category'] == 'option_calendar_unavailable'
+    assert result['failure']['first_error_market'] == 'HK'
+    assert result['failure']['first_error_reason'] == 'opend_rate_limited'
+    assert result['failure']['final_error_category'] == 'missing_snapshot_price'
+    assert result['failure']['missing_price_count'] == 1
+    assert result['error'].startswith('option_calendar_unavailable market=HK reason=opend_rate_limited missing_prices=1; downstream:')
+    assert 'supersecret' not in result['error']
+    assert '10.2.3.4' not in result['error']
+
+
+def test_nav_error_info_pairs_market_and_reason_and_distinguishes_general_calendar():
+    from src.app.account_nav_recorder_service import _nav_error_info, _nav_failure_detail
+
+    # Multi-market failure: CN is rate-limited, HK is connection-failed -> must NOT mismatch CN + opend_connection_failed
+    general_err = RuntimeError(
+        'trading calendar unavailable for 2026-12-25 (CN:opend_rate_limited, HK:opend_connection_failed)'
+    )
+    assert _nav_error_info(general_err) == (
+        'trading_calendar_unavailable',
+        'CN',
+        'opend_rate_limited',
+    )
+    detail = _nav_failure_detail(general_err, None)
+    assert detail['first_error_category'] == 'trading_calendar_unavailable'
+    assert detail['final_error_category'] == 'trading_calendar_unavailable'
+    assert detail['first_error_market'] == 'CN'
+    assert detail['first_error_reason'] == 'opend_rate_limited'
+
+    # Option context retains option_calendar_unavailable with exact paired (market, reason)
+    option_warn = (
+        '期权收盘价获取失败: trading calendar unavailable for 2026-12-25 '
+        '(HK:opend_rate_limited, US:opend_connection_failed)'
+    )
+    assert _nav_error_info(option_warn) == (
+        'option_calendar_unavailable',
+        'HK',
+        'opend_rate_limited',
+    )
+    assert _nav_error_info('option market calendar unavailable: HK 2026-12-25 (opend_rate_limited)') == (
+        'option_calendar_unavailable',
+        'HK',
+        'opend_rate_limited',
+    )
+    # Multi-segment combined error must NOT pair US's reason onto HK's segment
+    assert _nav_error_info(
+        'option market calendar unavailable: HK 2026-12-25; '
+        'option market calendar unavailable: US 2026-12-24 (opend_rate_limited)'
+    ) == (
+        'option_calendar_unavailable',
+        'HK',
+        None,
+    )

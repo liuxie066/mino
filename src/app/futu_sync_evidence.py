@@ -140,7 +140,14 @@ class FutuSyncEvidenceStore:
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def require_nav_capture(self, account: str, nav_date: date, holdings) -> dict[str, Any]:
+    def require_nav_capture(
+        self,
+        account: str,
+        nav_date: date,
+        holdings,
+        *,
+        calendar: Any = None,
+    ) -> dict[str, Any]:
         from .business_calendar_service import BusinessCalendarService
 
         latest = self.latest(account)
@@ -164,8 +171,10 @@ class FutuSyncEvidenceStore:
             or local_start.date() != current_date
             # 09:00 Beijing is before the next regular HK/CN/US open.
             or not time(8, 10) <= local_start.time() <= local.time() < time(9)
-            or BusinessCalendarService.from_config().default_nav_date(run_date=current_date) != nav_date
         ):
+            raise ValueError("Futu capture is outside the early NAV window; use archived valuation evidence")
+        active_calendar = calendar if calendar is not None else BusinessCalendarService.from_config()
+        if active_calendar.default_nav_date(run_date=current_date) != nav_date:
             raise ValueError("Futu capture is outside the early NAV window; use archived valuation evidence")
         if (
             cash_write.get("status") != "verified"
