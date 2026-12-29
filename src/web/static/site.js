@@ -305,7 +305,7 @@ document.addEventListener('DOMContentLoaded', function onReady() {
       return 'system';
     }
 
-    function applyThemePref(pref) {
+    function applyThemePref(pref, notify) {
       if (pref === 'light' || pref === 'dark') {
         document.documentElement.dataset.theme = pref;
         try {
@@ -322,15 +322,18 @@ document.addEventListener('DOMContentLoaded', function onReady() {
         }
       }
       syncThemeBtn();
+      if (notify) {
+        var msg = pref === 'dark' ? '已切换深色' : pref === 'light' ? '已切换浅色' : '已跟随系统';
+        window.dispatchEvent(new CustomEvent('mino-theme-toast', { detail: { message: msg } }));
+      }
     }
 
     function syncThemeBtn() {
       var dark = getActiveTheme() === 'dark';
       var pref = getThemePref();
-      var isPc = Boolean(pcMedia && pcMedia.matches);
       var metaTheme = document.getElementById('meta-theme-color');
       if (metaTheme) {
-        metaTheme.setAttribute('content', isPc ? (dark ? '#090E17' : '#F2F5FA') : (dark ? '#0B1018' : '#F7F8FA'));
+        metaTheme.setAttribute('content', dark ? '#090E17' : '#F2F5FA');
       }
       settingsThemeBtns.forEach(function syncSettingsTheme(btn) {
         var on = btn.dataset.themePref === pref;
@@ -363,13 +366,13 @@ document.addEventListener('DOMContentLoaded', function onReady() {
 
     settingsThemeBtns.forEach(function bindSettingsTheme(btn) {
       btn.addEventListener('click', function onSelectThemePref() {
-        applyThemePref(btn.dataset.themePref || 'system');
+        applyThemePref(btn.dataset.themePref || 'system', true);
       });
     });
 
     if (themeBtn) {
       themeBtn.addEventListener('click', function onToggleTheme() {
-        applyThemePref(getActiveTheme() === 'dark' ? 'light' : 'dark');
+        applyThemePref(getActiveTheme() === 'dark' ? 'light' : 'dark', true);
       });
       syncThemeBtn();
       new MutationObserver(syncThemeBtn).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
@@ -611,7 +614,7 @@ document.addEventListener('DOMContentLoaded', function () {
   const NBSP = '\u00A0';
 
   const VIEWS = [
-    ['overview', '总览', '组合总览', '#overview'],
+    ['overview', '总览', '总览', '#overview'],
     ['holdings', '持仓', '持仓', '#holdings'],
     ['cash', '现金流', '现金流', '#cashflows'],
   ];
@@ -993,13 +996,17 @@ document.addEventListener('DOMContentLoaded', function () {
     const host = $('mino-toast-host');
     if (host) host.replaceChildren();
   }
-  function showToast(message, kind = 'info', durationMs = 2600, ownerAccount = state.account) {
+  function showToast(message, kind = 'info', durationMs = 2600, ownerAccount = state.account, group = '') {
     const host = $('mino-toast-host');
     if (!host || !message) return;
     if (ownerAccount && ownerAccount !== state.account) return;
+    if (group) {
+      host.querySelectorAll('[data-toast-group="' + group + '"]').forEach(el => el.remove());
+    }
     while (host.children.length >= 3) host.firstElementChild.remove();
     const toast = node('div', message, 'mino-toast' + (kind === 'warn' ? ' is-warn' : ''));
     if (ownerAccount) toast.dataset.account = ownerAccount;
+    if (group) toast.dataset.toastGroup = group;
     host.append(toast);
     requestAnimationFrame(() => toast.classList.add('is-visible'));
     window.setTimeout(() => {
@@ -1007,6 +1014,10 @@ document.addEventListener('DOMContentLoaded', function () {
       window.setTimeout(() => toast.remove(), 220);
     }, durationMs);
   }
+  window.addEventListener('mino-theme-toast', e => {
+    const msg = e && e.detail && e.detail.message;
+    if (msg) showToast(msg, 'info', 2200, '', 'theme');
+  });
 
   /* P2-9: Equal-Height Independent-Class Skeletons (zero stale business DOM, zero fake .kpi / .chart-hit / <tr>) */
   function renderOverviewSkeletons() {
@@ -1772,6 +1783,7 @@ document.addEventListener('DOMContentLoaded', function () {
       '#cash-table tbody .cf-fb-check:not([disabled])',
       '#cash-table tbody .row-act.is-primary:not([disabled])',
       '#cash-hidden-tasks-btn:not([disabled])',
+      '#cash-nav-blocker[data-single-effect-id]:not([hidden]) #cash-blocker-focus:not([disabled])',
     ];
     for (const sel of candidates) {
       const btns = document.querySelectorAll(sel);
@@ -1785,7 +1797,7 @@ document.addEventListener('DOMContentLoaded', function () {
   function focusCashBlockerTarget() {
     const btn = findCashBlockerTarget();
     if (!btn) return false;
-    const container = btn.closest('.cash-pending-bar, .cf-fb-mini, tr, .cash-stat') || btn;
+    const container = btn.closest('.cash-pending-bar, .alert-bar, .cf-fb-mini, tr, .cash-stat') || btn;
     container.scrollIntoView({ behavior: (isPcViewport() && prefersReducedMotion()) ? 'auto' : 'smooth', block: 'nearest' });
     btn.focus({ preventScroll: true });
     return true;
@@ -1799,16 +1811,34 @@ document.addEventListener('DOMContentLoaded', function () {
       focusBtn.hidden = true;
       return;
     }
+    if (bar.dataset.singleEffectId) {
+      focusBtn.hidden = false;
+      return;
+    }
     focusBtn.hidden = !findCashBlockerTarget();
+  }
+
+  function activateCashBlockerAction() {
+    const bar = $('cash-nav-blocker');
+    const singleId = bar && bar.dataset.singleEffectId;
+    if (singleId) {
+      const pendingList = (state.cashData && state.cashData.pending_effects) || [];
+      const eff = pendingList.find(e => String(e.effect_id) === singleId && e.can_confirm_effect);
+      if (eff) {
+        openEffect(eff, $('cash-blocker-focus'));
+        return;
+      }
+    }
+    focusCashBlockerTarget();
   }
 
   $('cash-blocker-focus').addEventListener('keydown', e => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     e.preventDefault();
-    focusCashBlockerTarget();
+    activateCashBlockerAction();
   });
   $('cash-blocker-focus').addEventListener('click', () => {
-    focusCashBlockerTarget();
+    activateCashBlockerAction();
   });
 
   /* Account menu & popovers keyboard/click-outside */
@@ -1951,6 +1981,19 @@ document.addEventListener('DOMContentLoaded', function () {
       pop.focus({ preventScroll: true });
     }
   }
+  function hasFutuRefreshTimeout(refresh) {
+    if (!refresh) return false;
+    const le = refresh.latest_error || {};
+    const raw = [
+      refresh.error_code, refresh.code, refresh.error, refresh.message, refresh.reason,
+      le.reason_summary, le.error_code, le.code, le.error, le.message,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase();
+    return raw.includes('timeout') || raw.includes('timed_out') || raw.includes('timed out') || raw.includes('超时');
+  }
+
   function openQualityPopover(trigger) {
     const pop = $('quality-popover');
     const willOpen = pop.hidden;
@@ -1967,30 +2010,73 @@ document.addEventListener('DOMContentLoaded', function () {
     const q = state.quality || {};
     const status = q.overall_status || 'unavailable';
     if (status !== 'trusted') head.append(icon('alert', { size: 16 }));
-    head.append(node('span', '数据状态与质量'));
+    head.append(node('span', '数据质量'));
     pop.append(head);
 
     const ctx = (state.overview && state.overview.snapshot_context) || {};
-    const syncBj = formatBjTime((state.overview && state.overview.sync_status || {}).online_sync_at_bj) || '暂无同步记录';
+    const nav = (state.overview && state.overview.latest_nav) || {};
+    const syncStatus = (state.overview && state.overview.sync_status) || {};
+    const refresh = syncStatus.futu_refresh || {};
+    const hasSavedSync = Boolean(syncStatus.online_sync_at_bj);
+    const syncBj = formatBjTime(syncStatus.online_sync_at_bj) || '暂无同步记录';
     const valBj = formatBjTime(ctx.valuation_as_of_bj) || '—';
     const finalityText = ctx.finality_status === 'final' ? '已定稿' : ctx.nav_date ? '待核实' : '—';
+    const blockers = state.navBlockers || (state.overview && state.overview.nav_blockers) || null;
+    const totalBlockers = Number((blockers && blockers.total_blocker_count) || 0);
+    const effCount = Number((blockers && blockers.pending_effect_count) || 0);
+    const fxCount = Number((blockers && blockers.pending_fx_count) || 0);
+    const fxGapCount = Number((blockers && blockers.fx_gap_count) || 0);
+    const navPaused = Boolean(blockers && blockers.nav_paused && totalBlockers > 0);
     const nonTrusted = (q.datasets || []).filter(d => d.status !== 'trusted');
+    const hasFutuRefreshErr = refresh.status === 'error';
+    const futuErrLabel = hasFutuRefreshTimeout(refresh) ? '刷新超时' : '刷新未完成';
     const list = node('div', undefined, 'kv-list');
     const addKv = (label, val, warn = false) => {
       const row = node('div', undefined, 'kv-row');
       row.append(node('span', label, 'kv-label'), node('span', val, 'kv-value' + (warn ? ' is-warn' : '')));
       list.append(row);
     };
-    addKv('净值日期', ctx.nav_date ? ctx.nav_date + ' · ' + finalityText : '—');
+    addKv('净值', ctx.nav_date ? ctx.nav_date + ' · ' + finalityText : '—');
     addKv('估值时间', valBj);
-    addKv('富途同步', syncBj);
+    if (hasFutuRefreshErr) {
+      addKv('富途同步', futuErrLabel + ' · 系统将自动重试', true);
+      if (hasSavedSync) addKv('最近同步', syncBj);
+    } else {
+      addKv('富途同步', syncBj);
+    }
+    if (!blockers) {
+      addKv('现金流', '状态待核实', true);
+    } else if (navPaused) {
+      let cashStatusText = '';
+      if (fxCount === 0 && fxGapCount === 0 && effCount > 0) {
+        cashStatusText = effCount + '笔待核实 · 写入暂停';
+      } else if (state.cashData) {
+        const pendingMeta = computeAccountPendingSummary(state.cashData, blockers);
+        if (!pendingMeta.overlapUncertain && !pendingMeta.effectsUnavailable && !pendingMeta.hasRefreshStale && pendingMeta.totalAccountPending > 0 && fxGapCount === 0) {
+          cashStatusText = pendingMeta.totalAccountPending + '笔待核实 · 写入暂停';
+        } else {
+          cashStatusText = totalBlockers + '项待核实 · 写入暂停';
+        }
+      } else {
+        cashStatusText = totalBlockers + '项待核实 · 写入暂停';
+      }
+      addKv('现金流', cashStatusText, true);
+    } else if (blockers.effects_available === false) {
+      addKv('现金流', '状态待核实', true);
+    } else {
+      addKv('现金流', '无待核实 · 写入正常');
+    }
+    const pendingVal = nav.pending_asset_value;
+    if (pendingVal != null && decimalSign(pendingVal) !== 0) {
+      addKv('在途', fmtCny(pendingVal, false) + ' · 不计入可用现金');
+    }
     addKv('当前状态', QUALITY_LABELS[status] || '待核实', status !== 'trusted');
-    addKv('检查时间', formatBjTime(q.observed_at_bj) || '—');
-    if (nonTrusted.length) {
-      for (const d of nonTrusted.slice(0, 6)) {
+    const extraNonTrusted = nonTrusted.filter(d => !(hasFutuRefreshErr && d.dataset_id === 'pm.futu_sync'));
+    if (extraNonTrusted.length) {
+      for (const d of extraNonTrusted.slice(0, 6)) {
         addKv(DATASET_LABELS[d.dataset_id] || '数据检查', QUALITY_LABELS[d.status] || '待核实', true);
       }
-    } else if ((q.datasets || []).length) {
+    } else if (!hasFutuRefreshErr && (q.datasets || []).length) {
       addKv('检查明细', '全部 ' + q.datasets.length + NBSP + '项检查正常');
     }
     pop.append(list);
@@ -2000,10 +2086,8 @@ document.addEventListener('DOMContentLoaded', function () {
     $('snapshot-time').setAttribute('aria-expanded', String(trigger === $('snapshot-time')));
     $('quality-btn').setAttribute('aria-expanded', String(trigger === $('quality-btn')));
     $('quality-banner-detail').setAttribute('aria-expanded', String(trigger === $('quality-banner-detail')));
-    if (isPcViewport()) {
-      pop.setAttribute('tabindex', '-1');
-      pop.focus({ preventScroll: true });
-    }
+    pop.setAttribute('tabindex', '-1');
+    pop.focus({ preventScroll: true });
   }
   $('snapshot-time').addEventListener('click', () => openQualityPopover($('snapshot-time')));
   $('quality-btn').addEventListener('click', () => openQualityPopover($('quality-btn')));
@@ -2075,7 +2159,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (state.view === 'cash') {
       // Cash Flows: place global quality indicator on header left, keeping delete-reconcile banner prominent
       banner.hidden = true;
-      $('quality-btn-text').textContent = '全局质量提示';
+      $('quality-btn-text').textContent = '质量提示';
       inlineBtn.hidden = false;
       if (sep) sep.hidden = !isPcViewport();
     } else {
@@ -2084,6 +2168,48 @@ document.addEventListener('DOMContentLoaded', function () {
       $('quality-banner-text').textContent = summaryText;
       banner.hidden = false;
     }
+  }
+
+  function brokerShortName(broker) {
+    const raw = String(broker || '').trim();
+    if (raw === '富途证券' || raw === '富途') return '富途';
+    return raw;
+  }
+
+  function isEffectPreviewBlocked(e) {
+    return Boolean(e && (e.outcome_detail === 'preview_blocked' || (e.state === 'blocked' && e.outcome_kind === 'failed')));
+  }
+
+  function formatPendingShortTitle(e) {
+    const dir = e.flow_type === 'DEPOSIT' ? '入金' : e.flow_type === 'WITHDRAW' ? '出金' : '现金流';
+    const bShort = brokerShortName(e.broker || '');
+    const core = bShort ? (bShort + dir) : ('外部' + dir);
+    if (e.deleted) {
+      return isEffectPreviewBlocked(e)
+        ? ('删除核对 · 预览受阻 · 需重新核对 · ' + core)
+        : ('删除核对 · ' + core + '待核实');
+    }
+    if (isEffectPreviewBlocked(e)) {
+      return '预览受阻 · 需重新核对 · ' + core;
+    }
+    return core + '待核实';
+  }
+
+  function getSinglePlanBEffect(blockers) {
+    if (!blockers || blockers.effects_available === false) return null;
+    if (state.cashData && state.cashData.effects_available === false) return null;
+    const total = Number(blockers.total_blocker_count || 0);
+    const paused = Boolean(blockers.nav_paused && total > 0);
+    const effCount = Number(blockers.pending_effect_count || 0);
+    const fxCount = Number(blockers.pending_fx_count || 0);
+    const fxGapCount = Number(blockers.fx_gap_count || 0);
+    if (!paused || total !== 1 || effCount !== 1 || fxCount > 0 || fxGapCount > 0) return null;
+    const pendingList = (state.cashData && state.cashData.pending_effects) || [];
+    if (pendingList.length !== 1) return null;
+    const singleEff = pendingList[0];
+    if (!singleEff || singleEff.deleted || !singleEff.can_confirm_effect) return null;
+    if (cashNotes.has(noteKey(state.account, singleEff.record_id))) return null;
+    return singleEff;
   }
 
   function navBlockerStatusText(blockers) {
@@ -2095,10 +2221,15 @@ document.addEventListener('DOMContentLoaded', function () {
       const notes = [];
       if (fxGapCount > 0) notes.push('汇率证据待核验');
       if (blockers.effects_available === false) notes.push('现金影响待核实');
-      return '净值写入已暂停' + (notes.length ? (' · ' + notes.join('、')) : '');
+      return '正式净值写入暂停' + (notes.length ? (' · ' + notes.join('、')) : '');
     }
     if (blockers.effects_available === false) return '净值写入状态待核实';
-    return '未发现净值阻断';
+    return '';
+  }
+
+  function setAlertButtonLabel(btn, labelText) {
+    if (!btn) return;
+    btn.replaceChildren(document.createTextNode(labelText), icon('chevron-right'));
   }
 
   function renderNavBlockers(blockers) {
@@ -2109,19 +2240,65 @@ document.addEventListener('DOMContentLoaded', function () {
     const fxGapCount = Number((blockers && blockers.fx_gap_count) || 0);
     const effCount = Number((blockers && blockers.pending_effect_count) || 0);
     const parts = [];
-    if (effCount > 0) parts.push(effCount + NBSP + '笔待确认现金影响');
+    if (effCount > 0) parts.push(effCount + NBSP + '笔外部现金流待核实');
     if (fxCount > 0) parts.push(fxCount + NBSP + '笔待补汇率');
     if (fxGapCount > 0) parts.push(fxGapCount + NBSP + '笔汇率证据待核验');
-    const detail = parts.length ? ' · 含 ' + parts.join('、') : '';
-    const msg = paused
-      ? ('当前账户有 ' + total + NBSP + '项待处理阻断' + detail + '，后续正式净值写入已暂停')
-      : unknownState
-        ? '当前账户现金影响状态暂不可用，净值写入状态待核实'
-        : '';
-    $('overview-nav-blocker-text').textContent = msg;
+    let overviewMsg = '';
+    if (paused) {
+      if (effCount > 0 && fxCount === 0 && fxGapCount === 0) {
+        overviewMsg = effCount + NBSP + '笔外部现金流待核实，正式净值写入暂停';
+      } else {
+        overviewMsg = total + NBSP + '项待核实' + (parts.length ? ' · ' + parts.join('、') : '') + '，正式净值写入暂停';
+      }
+    } else if (unknownState) {
+      overviewMsg = '现金影响状态暂不可用，净值写入状态待核实';
+    }
+    $('overview-nav-blocker-text').textContent = overviewMsg;
     $('overview-nav-blocker').hidden = !(paused || unknownState);
-    $('cash-nav-blocker-text').textContent = msg;
-    $('cash-nav-blocker').hidden = !(paused || unknownState);
+
+    const cashBar = $('cash-nav-blocker');
+    const cashSub = $('cash-nav-blocker-sub');
+    const cashBtn = $('cash-blocker-focus');
+    const singlePlanB = getSinglePlanBEffect(blockers);
+    if (singlePlanB) {
+      const keepBlockerSub = isEffectPreviewBlocked(singlePlanB)
+        || Boolean(singlePlanB.requires_futu_voucher)
+        || (Array.isArray(singlePlanB.futu_anomaly_reasons) && singlePlanB.futu_anomaly_reasons.length > 0);
+      $('cash-nav-blocker-text').textContent = formatPendingShortTitle(singlePlanB);
+      if (cashSub) {
+        cashSub.textContent = keepBlockerSub ? '正式净值写入暂停' : '';
+        cashSub.hidden = !keepBlockerSub;
+      }
+      cashBar.dataset.singleEffectId = String(singlePlanB.effect_id);
+      setAlertButtonLabel(cashBtn, '确认影响');
+      cashBar.hidden = false;
+    } else {
+      delete cashBar.dataset.singleEffectId;
+      if (paused) {
+        const cashTitle = (effCount > 0 && fxCount === 0 && fxGapCount === 0)
+          ? (effCount + NBSP + '笔外部现金流待核实')
+          : (total + NBSP + '项待核实' + (parts.length ? ' · ' + parts.join('、') : ''));
+        $('cash-nav-blocker-text').textContent = cashTitle;
+        if (cashSub) {
+          cashSub.textContent = '正式净值写入暂停';
+          cashSub.hidden = false;
+        }
+      } else if (unknownState) {
+        $('cash-nav-blocker-text').textContent = '现金影响状态暂不可用';
+        if (cashSub) {
+          cashSub.textContent = '净值写入状态待核实';
+          cashSub.hidden = false;
+        }
+      } else {
+        $('cash-nav-blocker-text').textContent = '';
+        if (cashSub) {
+          cashSub.textContent = '';
+          cashSub.hidden = true;
+        }
+      }
+      setAlertButtonLabel(cashBtn, '查看待办');
+      cashBar.hidden = !(paused || unknownState);
+    }
     syncCashBlockerAction();
   }
 
@@ -2209,7 +2386,7 @@ document.addEventListener('DOMContentLoaded', function () {
       message = '富途成交监听暂不可用，系统将自动重试。';
       showSettingsLink = true;
     } else if (refresh.status === 'error') {
-      message = '富途最近刷新未完成，系统将自动重试。';
+      message = hasFutuRefreshTimeout(refresh) ? '刷新超时' : '刷新未完成';
       showSettingsLink = true;
     } else if (active && compareVersion && listener.change_version && listener.change_version !== listenerVersion) {
       message = '数据已更新，请手动刷新页面查看。';
@@ -2231,7 +2408,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const nav = data.latest_nav || {}, reasons = data.metric_null_reasons || {}, acct = data.account || {};
     const dailyPctVal = nav.daily_nav_change != null ? fmtSignedPercent(nav.daily_nav_change, true, 2) : null;
     const dailyPctText = dailyPctVal !== null
-      ? '单位净值日涨跌幅 ' + dailyPctVal
+      ? '净值日变动 ' + dailyPctVal
       : ((reasons.daily_nav_change || reasons.pnl || {}).label || '暂无可靠数据');
     const pendingVal = nav.pending_asset_value;
     const hasPendingAsset = pendingVal != null && decimalSign(pendingVal) !== 0;
@@ -2243,33 +2420,37 @@ document.addEventListener('DOMContentLoaded', function () {
     const cumVal = fmtSignedPercent(nav.cumulative_nav_change, true, 2);
     const cumAppVal = nav.cumulative_appreciation != null ? fmtCny(nav.cumulative_appreciation, true) : null;
     const cagrVal = nav.cagr_pct != null ? fmtSignedPercent(nav.cagr_pct, false, 2) : '—';
+    const rawCagrReason = (reasons.cagr_pct || {}).label || '';
+    const cagrNullSub = (reasons.cagr_pct && reasons.cagr_pct.code === 'INSUFFICIENT_HISTORY') || /未满.*年|不足.*年/.test(rawCagrReason)
+      ? '不足整年'
+      : (rawCagrReason || '暂无可靠数据');
     const specs = [
-      { label: '总资产', hero: true, raw: nav.total_value, val: fmtCny(nav.total_value, false), cls: '', sub: '按最新快照估值' },
+      { label: '总资产', hero: true, raw: nav.total_value, val: fmtCny(nav.total_value, false), cls: '', sub: '最新快照 · 人民币' },
       { label: '单位净值', val: fmtDecimal(nav.nav, 6), cls: '', sub: nav.shares != null ? '份额 ' + fmtDecimal(nav.shares, 2) : '—' },
-      { label: '当日盈亏', isPnl: true, val: pnlVal, cls: signClassForText(pnlVal), sub: dailyPctText, subPrefix: dailyPctVal !== null ? '单位净值日涨跌幅 ' : '', subVal: dailyPctVal },
+      { label: '当日盈亏', isPnl: true, val: pnlVal, cls: signClassForText(pnlVal), sub: dailyPctText, subPrefix: dailyPctVal !== null ? '净值日变动 ' : '', subVal: dailyPctVal },
       {
         label: '现金占比',
         val: fmtPercentDecimal(nav.cash_weight, true, 2),
         cls: '',
         sub: '现金及货基 ' + fmtCny(nav.cash_value, false),
-        sub2: hasPendingAsset ? '另有在途 ' + fmtCny(pendingVal, false) + ' · 不计入现金' : '',
+        sub2: hasPendingAsset ? '在途 ' + fmtCny(pendingVal, false) + ' · 不计入可用现金' : '',
       },
       {
         label: '本月收益率',
         isPnl: true,
         val: mtdVal,
         cls: signClassForText(mtdVal),
-        sub: nav.mtd_nav_change == null ? ((reasons.mtd_nav_change || {}).label || '暂无可靠数据') : ('本月盈亏 ' + mtdPnlVal),
-        subPrefix: nav.mtd_nav_change != null ? '本月盈亏 ' : '',
+        sub: nav.mtd_nav_change == null ? ((reasons.mtd_nav_change || {}).label || '暂无可靠数据') : ('盈亏 ' + mtdPnlVal),
+        subPrefix: nav.mtd_nav_change != null ? '盈亏 ' : '',
         subVal: nav.mtd_nav_change != null ? mtdPnlVal : null,
       },
       {
-        label: '今年以来收益率',
+        label: '今年收益率',
         isPnl: true,
         val: ytdVal,
         cls: signClassForText(ytdVal),
-        sub: nav.ytd_nav_change == null ? ((reasons.ytd_nav_change || {}).label || '暂无可靠数据') : ('今年以来盈亏 ' + ytdPnlVal),
-        subPrefix: nav.ytd_nav_change != null ? '今年以来盈亏 ' : '',
+        sub: nav.ytd_nav_change == null ? ((reasons.ytd_nav_change || {}).label || '暂无可靠数据') : ('盈亏 ' + ytdPnlVal),
+        subPrefix: nav.ytd_nav_change != null ? '盈亏 ' : '',
         subVal: nav.ytd_nav_change != null ? ytdPnlVal : null,
       },
       {
@@ -2277,11 +2458,11 @@ document.addEventListener('DOMContentLoaded', function () {
         isPnl: true,
         val: cumVal,
         cls: signClassForText(cumVal),
-        sub: nav.cumulative_nav_change == null ? ((reasons.cumulative_nav_change || {}).label || '暂无可靠数据') : (cumAppVal !== null ? '累计增值 ' + cumAppVal : ((reasons.cumulative_appreciation || {}).label || '暂无可靠数据')),
-        subPrefix: nav.cumulative_nav_change != null && cumAppVal !== null ? '累计增值 ' : '',
+        sub: nav.cumulative_nav_change == null ? ((reasons.cumulative_nav_change || {}).label || '暂无可靠数据') : (cumAppVal !== null ? '增值 ' + cumAppVal : ((reasons.cumulative_appreciation || {}).label || '暂无可靠数据')),
+        subPrefix: nav.cumulative_nav_change != null && cumAppVal !== null ? '增值 ' : '',
         subVal: nav.cumulative_nav_change != null && cumAppVal !== null ? cumAppVal : null,
       },
-      { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? ((reasons.cagr_pct || {}).label || '暂无可靠数据') : (acct.start_year ? acct.start_year + NBSP + '年起' : '按历史净值起算') },
+      { label: 'CAGR', isPnl: true, noTranslate: true, val: cagrVal, cls: signClassForText(cagrVal), sub: nav.cagr_pct == null ? cagrNullSub : (acct.start_year ? acct.start_year + NBSP + '年起' : '按历史净值起算') },
     ];
     const pc = isPcViewport();
     $('kpi-grid').removeAttribute('aria-busy');
@@ -2355,7 +2536,7 @@ document.addEventListener('DOMContentLoaded', function () {
     scroll.append(tbl);
     host.append(scroll);
     if (pendingRow) {
-      foot.textContent = '富途在途资产 ' + fmtCny(pendingRow.market_value_cny, false) + ' 占总资产 ' + fmtPercentDecimal(pendingRow.weight) + '，计入总资产但不计入可用现金';
+      foot.textContent = '在途资产计入总资产，不计入可用现金';
       foot.hidden = false;
     }
   }
@@ -2371,7 +2552,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const scroll = node('div', undefined, 'table-scroll');
     const tbl = node('table', undefined, 'alloc-table');
     const thead = node('thead'), hr = node('tr');
-    [['持仓名称', ''], ['占比', 'num'], ['市值 · 人民币', 'num']].forEach(([text, cls]) => hr.append(node('th', text, cls)));
+    [['持仓', ''], ['占比', 'num'], ['市值 · 人民币', 'num']].forEach(([text, cls]) => hr.append(node('th', text, cls)));
     thead.append(hr);
     tbl.append(thead);
     const tbody = node('tbody');
@@ -2612,6 +2793,16 @@ document.addEventListener('DOMContentLoaded', function () {
     }));
   }
 
+  function chartPointGapKind(p) {
+    if (!p) return 'continuous';
+    const histRow = (state.history || []).find(h => h.date === p.date);
+    const gapMeta = p.gap_meta || (histRow && histRow.gap_meta) || null;
+    if (p.is_anomalous_gap || (gapMeta && gapMeta.is_anomalous_gap)) return 'unverified_gap';
+    if (gapMeta && gapMeta.gap_type === 'holiday_bridge') return 'holiday_bridge';
+    if (gapMeta && gapMeta.gap_type === 'weekend_bridge') return 'weekend_bridge';
+    return 'continuous';
+  }
+
   function paintChartReadout(r) {
     const out = $('chart-readout');
     out.replaceChildren();
@@ -2620,34 +2811,36 @@ document.addEventListener('DOMContentLoaded', function () {
     const retCls = retText.startsWith('+') ? 'chart-readout-pos' : retText.startsWith('-') ? 'chart-readout-neg' : undefined;
     const pnlText = fmtCny(r.pnl, true);
     const pnlCls = pnlText.startsWith('+') ? 'chart-readout-pos' : pnlText.startsWith('-') ? 'chart-readout-neg' : undefined;
-    if (isPcViewport()) {
-      const metricEl = (label, val, cls) => {
-        const wrap = node('span', undefined, 'readout-metric');
-        wrap.append(document.createTextNode(label + ' '));
-        const valCls = cls || (val === '—' ? 'is-empty' : (label === '单位净值' ? undefined : 'chart-readout-flat'));
-        wrap.append(node('b', val, valCls));
-        return wrap;
-      };
-      out.append(
-        node('strong', r.date, 'readout-date'),
-        metricEl('单位净值', fmtDecimal(r.nav, 6), undefined),
-        metricEl('较基准收益', retText, retCls),
-        metricEl('当日盈亏', pnlText, pnlCls)
-      );
-    } else {
-      out.append(
-        node('strong', r.date),
-        node('span', '单位净值 ' + fmtDecimal(r.nav, 6)),
-        node('span', '较基准收益 ' + retText, retCls),
-        node('span', '当日盈亏 ' + pnlText, pnlCls)
-      );
+    const metricEl = (label, val, cls) => {
+      const wrap = node('span', undefined, 'readout-metric');
+      wrap.append(document.createTextNode(label + ' '));
+      const valCls = cls || (val === '—' ? 'is-empty' : (label === '净值' ? undefined : 'chart-readout-flat'));
+      wrap.append(node('b', val, valCls));
+      return wrap;
+    };
+    out.append(
+      node('strong', r.date, 'readout-date'),
+      metricEl('净值', fmtDecimal(r.nav, 6), undefined),
+      metricEl('较基准', retText, retCls),
+      metricEl('当日盈亏', pnlText, pnlCls)
+    );
+    const gapKind = chartPointGapKind(r);
+    let noteText = '';
+    if (gapKind === 'unverified_gap') {
+      noteText = '缺口后首日 · 缺失记录待核实';
+    } else if (gapKind === 'holiday_bridge') {
+      noteText = '休市后首日';
+    } else if (gapKind === 'weekend_bridge' && r.pnl === null) {
+      noteText = r.date + ' 跨周末，当日盈亏记为 —';
     }
-    const noteEl = node('span', undefined, 'chart-readout-note');
-    appendPhrasedText(noteEl, r.is_anomalous_gap ? '缺口区间 · 可能休市或缺少记录' : '连续交易日记录完整');
-    out.append(noteEl);
+    if (noteText) {
+      const noteEl = node('span', undefined, 'chart-readout-note');
+      appendPhrasedText(noteEl, noteText);
+      out.append(noteEl);
+    }
   }
 
-  function renderChartLegend() {
+  function renderChartLegend(gapSummary = null) {
     const legend = $('chart-note');
     legend.replaceChildren();
     const left = node('div', undefined, 'chart-legend-items');
@@ -2656,13 +2849,27 @@ document.addEventListener('DOMContentLoaded', function () {
       s.append(node('span', undefined, swatchCls), document.createTextNode(text));
       return s;
     };
-    left.append(
-      item('legend-swatch-solid', '有效交易日'),
-      item('legend-swatch-gap', '缺口区间'),
-      item('legend-swatch-dot', '缺口后首日')
-    );
+    const hasUnverified = Boolean(gapSummary && gapSummary.hasUnverifiedGap);
+    const hasHoliday = Boolean(gapSummary && gapSummary.hasHolidayBridge);
+    left.append(item('legend-swatch-solid', '有效交易日'));
+    if (hasUnverified && hasHoliday) {
+      left.append(
+        item('legend-swatch-gap', '休市或缺失缺口'),
+        item('legend-swatch-dot', '缺口后首日')
+      );
+    } else if (hasUnverified) {
+      left.append(
+        item('legend-swatch-gap', '缺失缺口（待核实）'),
+        item('legend-swatch-dot', '缺口后首日')
+      );
+    } else if (hasHoliday) {
+      left.append(
+        item('legend-swatch-gap', '休市缺口'),
+        item('legend-swatch-dot', '休市后首日')
+      );
+    }
     if (state.historyFallback) left.append(node('span', '缺少上年末基准，已展示全部历史', 'chart-legend-fallback'));
-    legend.append(left, node('span', '按记录等距显示，悬停或按方向键查看', 'chart-legend-hint'));
+    legend.append(left, node('span', '点选或用方向键', 'chart-legend-hint'));
   }
 
   /* Exact Liang-Barsky segment-AABB intersection check for chart callout avoidance */
@@ -2690,11 +2897,12 @@ document.addEventListener('DOMContentLoaded', function () {
   function renderChart() {
     clearChartSkeleton();
     const chart = $('nav-chart');
+    chart.setAttribute('aria-label', state.metric === 'nav' ? '单位净值走势' : '区间收益率走势');
     const series = state.series || [];
     const valid = series.filter(r => r[state.metric] !== null && r[state.metric] !== undefined);
     chart.replaceChildren();
     $('chart-anchor').textContent = (state.range === 'custom' ? '自定义 ' + state.customStart + ' ~ ' + state.customEnd + ' · ' : '') + (state.historyAnchor
-      ? ('基准 ' + state.historyAnchor.date + ' · 单位净值 ' + fmtDecimal(state.historyAnchor.nav, 6))
+      ? ('基准日 ' + state.historyAnchor.date + ' · 净值 ' + fmtDecimal(state.historyAnchor.nav, 6))
       : '—');
     if (!valid.length) {
       paintChartReadout(null);
@@ -2829,9 +3037,14 @@ document.addEventListener('DOMContentLoaded', function () {
     const overlapsAny = box => placedBoxes.some(b => !(box.x2 < b.x1 || box.x1 > b.x2 || box.y2 < b.y1 || box.y1 > b.y2));
 
     // Equidistant segments + collision-checked gap-span badges
+    let hasUnverifiedGap = false;
+    let hasHolidayBridge = false;
     for (let i = 1; i < coords.length; i++) {
       const a = coords[i - 1], b = coords[i];
-      const dashed = Boolean(b.p.is_anomalous_gap);
+      const bGapKind = chartPointGapKind(b.p);
+      if (bGapKind === 'unverified_gap') hasUnverifiedGap = true;
+      else if (bGapKind === 'holiday_bridge') hasHolidayBridge = true;
+      const dashed = bGapKind === 'unverified_gap' || bGapKind === 'holiday_bridge';
       chart.append(svg('line', {
         x1: a.x.toFixed(1), y1: a.y.toFixed(1), x2: b.x.toFixed(1), y2: b.y.toFixed(1),
         class: 'chart-line' + (dashed ? ' chart-gap' : ''),
@@ -2876,10 +3089,12 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Nodes
     coords.forEach(c => {
+      const cGapKind = chartPointGapKind(c.p);
+      const isGapHead = c.i > 0 && (cGapKind === 'unverified_gap' || cGapKind === 'holiday_bridge');
       if (c.i === activeIdx) {
         chart.append(svg('circle', { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: 9, class: 'chart-dot-active-halo' }));
         chart.append(svg('circle', { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: 4.8, class: 'chart-dot-active', 'data-idx': c.i, 'data-date': c.p.date }));
-      } else if (c.p.is_anomalous_gap) {
+      } else if (isGapHead) {
         chart.append(svg('circle', { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: 4, class: 'chart-dot', 'data-idx': c.i, 'data-date': c.p.date }));
       } else if (coords.length <= 24) {
         chart.append(svg('circle', { cx: c.x.toFixed(1), cy: c.y.toFixed(1), r: 3, class: 'chart-dot-solid', 'data-idx': c.i, 'data-date': c.p.date }));
@@ -2943,7 +3158,7 @@ document.addEventListener('DOMContentLoaded', function () {
     });
 
     paintChartReadout(activeCoord.p);
-    renderChartLegend();
+    renderChartLegend({ hasUnverifiedGap, hasHolidayBridge });
   }
 
   $('chart-svg-wrap').addEventListener('keydown', e => {
@@ -3089,6 +3304,18 @@ document.addEventListener('DOMContentLoaded', function () {
     } else {
       gapBanner.hidden = true;
       gapBanner.replaceChildren();
+    }
+    const methodNote = $('history-method-note');
+    if (methodNote) {
+      const weekendRow = state.history.find(r => r.pnl === null && r.gap_meta && r.gap_meta.gap_type === 'weekend_bridge');
+      const holidayRow = !weekendRow && state.history.find(r => r.pnl === null && r.gap_meta && r.gap_meta.gap_type === 'holiday_bridge');
+      if (weekendRow) {
+        methodNote.textContent = weekendRow.date + ' 跨周末，当日盈亏记为 —';
+      } else if (holidayRow) {
+        methodNote.textContent = holidayRow.date + ' 跨休市，当日盈亏记为 —';
+      } else {
+        methodNote.textContent = '跨周末或休市后的首个交易日，当日盈亏记为 —';
+      }
     }
     const pc = isPcViewport();
     const pnlCellCls = text => {
@@ -3311,7 +3538,7 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   const HOLDING_COL_META = {
-    asset: { label: '资产 / 代码', cls: '' },
+    asset: { label: '资产', cls: '' },
     broker: { label: '券商', cls: '' },
     region: { label: '资产区域', cls: '' },
     quantity: { label: '数量', cls: 'num' },
@@ -3461,7 +3688,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     const histBar = $('historical-notice');
     if (isHistorical && snapData && snapData.as_of) {
-      $('historical-notice-text').textContent = '正在查看 ' + snapData.as_of + ' 历史快照，当前只读';
+      $('historical-notice-text').textContent = snapData.as_of + ' 快照 · 只读';
       histBar.hidden = false;
     } else {
       histBar.hidden = true;
@@ -3646,7 +3873,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!meta) return;
     const explicit = document.documentElement.dataset.theme;
     const dark = explicit === 'dark' || (explicit !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
-    meta.setAttribute('content', isPcViewport() ? (dark ? '#090E17' : '#F2F5FA') : (dark ? '#0B1018' : '#F7F8FA'));
+    meta.setAttribute('content', dark ? '#090E17' : '#F2F5FA');
   }
 
   function syncViewportMode(initial = false) {
@@ -3702,7 +3929,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function syncSearchPlaceholder() {
     const input = $('holdings-search');
-    if (input) input.placeholder = window.innerWidth <= 365 ? '搜索…' : '搜索名称、代码或券商…';
+    if (input) input.placeholder = window.innerWidth <= 365 ? '搜索…' : '名称、代码、券商';
   }
   syncSearchPlaceholder();
 
@@ -3991,7 +4218,7 @@ document.addEventListener('DOMContentLoaded', function () {
     cashDeleting = null;
     $('delete-confirm-title').textContent = '删除手工持仓';
     $('cash-delete-summary').textContent = (row.asset_name || row.asset_id) + ' · ' + row.asset_id + ' · ' + row.broker;
-    $('cash-delete-note').textContent = '删除后将从当前持仓中永久移除该条手工记录，保留操作审计日志，不会改动历史已保存的持仓快照或历史净值；如为正常卖出清仓，建议改用编辑将数量设为 0。';
+    $('cash-delete-note').textContent = '立即移除，下次净值定稿时更新估值。如需保留记录，请改为编辑并将数量设为 0。';
     $('delete-reversal-wrap').hidden = true;
     $('delete-reversal-action').disabled = false;
     $('delete-preview-card').hidden = true;
@@ -4143,7 +4370,7 @@ document.addEventListener('DOMContentLoaded', function () {
       const kind = eff.outcome_kind, detail = eff.outcome_detail;
       if (kind === 'balance_adjusted') return { text: '已调余额', cls: 'outcome-badge outcome-adjusted', warnIcon: false };
       if (kind === 'record_only') {
-        if (detail === 'already_reflected') return { text: '余额已包含', cls: 'outcome-badge outcome-record', warnIcon: false };
+        if (detail === 'already_reflected') return { text: '余额已含', cls: 'outcome-badge outcome-record', warnIcon: false };
         if (detail === 'futu_record_only') return { text: '已核对 · 富途同步', cls: 'outcome-badge outcome-record', warnIcon: false };
         if (detail === 'no_balance_change') return { text: '仅记录', cls: 'outcome-badge outcome-record', warnIcon: false };
         return { text: '仅记录', cls: 'outcome-badge outcome-record', warnIcon: false };
@@ -4915,7 +5142,10 @@ document.addEventListener('DOMContentLoaded', function () {
   function renderBalanceRows(container, targetRows, headline, opts = {}) {
     container.replaceChildren();
     if (headline) container.append(node('p', headline, 'cf-preview-head'));
-    const afterLabel = opts.afterLabel || '确认后余额';
+    const beforeLabel = opts.beforeLabel || '原余额';
+    const afterLabel = opts.afterLabel || '预计余额';
+    const isReversal = Boolean(opts.isReversal);
+    const simpleFlowType = opts.simpleFlowType || '';
     const rows = Array.isArray(targetRows) ? targetRows : [];
     let hasMissing = false;
     let hasNegativeAdjusted = false;
@@ -4944,11 +5174,21 @@ document.addEventListener('DOMContentLoaded', function () {
         ? ((deltaSign > 0 ? '+' : '') + fmtDecimal(actualDelta, 2) + (currency ? NBSP + currency : ''))
         : '—';
       const afterText = afterQty !== null ? fmtDecimal(afterQty, 2) + (currency ? NBSP + currency : '') : '—';
+      let rowDeltaLabel = '本次变动';
+      if (actualDelta !== null && deltaSign !== 0) {
+        if (isReversal) {
+          rowDeltaLabel = '冲销';
+        } else if (rows.length === 1 && simpleFlowType === 'DEPOSIT' && deltaSign > 0) {
+          rowDeltaLabel = '入金';
+        } else if (rows.length === 1 && simpleFlowType === 'WITHDRAW' && deltaSign < 0) {
+          rowDeltaLabel = '出金';
+        }
+      }
 
       const line1 = node('div', undefined, 'cf-line');
-      line1.append(node('span', '当前余额'), node('b', beforeText));
+      line1.append(node('span', beforeLabel), node('b', beforeText));
       const line2 = node('div', undefined, 'cf-line');
-      line2.append(node('span', '本次变化'), node('b', deltaText));
+      line2.append(node('span', rowDeltaLabel), node('b', deltaText));
       const line3 = node('div', undefined, 'cf-total');
       const totalLabel = node('span', afterLabel);
       const arrowWrap = node('span', undefined, 'impact-arrow');
@@ -5077,7 +5317,7 @@ document.addEventListener('DOMContentLoaded', function () {
           card,
           rows,
           previewHeadline,
-          { afterLabel: '预计余额' }
+          { afterLabel: '预计余额', isReversal: action === 'apply_delta' }
         );
         if (action === 'apply_delta' && check.hasNegativeAdjusted) {
           card.hidden = true;
@@ -5118,16 +5358,9 @@ document.addEventListener('DOMContentLoaded', function () {
         submitBtn.disabled = false;
       } else {
         $('delete-reversal-wrap').hidden = true;
-        const isFutu = targetRow.broker === '富途';
-        const willCreateEffect = data.will_create_effect !== undefined ? Boolean(data.will_create_effect) : data.mode !== 'none';
-        const noteText = !willCreateEffect
-          ? '本次删除无需额外核对，不调整现金余额，也不会自动重算历史净值。'
-          : isFutu
-            ? '富途现金余额不参与冲销，删除后不会自动重算历史净值；若删除核对未能自动闭环，本账户后续正式净值写入将暂停直至核对完成。'
-            : '本次删除不冲销现金余额，也不会自动重算历史净值；若删除核对未能自动闭环，本账户后续正式净值写入将暂停直至核对完成。';
-        card.classList.add('is-flat');
-        card.replaceChildren(node('p', noteText));
-        card.hidden = false;
+        card.classList.remove('is-flat');
+        card.replaceChildren();
+        card.hidden = true;
         deletePreviewAuth = {
           dialogSeq,
           account: reqAccount,
@@ -5209,21 +5442,20 @@ document.addEventListener('DOMContentLoaded', function () {
         ? ('已刷新最新流水（变动：' + diffs.join('、') + '）。')
         : '已刷新最新流水版本。';
     }
-    const reversalGuidance = !willCreateEffect
-      ? (isFutu
-          ? ' 富途流水不冲销余额，删除无需额外核对。'
-          : ' 无关联现金影响，不冲销余额，删除无需额外核对。')
-      : (isFutu && requiresReversal)
-        ? ' 当前为富途流水，但此前曾调过原手工券商余额；请在下方选择是否冲销。'
-        : isFutu
-          ? ' 富途流水不冲销余额。'
-          : requiresReversal
-            ? ' 请选择是否同步冲销原手工余额。'
-            : ' 未调整手工余额，不冲销余额。';
-    const navPauseGuidance = willCreateEffect
-      ? ' 若删除核对未能自动闭环，将暂停本账户后续正式净值写入。'
-      : '';
-    $('cash-delete-note').textContent = changePrefix + '删除不可撤销，不自动重算历史净值。' + reversalGuidance + navPauseGuidance;
+    if (willCreateEffect && requiresReversal) {
+      const reversalHint = isFutu
+        ? '此前曾调整原手工券商余额，请在下方选择是否冲销。'
+        : '请在下方选择是否同步冲销原手工余额。';
+      $('cash-delete-note').textContent = changePrefix
+        + '删除生效期外部出入金将生成余额冲销待办。核对前暂停正式净值写入；删除不可撤销，不自动重算历史净值。'
+        + reversalHint;
+    } else if (willCreateEffect) {
+      const noRevText = isFutu ? '富途流水不冲销余额，' : '本次不冲销现金余额，';
+      $('cash-delete-note').textContent = changePrefix
+        + '删除不可撤销，不自动重算历史净值。' + noRevText + '删除后将生成核对记录，核对前暂停正式净值写入。';
+    } else {
+      $('cash-delete-note').textContent = changePrefix + '删除不可撤销，不冲销现金余额，不自动重算历史净值，无需额外核对。';
+    }
     $('delete-reversal-wrap').hidden = !requiresReversal;
   }
 
@@ -5922,9 +6154,15 @@ document.addEventListener('DOMContentLoaded', function () {
       const headline = isRecordOnly
         ? (payload.futu_posting ? '仅核对富途入账，不改动富途现金余额。' : '仅登记核对，不改动现金余额。')
         : payload.external_action === 'already_reflected'
-          ? '余额已包含这笔变动，本次不再调整：'
-          : '请核对以下现金余额变化后确认：';
-      const check = renderBalanceRows(detail, rows, headline);
+          ? '余额已含这笔变动，本次不再调整：'
+          : '请核对余额影响后确认：';
+      const isSimpleApply = !targetEffect.deleted && payload.external_action === 'apply_delta';
+      const check = renderBalanceRows(detail, rows, headline, {
+        beforeLabel: '原余额',
+        afterLabel: '预计余额',
+        isReversal: Boolean(targetEffect.deleted && payload.external_action === 'apply_delta'),
+        simpleFlowType: isSimpleApply ? (targetEffect.flow_type || '') : '',
+      });
       if (!rows.length && result.before && parseOptionalDecimal(result.before.quantity) !== null) {
         detail.append(node('p', '当前现金余额 ' + fmtDecimal(result.before.quantity, 2)));
       }
@@ -6024,6 +6262,59 @@ document.addEventListener('DOMContentLoaded', function () {
     if ($('effect-fieldset')) $('effect-fieldset').disabled = false;
   });
 
+  const CCY_ZH_NAMES = {
+    CNY: '人民币',
+    USD: '美元',
+    HKD: '港币',
+    EUR: '欧元',
+    GBP: '英镑',
+    JPY: '日元',
+    SGD: '新加坡元',
+  };
+
+  function currentAccountDisplayName() {
+    const sel = $('investment-account');
+    if (sel && sel.selectedOptions && sel.selectedOptions[0]) {
+      const txt = (sel.selectedOptions[0].textContent || '').trim();
+      if (txt) return txt;
+    }
+    return state.account || '';
+  }
+
+  function updateEffectActionOptionLabels(effect) {
+    const sel = $('effect-action');
+    if (!sel) return;
+    const applyOpt = sel.querySelector('option[value="apply_delta"]');
+    const reflectedOpt = sel.querySelector('option[value="already_reflected"]');
+    if (applyOpt) {
+      const ccyUpper = String((effect && effect.currency) || '').toUpperCase();
+      const ccyName = CCY_ZH_NAMES[ccyUpper] || '';
+      const legs = Array.isArray(effect && effect.operation_legs) ? effect.operation_legs : [];
+      let simpleSameDirection = Boolean(effect && !effect.deleted && ccyName && (effect.flow_type === 'WITHDRAW' || effect.flow_type === 'DEPOSIT'));
+      if (simpleSameDirection && legs.length > 1) {
+        simpleSameDirection = false;
+      } else if (simpleSameDirection && legs.length === 1) {
+        const leg = legs[0] || {};
+        const legSign = decimalSign(leg.delta);
+        const legCcy = String(leg.currency || '').toUpperCase();
+        const matchesDir = (effect.flow_type === 'WITHDRAW' && legSign < 0) || (effect.flow_type === 'DEPOSIT' && legSign > 0);
+        if (!matchesDir || (legCcy && legCcy !== ccyUpper)) {
+          simpleSameDirection = false;
+        }
+      }
+      if (simpleSameDirection && effect.flow_type === 'WITHDRAW') {
+        applyOpt.textContent = '扣减' + ccyName + '余额';
+      } else if (simpleSameDirection && effect.flow_type === 'DEPOSIT') {
+        applyOpt.textContent = '增加' + ccyName + '余额';
+      } else {
+        applyOpt.textContent = '调整余额';
+      }
+    }
+    if (reflectedOpt) {
+      reflectedOpt.textContent = '余额已含，仅确认';
+    }
+  }
+
   function openEffect(effect, triggerEl = null) {
     if (cashNotes.has(noteKey(state.account, effect.record_id))) return;
     cashEffect = effect;
@@ -6033,9 +6324,16 @@ document.addEventListener('DOMContentLoaded', function () {
     invalidateEffectPreview();
     if ($('effect-fieldset')) $('effect-fieldset').disabled = false;
     $('effect-confirm').textContent = '确认';
+    updateEffectActionOptionLabels(effect);
+    const acctName = currentAccountDisplayName();
     const baseSummary = effectContextLabel(effect, pendingDuplicateKeys);
+    const matchedCashRow = ((state.cashData && state.cashData.items) || []).find(r => r.record_id === effect.record_id);
+    const cnyNote = matchedCashRow && matchedCashRow.cny_amount !== null && String(matchedCashRow.currency || '').toUpperCase() !== 'CNY'
+      ? ('（折合 ' + fmtCny(String(matchedCashRow.cny_amount).replace(/^-/, ''), false) + '）')
+      : '';
     const legs = (effect.operation_legs || []).map(leg => leg.broker + ' ' + leg.currency + NBSP + leg.delta).join('；');
-    $('effect-summary').textContent = legs ? (baseSummary + ' · 变动 ' + legs) : baseSummary;
+    const summaryPrefix = acctName ? (acctName + ' · ') : '';
+    $('effect-summary').textContent = summaryPrefix + baseSummary + cnyNote + (legs ? (' · 变动 ' + legs) : '');
     $('effect-action-label').hidden = !effect.requires_external_action;
     $('effect-record-note').hidden = effect.requires_external_action || effect.requires_futu_posting;
     $('effect-posting-fields').hidden = !effect.requires_futu_posting;
@@ -7160,29 +7458,12 @@ document.addEventListener('DOMContentLoaded', function () {
     return true;
   }
 
-  /* Cash Flows: 4 Summary Cards (Filtered 净出入金/累计入金/累计出金 + Account-Level 全部待核对 & NAV Blocker) */
-  function renderCashSummary(summary, items, data = state.cashData) {
-    const host = $('cash-summary');
-    host.removeAttribute('aria-busy');
-    host.replaceChildren();
-    const completed = (items || []).filter(r => !r.is_pending_reconcile);
-    const depCount = completed.filter(r => r.flow_type === 'DEPOSIT').length;
-    const wdCount = completed.filter(r => r.flow_type === 'WITHDRAW').length;
-    const appliedFilter = state.cashAppliedFilter || { year: '', type: '' };
-    const yearVal = appliedFilter.year || '';
-    const dirVal = appliedFilter.type || '';
-    const dirNames = { DEPOSIT: '仅看入金', WITHDRAW: '仅看出金', PENDING: '仅看待核实' };
-    const scopeParts = [yearVal ? (yearVal + NBSP + '年') : '全部年份'];
-    scopeParts.push(dirNames[dirVal] || '当前筛选');
-    if (summary && Number(summary.pending_reconcile_count || 0) > 0) {
-      scopeParts.push('不含待补汇');
-    }
-    const scopeLabel = scopeParts.join(' · ');
-
-    const blockers = (data && data.nav_blockers) || null;
+  /* Shared account-level pending count & off-filter deduplication (used by Cash Summary + Quality Popover) */
+  function computeAccountPendingSummary(data, blockersOverride = null) {
+    const blockers = blockersOverride || (data && data.nav_blockers) || null;
     const pendingEffects = (data && data.pending_effects) || [];
     const pendingFxCount = Number((blockers && blockers.pending_fx_count) || 0);
-    const visibleItems = items || [];
+    const visibleItems = (data && data.items) || [];
     const visibleIds = new Set(visibleItems.map(r => r.record_id));
     const activeNoteList = accountNotes(state.account);
     const recordNoteList = activeNoteList.filter(n => (
@@ -7194,7 +7475,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // Account-level pending count (deduped across pending_effects, record notes, and visible pending FX).
     // When off-filter pending FX exists alongside any off-filter non-deleted pending effect or local record note,
-    // aggregate pending_fx_count does not identify record IDs, so overlap cannot be disproved -> show unknown ('—').
+    // aggregate pending_fx_count does not identify record IDs, so overlap cannot be disproved -> unknown.
     const pendingIdSet = new Set();
     for (const e of pendingEffects) pendingIdSet.add(e.record_id);
     for (const n of recordNoteList) pendingIdSet.add(n.recordId);
@@ -7207,26 +7488,65 @@ document.addEventListener('DOMContentLoaded', function () {
     const totalAccountPending = pendingIdSet.size + hiddenPendingFxCount;
     const effectsUnavailable = Boolean(data && data.effects_available === false);
     const hasRefreshStale = activeNoteList.some(n => (n.type === 'refresh' && !n.reading) || n.listRefreshFailed);
+    const hiddenEffectCount = pendingEffects.filter(e => !e.deleted && !visibleIds.has(e.record_id) && !activeNoteIds.has(e.record_id)).length;
+    const offFilterCount = hiddenEffectCount + hiddenPendingFxCount;
+    return {
+      blockers,
+      overlapUncertain,
+      totalAccountPending,
+      effectsUnavailable,
+      hasRefreshStale,
+      offFilterCount,
+    };
+  }
+
+  /* Cash Flows: 4 Summary Cards (Filtered 净出入金/入金/出金 + Account-Level 全部待核实 & NAV Blocker) */
+  function renderCashSummary(summary, items, data = state.cashData) {
+    const host = $('cash-summary');
+    host.removeAttribute('aria-busy');
+    host.replaceChildren();
+    const completed = (items || []).filter(r => !r.is_pending_reconcile);
+    const depCount = completed.filter(r => r.flow_type === 'DEPOSIT').length;
+    const wdCount = completed.filter(r => r.flow_type === 'WITHDRAW').length;
+    const appliedFilter = state.cashAppliedFilter || { year: '', type: '' };
+    const yearVal = appliedFilter.year || '';
+    const dirVal = appliedFilter.type || '';
+    const dirNames = { DEPOSIT: '仅看入金', WITHDRAW: '仅看出金', PENDING: '仅看待核实' };
+    const availYears = ((data && data.available_years) || [])
+      .map(y => String(y || '').trim())
+      .filter(y => /^\d{4}$/.test(y))
+      .sort();
+    const allYearsLabel = availYears.length >= 2
+      ? (availYears[0] + '–' + availYears[availYears.length - 1])
+      : availYears.length === 1
+        ? (availYears[0] + NBSP + '年')
+        : '全部年份';
+    const scopeParts = [yearVal ? (yearVal + NBSP + '年') : allYearsLabel];
+    scopeParts.push('筛选后 ' + (items || []).length + NBSP + '笔');
+    if (dirVal && dirNames[dirVal]) scopeParts.push(dirNames[dirVal]);
+    if (summary && Number(summary.pending_reconcile_count || 0) > 0) {
+      scopeParts.push('不含待补汇');
+    }
+    const scopeLabel = scopeParts.join(' · ');
+
+    const pendingMeta = computeAccountPendingSummary({ ...(data || {}), items: items || [] });
+    const { blockers, overlapUncertain, totalAccountPending, effectsUnavailable, hasRefreshStale, offFilterCount } = pendingMeta;
 
     host.classList.toggle('is-stale', hasRefreshStale);
     if ($('cash-stale-bar')) {
       $('cash-stale-bar').hidden = !hasRefreshStale;
     }
 
-    // Off-filter pending items not already visible in table, deleted pending bar, or receipt feed
-    const hiddenEffectCount = pendingEffects.filter(e => !e.deleted && !visibleIds.has(e.record_id) && !activeNoteIds.has(e.record_id)).length;
-    const offFilterCount = hiddenEffectCount + hiddenPendingFxCount;
-
     const navBlockers = state.navBlockers || blockers;
     const staleCard4Sub = (navBlockers && navBlockers.nav_paused && Number(navBlockers.total_blocker_count || 0) > 0)
       ? navBlockerStatusText(navBlockers)
-      : '待核对 · 净值写入状态待核实';
+      : '待核实 · 净值写入状态待核实';
     const specs = [
       { label: '净出入金', hero: true, value: fmtCny(summary.net_cny, true), sub: scopeLabel },
-      { label: '累计入金', value: fmtCny(summary.total_deposit_cny, true), sub: '共 ' + depCount + NBSP + '笔入金' },
-      { label: '累计出金', value: fmtCny(summary.total_withdraw_cny, true), sub: '共 ' + wdCount + NBSP + '笔出金' },
+      { label: '入金', value: fmtCny(summary.total_deposit_cny, true), sub: depCount + NBSP + '笔' },
+      { label: '出金', value: fmtCny(summary.total_withdraw_cny, true), sub: wdCount + NBSP + '笔' },
       {
-        label: '全部待核对',
+        label: '全部待核实',
         value: (effectsUnavailable || hasRefreshStale || overlapUncertain) ? '—' : (totalAccountPending + NBSP + '笔'),
         sub: hasRefreshStale ? staleCard4Sub : navBlockerStatusText(navBlockers),
         offFilterCount,
@@ -7290,11 +7610,17 @@ document.addEventListener('DOMContentLoaded', function () {
       keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
     }
     pendingDuplicateKeys = new Set([...keyCounts.entries()].filter(([, c]) => c > 1).map(([k]) => k));
+    const effectiveBlockers = state.navBlockers || data.nav_blockers || null;
+    renderNavBlockers(effectiveBlockers);
+    const singlePlanB = getSinglePlanBEffect(effectiveBlockers);
+    const pendingToRender = singlePlanB
+      ? pendingList.filter(e => String(e.effect_id) !== String(singlePlanB.effect_id))
+      : pendingList;
     const pendingHost = $('cash-pending');
     pendingHost.replaceChildren();
-    pendingHost.hidden = !pendingList.length && !pendingFxCount;
+    pendingHost.hidden = !pendingToRender.length && !pendingFxCount;
 
-    pendingList.forEach((e, idx) => {
+    pendingToRender.forEach((e, idx) => {
       const bar = node('div', undefined, 'cash-pending-bar');
       bar.dataset.recordId = e.record_id;
       bar.dataset.deleted = String(Boolean(e.deleted));
@@ -7888,7 +8214,7 @@ document.addEventListener('DOMContentLoaded', function () {
       const snapshots = await api(path('snapshots'), generation);
       if (!snapshots || generation !== state.generation) return;
       const snapDates = (snapshots.snapshots || []).map(r => r.as_of);
-      const latestOpt = node('option', '当前持仓 · 最新');
+      const latestOpt = node('option', '最新');
       latestOpt.value = '';
       $('snapshot-select').replaceChildren(
         latestOpt,
