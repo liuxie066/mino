@@ -202,8 +202,8 @@ def test_login_page_shell_and_mp4_range_206_response(tmp_path: Path):
     shell = client.get("/")
     assert shell.status_code == 200
     assert "Mino" in shell.text
-    assert "持仓快照" in shell.text
-    assert "历史净值明细" in shell.text
+    assert 'id="snapshot-select"' in shell.text
+    assert "历史净值" in shell.text
     assert "修改密码后，所有设备都需要重新登录。" in shell.text
     assert "退出登录" in shell.text
     for internal in ("只读工作台外壳", "会话已验证", "Phase ", "组合业务页待接入", "CIDR", "scrypt-v1"):

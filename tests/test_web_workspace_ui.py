@@ -125,14 +125,14 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             assert await evaluate("!document.getElementById('overview-update').hidden && document.getElementById('overview-update').textContent.includes('持仓')")
             assert await evaluate("document.getElementById('snapshot-time').textContent.includes('2026-12-18')")
             assert await evaluate("getComputedStyle(document.documentElement).colorScheme") == 'light'
-            expected_light_meta = '#F7F8FA' if mobile else '#F2F5FA'
+            expected_light_meta = '#F2F5FA'
             assert await evaluate("document.querySelector('meta[name=\"theme-color\"]').content") == expected_light_meta
 
             # 5 Chinese chart ranges + keyboard ArrowLeft/ArrowRight readout + single sign
             ranges = await evaluate("[...document.querySelectorAll('#chart-ranges button')].map(b => b.textContent)")
             assert ranges == ['近一月', '近三月', '今年以来', '近一年', '全部', '自定义']
             await evaluate("document.querySelector('#chart-metrics button:last-child').click()")
-            await wait("document.querySelector('#chart-metrics button:last-child').getAttribute('aria-pressed')==='true' && document.getElementById('chart-readout').textContent.includes('较基准收益')")
+            await wait("document.querySelector('#chart-metrics button:last-child').getAttribute('aria-pressed')==='true' && document.getElementById('chart-readout').textContent.includes('较基准')")
             readout_before = await evaluate("document.getElementById('chart-readout').textContent")
             assert '++' not in readout_before and '+-' not in readout_before and '--' not in readout_before
             await evaluate("(() => { const w=document.getElementById('chart-svg-wrap');w.focus();w.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true})); })()")
@@ -165,7 +165,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             await check_date_button('light')
             await evaluate("document.getElementById('workspace-theme-toggle').click()")
             await check_date_button('dark')
-            expected_dark_meta = '#0B1018' if mobile else '#090E17'
+            expected_dark_meta = '#090E17'
             assert await evaluate("document.querySelector('meta[name=\"theme-color\"]').content") == expected_dark_meta
             await evaluate("document.getElementById('workspace-theme-toggle').click()")
             await check_date_button('light')
@@ -173,7 +173,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             # Click historical date -> Unified Holdings historical read-only mode
             await evaluate("[...document.querySelectorAll('#history-table tbody button')].find(b=>b.textContent==='2026-12-16').click()")
             await wait("!document.getElementById('holdings-view').hidden && !document.getElementById('historical-notice').hidden")
-            assert await evaluate("document.getElementById('historical-notice').textContent.includes('2026-12-16') && document.getElementById('historical-notice').textContent.includes('历史快照') && document.getElementById('historical-notice').textContent.includes('只读') && !document.getElementById('historical-notice').textContent.includes('最新定稿日')")
+            assert await evaluate("document.getElementById('historical-notice').textContent.includes('2026-12-16') && document.getElementById('historical-notice').textContent.includes('快照') && document.getElementById('historical-notice').textContent.includes('只读') && !document.getElementById('historical-notice').textContent.includes('最新定稿日')")
             assert await evaluate("document.getElementById('holdings-live-actions').hidden")
             await evaluate("document.getElementById('latest-snapshot-btn').click()")
             await wait("document.getElementById('historical-notice').hidden && !document.getElementById('holdings-live-actions').hidden")
@@ -200,7 +200,7 @@ def test_workspace_chrome_desktop_mobile(tmp_path):
             await wait("document.querySelectorAll('#cash-table tbody tr').length > 0")
             assert await evaluate("location.hash") == '#cashflows'
             assert await evaluate("document.querySelectorAll('#cash-summary .cash-stat').length") == 4
-            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['净出入金', '累计入金', '累计出金', '全部待核对']
+            assert await evaluate("[...document.querySelectorAll('#cash-summary .cash-stat-label')].map(e=>e.textContent)") == ['净出入金', '入金', '出金', '全部待核实']
             assert await evaluate("parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[0]).fontSize) > parseFloat(getComputedStyle(document.querySelectorAll('#cash-summary .cash-stat-value')[1]).fontSize)")
             assert await evaluate("document.querySelectorAll('#cash-table th').length") == 9
             assert await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].every(r=>r.cells[7].textContent==='—')")
@@ -288,7 +288,7 @@ def test_cash_write_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
                 await wait("document.getElementById('cash-drawer').open")
                 assert await evaluate("!document.getElementById('cash-fx-fields')")
                 await evaluate("document.getElementById('cash-date').value='2026-07-26';document.getElementById('cash-broker').value='中金财富';document.getElementById('cash-currency').value='CNY';document.getElementById('cash-amount').value='100';document.getElementById('cash-remark').value='UI acceptance'")
-                expected_ctl = 44 if mobile else 38
+                expected_ctl = 44 if mobile else 40
                 assert await evaluate("document.getElementById('cash-add-deposit-btn').offsetHeight") == expected_ctl
                 assert await evaluate("document.getElementById('cash-save').offsetHeight") == expected_ctl
                 assert await evaluate("document.getElementById('cash-drawer-notice').hidden")
@@ -422,7 +422,7 @@ def test_manual_holding_chrome_closed_loop(tmp_path, monkeypatch, live_pair):
                 assert await evaluate("Array.from(document.getElementById('holding-asset-class').options).map(o=>o.value)") == ['', '中国资产', '港股资产', '美国资产', '现金', '另类资产']
 
                 await evaluate("document.getElementById('holding-asset-id').value='UITEST';document.getElementById('holding-asset-name').value='UI手工测试';document.getElementById('holding-quantity').value='2'")
-                expected_ctl = 44 if mobile else 38
+                expected_ctl = 44 if mobile else 40
                 assert await evaluate("document.getElementById('holding-save').offsetHeight") == expected_ctl
                 assert await evaluate("document.getElementById('holding-add-btn').offsetHeight") == expected_ctl
                 await evaluate("document.getElementById('holding-form').requestSubmit()")
@@ -663,7 +663,7 @@ def test_p1b_cash_outcomes_202_and_duplicate_pending_chrome(tmp_path, monkeypatc
         await wait("document.querySelectorAll('#cash-table tbody tr').length >= 4")
         outcomes = await evaluate("Object.fromEntries([...document.querySelectorAll('#cash-table tbody tr')].map(r=>[r.cells[6].textContent.trim(), r.cells[7].textContent.trim()]))")
         assert outcomes['第一笔'] == '已调余额'
-        assert outcomes['第二笔'] == '余额已包含'
+        assert outcomes['第二笔'] == '余额已含'
         assert outcomes['历史期'] == '仅记录'
         assert outcomes['富途入金'] == '已核对 · 富途同步'
 
@@ -865,7 +865,7 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
         assert ctrl['acctBg'] == 'rgba(0, 0, 0, 0)' and ctrl['acctBorder'] == '0px', ctrl
         assert ctrl['acctOpts'] == ['主账户', '辅助账户'] and ctrl['customOpts'] == ['主账户', '辅助账户'], ctrl
         assert 4 <= ctrl['acctGap'] <= 8, ctrl
-        assert ctrl['histBtn'] == 38 and all(h == 32 for h in ctrl['chartBtns']) and all(h == 38 for h in ctrl['chartShells']), ctrl
+        assert ctrl['histBtn'] == 40 and all(h == 32 for h in ctrl['chartBtns']) and all(h == 40 for h in ctrl['chartShells']), ctrl
         assert abs(ctrl['cardHs'][0] - ctrl['cardHs'][1]) <= 1, ctrl
         assert abs(ctrl['thBottoms'][0] - ctrl['thBottoms'][1]) <= 1, ctrl
         assert ctrl['catCols'] == 3 and ctrl['holdCols'] == 3, ctrl
@@ -949,7 +949,7 @@ def test_v8_quantitative_multi_viewport_and_touch_regression(tmp_path, monkeypat
         })()""")
         assert rail_1180['sidebarW'] == 64, rail_1180
         assert all(abs(c - 32.0) <= 1.2 for c in rail_1180['centers']), rail_1180
-        assert rail_1180['heroSize'] == 24.0 and rail_1180['nextSize'] == 22.0 and rail_1180['dy'] <= 1.0, rail_1180
+        assert rail_1180['heroSize'] == 22.0 and rail_1180['nextSize'] == 22.0 and rail_1180['dy'] <= 1.0, rail_1180
         for theme in ('dark', 'light'):
             await evaluate(f"document.documentElement.dataset.theme='{theme}'")
             assert await evaluate('Math.max(0,document.documentElement.scrollWidth-innerWidth)') == 0
@@ -1573,7 +1573,8 @@ def test_r4_red_up_green_down_and_row_icon_buttons_chrome(tmp_path, monkeypatch)
             };
         })()""")
         await evaluate("document.querySelector('#cash-table button[data-action=delete]').click()")
-        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额')")
+        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled && document.getElementById('cash-delete-note').textContent.includes('本次不冲销现金余额')")
+        assert await evaluate("document.getElementById('delete-preview-card').hidden && document.getElementById('delete-preview-card').textContent === '' && document.getElementById('delete-status-row').hidden") is True
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open && document.querySelectorAll('#cash-table tbody tr').length === 1")
         await evaluate("window.fetch = window.__origFetchR4")
@@ -2039,13 +2040,13 @@ def test_shared_delete_dialog_close_race_and_isolation_chrome(tmp_path, monkeypa
         await wait("window.__closeEvents > window.__closeBefore && typeof window.__pendingPreviews['cf166-1'] === 'function'")
         assert await evaluate("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-confirm-dialog').contains(document.activeElement)")
         await evaluate("window.__pendingPreviews['cf166-1']({ success: true, requires_reversal_choice: false, target_rows: [], preview_hash: 'p-late' }); delete window.__pendingPreviews['cf166-1'];")
-        await wait("document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额') && !document.getElementById('cash-delete-submit').disabled")
+        await wait("document.getElementById('cash-delete-note').textContent.includes('本次不冲销现金余额') && document.getElementById('delete-preview-card').hidden && !document.getElementById('cash-delete-submit').disabled")
 
         # 2. Normal close order: cancel and wait for close event to settle, then reopen cash delete normally
         await evaluate("window.__holdPreview = {}; window.__closeBefore = window.__closeEvents; document.querySelector('[data-close=delete-confirm-dialog]').click();")
         await wait("!document.getElementById('delete-confirm-dialog').open && window.__closeEvents > window.__closeBefore")
         await evaluate("[...document.querySelectorAll('#cash-table tbody tr')].find(r => r.textContent.includes('流水A')).querySelector('button[data-action=delete]').click()")
-        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('delete-preview-card').textContent.includes('本次删除不冲销现金余额') && !document.getElementById('cash-delete-submit').disabled")
+        await wait("document.getElementById('delete-confirm-dialog').open && document.getElementById('cash-delete-note').textContent.includes('本次不冲销现金余额') && document.getElementById('delete-preview-card').hidden && !document.getElementById('cash-delete-submit').disabled")
         await evaluate("window.__closeBefore = window.__closeEvents; document.querySelector('[data-close=delete-confirm-dialog]').click();")
         await wait("!document.getElementById('delete-confirm-dialog').open && window.__closeEvents > window.__closeBefore")
 
@@ -2357,7 +2358,7 @@ def test_v12_pc_visual_motion_isolation_and_keyboard_paths_chrome(tmp_path, monk
         await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
         await evaluate("window.dispatchEvent(new Event('resize'))")
         await asyncio.sleep(0.1)
-        assert await evaluate("document.getElementById('meta-theme-color').content === '#F7F8FA' && getComputedStyle(document.body).backgroundColor === 'rgb(247, 248, 250)'")
+        assert await evaluate("document.getElementById('meta-theme-color').content === '#F2F5FA' && getComputedStyle(document.body).backgroundColor === 'rgb(242, 245, 250)'")
         assert await evaluate("document.querySelectorAll('#workspace-nav a.nav-item svg.mino-c2-ico').length === 0")
         await press_key('Escape', 'Escape', 27)
         await wait("!document.getElementById('effect-confirm-dialog').open && document.activeElement && document.activeElement.dataset && document.activeElement.dataset.effectId === 'eff-v12-del'")
@@ -2389,7 +2390,7 @@ def test_v12_pc_visual_motion_isolation_and_keyboard_paths_chrome(tmp_path, monk
         await send('Emulation.setDeviceMetricsOverride', {'width': 820, 'height': 1180, 'deviceScaleFactor': 1, 'mobile': False})
         await evaluate("window.dispatchEvent(new Event('resize'))")
         await asyncio.sleep(0.1)
-        assert await evaluate("document.getElementById('meta-theme-color').content === '#F7F8FA' && document.querySelector('.group-total button').dataset.collapsed === 'true'")
+        assert await evaluate("document.getElementById('meta-theme-color').content === '#F2F5FA' && document.querySelector('.group-total button').dataset.collapsed === 'true'")
         await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 960, 'deviceScaleFactor': 1, 'mobile': False})
         await evaluate("window.dispatchEvent(new Event('resize'))")
         await asyncio.sleep(0.1)
@@ -2506,12 +2507,11 @@ def test_v12_pc_visual_motion_isolation_and_keyboard_paths_chrome(tmp_path, monk
             };
         })()""")
         await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click(); document.getElementById('cash-year').dispatchEvent(new Event('change'))")
-        await wait("document.querySelector('#cash-pending button[data-effect-id=\"eff-rm-ord\"]') !== null")
+        await wait("document.getElementById('cash-nav-blocker').dataset.singleEffectId === 'eff-rm-ord'")
         await evaluate("document.getElementById('quality-btn').click()")
         await wait("!document.getElementById('quality-popover').hidden")
         await evaluate("document.querySelector('#quality-popover .quality-pop-link').click()")
-        await evaluate("document.getElementById('cash-blocker-focus').click()")
-        assert await evaluate("window.__scrollBehaviors") == ['auto', 'auto']
+        assert await evaluate("window.__scrollBehaviors") == ['auto']
         await send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'no-preference'}]})
         assert await evaluate("getComputedStyle(document.querySelector('.skip-link')).transitionDuration") == '0.15s'
         await evaluate("window.__scrollBehaviors = []; document.getElementById('quality-btn').click()")
@@ -2934,7 +2934,7 @@ def test_mino_174_ux_polish_and_url_state_chrome(tmp_path, monkeypatch):
             return { tip: span ? span.dataset.tip : '', note: document.querySelector('.history-method-note').textContent, expandText: document.getElementById('history-expand-label').textContent };
         })()""")
         assert '跨周末' in monday_tip['tip'] and 'NON_CONSECUTIVE' not in monday_tip['tip'], monday_tip
-        assert '连续日历日' in monday_tip['note'] and '条记录' in monday_tip['expandText'], monday_tip
+        assert '跨周末，当日盈亏记为 —' in monday_tip['note'] and '条记录' in monday_tip['expandText'], monday_tip
         await click_el('#history-cols-toggle')
         await wait("Math.round(document.getElementById('history-dialog').getBoundingClientRect().width) > 760")
         hist_expanded = await evaluate("""(() => {
@@ -2999,7 +2999,7 @@ def test_design_md_and_agents_reference():
     design_path = ROOT / 'DESIGN.md'
     assert design_path.is_file(), 'DESIGN.md must exist at repository root'
     digest = hashlib.sha256(design_path.read_bytes()).hexdigest()
-    assert digest == '6241e376ce66235f5b736ee0d45ac1dd6851316b049a3d0a8484bbe40e4f5959', digest
+    assert digest == '631ab9081b2a0b10f1a8334ef53ee63fa6d09af27516ec4ae716449a504d3c36', digest
     agents_text = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
     assert '[DESIGN.md](DESIGN.md)' in agents_text and 'Mino Web' in agents_text
 
@@ -3492,7 +3492,7 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 };
             })()""")
             assert mob_ov['overflowX'] == 0 and mob_ov['logoL'] == 12 and mob_ov['gearR'] == 12 and mob_ov['syncH'] <= 1 and mob_ov['badTouch'] == 0, (w, mob_ov)
-            assert mob_ov['topToQb'] == 8 and mob_ov['qbToNb'] == 6 and mob_ov['nbToKpi'] == 12, (w, mob_ov)
+            assert mob_ov['topToQb'] == 8 and mob_ov['qbToNb'] == 8 and mob_ov['nbToKpi'] == 12, (w, mob_ov)
             triple_mob = await evaluate("""(() => {
                 const rn = document.getElementById('refresh-notice');
                 rn.textContent = '富途最近刷新未完成，系统将自动重试。';
@@ -3510,7 +3510,7 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 rn.textContent = '';
                 return out;
             })()""")
-            assert triple_mob == {'qbToRn': 6, 'rnToNb': 6, 'nbToKpi': 12}, (w, triple_mob)
+            assert triple_mob == {'qbToRn': 8, 'rnToNb': 8, 'nbToKpi': 12}, (w, triple_mob)
             assert mob_ov['allocGap'] == 12 and mob_ov['chartHeadPadTop'] == '12px' and mob_ov['qAnchorGap'] == 8, (w, mob_ov)
 
             # B1 + F1: First holding market value visible above the fold at zero scroll (with degraded quality alert, AND with simultaneous #refresh-notice)
@@ -3745,7 +3745,7 @@ def test_mobile_320_holdings_first_screen_real_alerts_chrome(tmp_path, monkeypat
                 await evaluate(f"(() => {{ const v = document.querySelector('.ws-account-wrap .mino-select-value'); if (v) v.textContent = {name_override!r}; }})()")
             res = await check_320_holdings()
             assert res['overflowX'] == 0 and res['scrollY'] == 0 and res['tableScrollL'] == 0 and res['badTouch'] == 0, (label, res)
-            assert res['mainPadTop'] == '10px' and res['topRowGap'] == '8px' and res['toolbarGap'] == '6px' and res['searchPadLeft'] == '30px', (label, res)
+            assert res['mainPadTop'] == '8px' and res['topRowGap'] == '8px' and res['toolbarGap'] == '6px' and res['searchPadLeft'] == '30px', (label, res)
             assert res['searchPlaceholder'] == '搜索…' and res['searchPlaceholderFits'], (label, res)
             assert res['topRowH'] <= 44 and res['selectWrapW'] >= 96 and not res['dateClipped'], (label, res)
             assert abs(res['acctChevRightGap']) <= 1.0 and res['acctTrigW'] >= 44 and res['acctTrigH'] >= 44, (label, res)
@@ -3767,3 +3767,376 @@ def test_mobile_320_holdings_first_screen_real_alerts_chrome(tmp_path, monkeypat
         await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
 
     harness.run_chrome_flow(tmp_path / 'chrome-320-real', flow)
+
+
+@pytest.mark.skipif(not CHROME_BINARY.is_file(), reason='Chrome unavailable')
+def test_scheme_a_a2_narrow_layout_and_plan_b_chrome(tmp_path):
+    """Regression: Scheme A unified tokens/weights, 320px chart range single-row,
+    320px unbroken negative withdraw, 390/320 cash first-screen currency readability,
+    Plan B normal vs preview-blocked single pending, and confirm modal account display."""
+    async def flow(send, evaluate, wait):
+        # 1. Verify unified Scheme A Light/Dark tokens and strict 400/500/600 weights on 320 & 1440
+        for w, h, mob in [(1440, 900, False), (320, 640, True)]:
+            for theme, exp_bg in [('light', '#F2F5FA'), ('dark', '#090E17')]:
+                await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': mob})
+                await send('Emulation.setTouchEmulationEnabled', {'enabled': mob})
+                await evaluate(f"document.documentElement.dataset.theme={theme!r};localStorage.setItem('mino_web_theme',{theme!r});window.dispatchEvent(new Event('resize'));")
+                await wait("document.querySelectorAll('.kpi').length === 8 && document.querySelectorAll('#chart-ranges button').length === 6")
+                audit = await evaluate("""(() => {
+                    const cs = getComputedStyle(document.body);
+                    const weights = new Set();
+                    document.querySelectorAll('body *').forEach(el => {
+                        const s = getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        if (s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0) {
+                            weights.add(s.fontWeight);
+                        }
+                    });
+                    const rangeBtns = [...document.querySelectorAll('#chart-ranges button')];
+                    const rangeTops = [...new Set(rangeBtns.map(b => Math.round(b.getBoundingClientRect().top)))];
+                    const minRangeH = Math.min(...rangeBtns.map(b => Math.round(b.getBoundingClientRect().height)));
+                    const minRangeW = Math.min(...rangeBtns.map(b => Math.round(b.getBoundingClientRect().width)));
+                    const cardR = document.querySelector('.chart-card').getBoundingClientRect();
+                    const allRangesInCard = rangeBtns.every(b => {
+                        const r = b.getBoundingClientRect();
+                        return r.left >= cardR.left - 0.5 && r.right <= cardR.right + 0.5 && b.scrollWidth <= b.clientWidth + 1;
+                    });
+                    const acctBtn = document.getElementById('account-menu-btn');
+                    const acctBtnR = acctBtn.getBoundingClientRect();
+                    const acctSvgR = acctBtn.querySelector('svg').getBoundingClientRect();
+                    return {
+                        meta: document.querySelector('meta[name="theme-color"]').content,
+                        varBg: cs.getPropertyValue('--bg').trim(),
+                        weights: [...weights].sort(),
+                        rangeRowCount: rangeTops.length,
+                        minRangeH,
+                        minRangeW,
+                        allRangesInCard,
+                        acctRightClearance: Math.round(innerWidth - acctBtnR.right),
+                        gearRightInset: Math.round(innerWidth - acctSvgR.right),
+                        overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                    };
+                })()""")
+                assert audit['meta'] == exp_bg and audit['varBg'].upper() == exp_bg, (w, theme, audit)
+                assert set(audit['weights']).issubset({'400', '500', '600'}), (w, theme, audit)
+                assert audit['rangeRowCount'] == 1 and audit['allRangesInCard'] and audit['overflowX'] == 0, (w, theme, audit)
+                assert audit['minRangeH'] >= (44 if mob else 32) and audit['minRangeW'] >= (44 if mob else 32), (w, theme, audit)
+                if mob:
+                    assert audit['acctRightClearance'] >= 4 and audit['gearRightInset'] == 12, (w, theme, audit)
+
+        # 1b. At 320px, verify '自定义' button is directly clickable (default visible, no scroll) and highlights when open
+        await send('Emulation.setDeviceMetricsOverride', {'width': 320, 'height': 640, 'deviceScaleFactor': 1, 'mobile': True})
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+        await evaluate("window.dispatchEvent(new Event('resize'))")
+        await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '自定义').click()")
+        await wait("!document.getElementById('chart-custom-panel').hidden && [...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '自定义').getAttribute('aria-expanded') === 'true'")
+        await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '自定义').click()")
+        await wait("document.getElementById('chart-custom-panel').hidden")
+
+        # 1c. Verify chart legend distinguishes unverified weekday gap vs verified holiday bridge vs mixed (never mislabels unverified gap as 休市缺口)
+        # Default acct_primary has unverified weekday gap (2026-12-16 -> 2026-12-18 missing 2026-12-17)
+        await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '全部').click()")
+        await wait("document.getElementById('chart-note').textContent.includes('缺失缺口')")
+        legend_unverified = await evaluate("document.getElementById('chart-note').textContent")
+        assert '缺失缺口' in legend_unverified and '休市缺口' not in legend_unverified, legend_unverified
+
+        # Mock holiday_bridge only -> legend shows 休市缺口 & 休市后首日; mixed -> 休市或缺失缺口
+        await evaluate(r"""(() => {
+            window.__origFetchGap = window.fetch;
+            window.__gapMode = 'holiday';
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                if (s.includes('/nav-history')) {
+                    const isMixed = window.__gapMode === 'mixed';
+                    const rows = [
+                        { date: '2026-12-14', nav: '1.100000', total_value: '110000.00', shares: '100000.00', pnl: '1000.00', period_return_pct: '0.00', is_anomalous_gap: false, gap_meta: { gap_type: 'continuous', is_anomalous_gap: false, gap_dates: [], calendar_verified: true }, metric_null_reasons: {} },
+                        { date: '2026-12-16', nav: '1.120000', total_value: '112000.00', shares: '100000.00', pnl: null, period_return_pct: '1.82', is_anomalous_gap: false, gap_meta: { gap_type: 'holiday_bridge', is_anomalous_gap: false, gap_dates: [], calendar_verified: true }, metric_null_reasons: {} },
+                    ];
+                    if (isMixed) {
+                        rows.push({ date: '2026-12-18', nav: '1.140000', total_value: '114000.00', shares: '100000.00', pnl: null, period_return_pct: '3.64', is_anomalous_gap: true, gap_meta: { gap_type: 'weekday_gap', is_anomalous_gap: true, gap_dates: ['2026-12-17'], calendar_verified: false }, metric_null_reasons: {} });
+                    }
+                    return new Response(JSON.stringify({ success: true, account: 'acct_primary', anchor: { date: '2026-12-14', nav: '1.100000' }, series: rows, history: [...rows].reverse() }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/overview')) {
+                    const r = await window.__origFetchGap(url, opts);
+                    const j = await r.json();
+                    j.latest_nav.cagr_pct = null;
+                    j.metric_null_reasons = Object.assign({}, j.metric_null_reasons, {});
+                    delete j.metric_null_reasons.cagr_pct;
+                    j.nav_blockers = null;
+                    const isTimeout = window.__refreshMode === 'timeout';
+                    j.sync_status = Object.assign({}, j.sync_status, {
+                        online_sync_at_bj: isTimeout ? '2026-12-29T14:30:00+08:00' : null,
+                        futu_refresh: {
+                            status: 'error',
+                            has_error: true,
+                            latest_error: isTimeout
+                                ? { error_code: 'FUTU_REFRESH_TIMEOUT', reason_summary: '富途刷新超时，系统将自动重试。' }
+                                : { reason_summary: '最近一次刷新未完成，系统将自动重试。' },
+                        },
+                    });
+                    return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/api/accounts') && !s.includes('/api/accounts/')) {
+                    const r = await window.__origFetchGap(url, opts);
+                    const j = await r.json();
+                    for (const a of (j.accounts || [])) {
+                        if (a.account_id === 'acct_primary') {
+                            a.sync_status = Object.assign({}, a.sync_status, {
+                                futu_refresh: {
+                                    status: 'error',
+                                    has_error: true,
+                                    latest_error: { reason_summary: '最近一次刷新未完成，系统将自动重试。' },
+                                },
+                            });
+                        }
+                    }
+                    return new Response(JSON.stringify(j), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchGap(url, opts);
+            };
+        })()""")
+        await evaluate("[...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '近一月').click()")
+        await wait("document.getElementById('chart-note').textContent.includes('休市缺口')")
+        legend_hol = await evaluate("document.getElementById('chart-note').textContent")
+        assert '休市缺口' in legend_hol and '休市后首日' in legend_hol, legend_hol
+        await evaluate("window.__gapMode='mixed'; [...document.querySelectorAll('#chart-ranges button')].find(b => b.textContent === '近三月').click()")
+        await wait("document.getElementById('chart-note').textContent.includes('休市或缺失缺口')")
+        # Trigger overview reload to test: CAGR without evidence != 不足整年, null nav_blockers != 无待核实,
+        # shared #refresh-notice shows concise '刷新未完成' + '查看同步' across Overview/Holdings/Cash while detail preserves Futu + auto-retry
+        await evaluate("window.__refreshMode='generic'; document.getElementById('investment-account').dispatchEvent(new Event('change'))")
+        await wait("document.querySelectorAll('.kpi-sub')[7]?.textContent === '暂无可靠数据'")
+        for nav_view in ('overview', 'holdings', 'cash'):
+            await evaluate(f"document.querySelector('#workspace-nav [data-view={nav_view}]').click()")
+            await wait(f"!document.getElementById('{nav_view}-view').hidden")
+            rn_snap = await evaluate("""({
+                hidden: document.getElementById('refresh-notice').hidden,
+                msg: document.querySelector('#refresh-notice .notice-msg')?.textContent || '',
+                btn: document.getElementById('refresh-go-settings')?.textContent?.trim() || '',
+                btnHidden: document.getElementById('refresh-go-settings')?.hidden ?? true,
+            })""")
+            assert rn_snap == {'hidden': False, 'msg': '刷新未完成', 'btn': '查看同步', 'btnHidden': False}, (nav_view, rn_snap)
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await wait("!document.getElementById('overview-view').hidden")
+        await evaluate("document.getElementById('snapshot-time').click()")
+        await wait("!document.getElementById('quality-popover').hidden")
+        pop_unknown = await evaluate("document.getElementById('quality-popover').innerText")
+        assert '状态待核实' in pop_unknown and '无待核实 · 写入正常' not in pop_unknown and '已回退最新快照' not in pop_unknown, pop_unknown
+        assert '富途同步' in pop_unknown and '刷新未完成 · 系统将自动重试' in pop_unknown and '刷新超时' not in pop_unknown, pop_unknown
+        await evaluate("document.getElementById('snapshot-time').click()")
+        # Verify Settings sync detail retains Futu source + auto-retry via #refresh-go-settings
+        await evaluate("document.getElementById('refresh-go-settings').click()")
+        await wait("!document.getElementById('settings-view').hidden && document.getElementById('refresh-notice').hidden")
+        settings_sync_txt = await evaluate("document.getElementById('settings-futu-list')?.innerText || ''")
+        assert '系统将自动重试' in settings_sync_txt and '同步异常' in settings_sync_txt, settings_sync_txt
+        await evaluate("document.querySelector('#workspace-nav [data-view=overview]').click()")
+        await wait("!document.getElementById('overview-view').hidden")
+        # Actual timeout evidence -> top bar shows '刷新超时' & popover keeps '刷新超时 · 系统将自动重试' + '最近同步'
+        await evaluate("window.__refreshMode='timeout'; document.getElementById('investment-account').dispatchEvent(new Event('change'))")
+        await wait("document.querySelector('#refresh-notice .notice-msg')?.textContent === '刷新超时'")
+        await evaluate("document.getElementById('snapshot-time').click()")
+        await wait("!document.getElementById('quality-popover').hidden")
+        pop_timeout = await evaluate("document.getElementById('quality-popover').innerText")
+        assert '富途同步' in pop_timeout and '刷新超时 · 系统将自动重试' in pop_timeout and '最近同步' in pop_timeout, pop_timeout
+        await evaluate("document.getElementById('snapshot-time').click()")
+        await evaluate("window.fetch = window.__origFetchGap")
+
+        # 2. Cash Flows: Normal Plan B vs preview-blocked / multi-pending / unknown state + 390/320 visibility & -¥3,704,820.00
+        await evaluate(r"""(() => {
+            window.__origFetchA2 = window.fetch;
+            window.__a2Mode = 'normal';
+            window.fetch = async (url, opts = {}) => {
+                const s = String(url);
+                if (s.includes('/api/accounts/acct_primary/cash-flows') && (!opts.method || opts.method === 'GET')) {
+                    const isBlocked = window.__a2Mode === 'blocked';
+                    const isMultiLeg = window.__a2Mode === 'multileg';
+                    const isMulti = window.__a2Mode === 'multi';
+                    const isUnknown = window.__a2Mode === 'unknown';
+                    const eff1 = {
+                        effect_id: 'eff-a2-1', record_id: 'cf-a2-1',
+                        state: isBlocked ? 'blocked' : 'pending',
+                        mode: isMultiLeg ? 'pending_choice' : 'record_only',
+                        outcome_kind: isBlocked ? 'failed' : 'pending',
+                        outcome_detail: isBlocked ? 'preview_blocked' : 'pending',
+                        deleted: false, flow_date: '2026-12-26', broker: isMultiLeg ? '中金财富' : '富途', currency: 'USD',
+                        flow_type: 'WITHDRAW', display_amount: '180000.00', remark: '跨行美元转出',
+                        can_confirm_effect: true, requires_external_action: isMultiLeg,
+                        requires_futu_posting: !isMultiLeg, requires_futu_voucher: false,
+                        futu_anomaly_reasons: [],
+                        operation_legs: isMultiLeg ? [{ broker: '中金财富', currency: 'USD', delta: '+20000.00' }] : [],
+                    };
+                    const eff2 = {
+                        effect_id: 'eff-a2-2', record_id: 'cf-a2-2',
+                        state: 'pending', mode: 'pending_choice', outcome_kind: 'pending', outcome_detail: 'pending',
+                        deleted: false, flow_date: '2026-12-22', broker: '中金财富', currency: 'CNY',
+                        flow_type: 'WITHDRAW', display_amount: '2400000.00', remark: '流动性调拨',
+                        can_confirm_effect: true, requires_external_action: true,
+                        requires_futu_posting: false, requires_futu_voucher: false,
+                        futu_anomaly_reasons: [], operation_legs: [],
+                    };
+                    const navBlockers = isUnknown
+                        ? { nav_paused: false, total_blocker_count: 0, pending_effect_count: 0, pending_fx_count: 0, fx_gap_count: 0, effects_available: false }
+                        : isMulti
+                            ? { nav_paused: true, total_blocker_count: 2, pending_effect_count: 2, pending_fx_count: 0, fx_gap_count: 0, effects_available: true }
+                            : { nav_paused: true, total_blocker_count: 1, pending_effect_count: 1, pending_fx_count: 0, fx_gap_count: 0, effects_available: true };
+                    return new Response(JSON.stringify({
+                        success: true, account: 'acct_primary', available_years: [2025, 2026], effects_available: !isUnknown,
+                        summary: { total_deposit_cny: '4419999.98', total_withdraw_cny: '-3704820.00', net_cny: '715179.98', completed_count: 2, pending_reconcile_count: 0 },
+                        nav_blockers: navBlockers,
+                        known_brokers: ['富途', '中金财富'],
+                        pending_effects: isUnknown ? [] : (isMulti ? [eff1, eff2] : [eff1]),
+                        items: [
+                            { record_id: 'cf-a2-1', flow_date: '2026-12-26', broker: isMultiLeg ? '中金财富' : '富途', currency: 'USD', flow_type: 'WITHDRAW', amount: '-180000.00', exchange_rate: '7.2490', cny_amount: '-1304820.00', source: 'manual', remark: '跨行美元转出', is_pending_reconcile: false, updated_at_utc: '2026-12-26T00:00:00Z', can_modify: true, can_confirm_effect: !isUnknown, delete_requires_reversal_choice: false, latest_effect: isUnknown ? null : { effect_id: 'eff-a2-1', state: isBlocked ? 'blocked' : 'pending', outcome_kind: isBlocked ? 'failed' : 'pending', outcome_detail: isBlocked ? 'preview_blocked' : 'pending' } },
+                            { record_id: 'cf-a2-2', flow_date: '2026-12-22', broker: '中金财富', currency: 'CNY', flow_type: 'WITHDRAW', amount: '-2400000.00', exchange_rate: '1.0000', cny_amount: '-2400000.00', source: 'manual', remark: '流动性调拨', is_pending_reconcile: false, updated_at_utc: '2026-12-22T00:00:00Z', can_modify: true, can_confirm_effect: isMulti, delete_requires_reversal_choice: false, latest_effect: isMulti ? { effect_id: 'eff-a2-2', state: 'pending', outcome_kind: 'pending', outcome_detail: 'pending' } : { effect_id: 'eff-a2-2', state: 'applied', outcome_kind: 'balance_adjusted', outcome_detail: 'applied_delta' } },
+                        ],
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                if (s.includes('/effects/eff-a2-1/preview') && opts.method === 'POST') {
+                    return new Response(JSON.stringify({
+                        success: true, preview_hash: 'h-opp', mode: 'apply_delta', target_source: 'manual',
+                        target_rows: [{ target: { broker: '中金财富', currency: 'USD' }, before: { quantity: '100000.00' }, target_quantity: '120000.00' }],
+                    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
+                return window.__origFetchA2(url, opts);
+            };
+        })()""")
+        await evaluate("document.querySelector('#workspace-nav [data-view=cash]').click(); document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('cash-nav-blocker-text').textContent === '富途出金待核实'")
+
+        for w, h in ((390, 844), (320, 640), (320, 568)):
+            await send('Emulation.setDeviceMetricsOverride', {'width': w, 'height': h, 'deviceScaleFactor': 1, 'mobile': True})
+            await send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+            await evaluate("window.scrollTo(0, 0); window.dispatchEvent(new Event('resize'))")
+            check = await evaluate("""(() => {
+                const stats = [...document.querySelectorAll('#cash-summary .cash-stat')];
+                const statInfos = stats.map(s => {
+                    const v = s.querySelector('.cash-stat-value');
+                    const vr = v.getBoundingClientRect();
+                    const lh = parseFloat(getComputedStyle(v).lineHeight || 20);
+                    const br = s.getBoundingClientRect();
+                    return {
+                        label: s.querySelector('.cash-stat-label')?.textContent || '',
+                        val: v.textContent,
+                        lines: Math.max(1, Math.round(vr.height / lh)),
+                        clipped: v.scrollWidth > v.clientWidth + 1,
+                        fontSize: parseFloat(getComputedStyle(v).fontSize),
+                        top: +br.top.toFixed(1),
+                        bottom: +br.bottom.toFixed(1),
+                        w: +br.width.toFixed(1),
+                    };
+                });
+                const pendingCard = stats[3];
+                const pendingCardR = pendingCard.getBoundingClientRect();
+                const pendingSubR = pendingCard.querySelector('.cash-stat-sub').getBoundingClientRect();
+                const blockerBtnR = document.getElementById('cash-blocker-focus').getBoundingClientRect();
+                const refreshEl = document.getElementById('refresh-notice');
+                const refreshBtn = document.getElementById('refresh-go-settings');
+                const refreshBtnR = refreshBtn ? refreshBtn.getBoundingClientRect() : null;
+                const cardR = document.getElementById('cash-table-card').getBoundingClientRect();
+                const c0 = document.querySelector('#cash-table tbody tr:first-child').cells[3];
+                const c1 = document.querySelector('#cash-table tbody tr:nth-child(2)').cells[3];
+                const subEl = document.getElementById('cash-nav-blocker-sub');
+                return {
+                    vpH: window.innerHeight,
+                    refreshVisible: !refreshEl.hidden,
+                    refreshBtnH: refreshBtnR ? +refreshBtnR.height.toFixed(1) : 0,
+                    blockerText: document.getElementById('cash-nav-blocker-text').textContent,
+                    blockerSub: subEl.textContent,
+                    blockerSubHidden: subEl.hidden,
+                    blockerBtn: document.getElementById('cash-blocker-focus').textContent.trim(),
+                    blockerBtnTop: +blockerBtnR.top.toFixed(1),
+                    blockerBtnBottom: +blockerBtnR.bottom.toFixed(1),
+                    blockerBtnH: +blockerBtnR.height.toFixed(1),
+                    pendingHidden: document.getElementById('cash-pending').hidden,
+                    labels: statInfos.map(x => x.label),
+                    statInfos,
+                    summaryPendingVal: pendingCard.querySelector('.cash-stat-value')?.textContent || '',
+                    summaryPendingSub: pendingCard.querySelector('.cash-stat-sub')?.textContent || '',
+                    summaryPendingTop: +pendingCardR.top.toFixed(1),
+                    summaryPendingBottom: +pendingCardR.bottom.toFixed(1),
+                    summaryPendingSubBottom: +pendingSubR.bottom.toFixed(1),
+                    sameScreenBoth: blockerBtnR.top >= 0 && blockerBtnR.bottom <= window.innerHeight && pendingSubR.top >= 0 && pendingSubR.bottom <= window.innerHeight,
+                    usdUnclipped: c0.getBoundingClientRect().right <= cardR.right + 0.5,
+                    cnyUnclipped: c1.getBoundingClientRect().right <= cardR.right + 0.5,
+                    colCount: document.querySelectorAll('#cash-table thead th').length,
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                };
+            })()""")
+            # Normal single pending + simultaneous independent refresh notice:
+            # Plan B top bar has NO duplicate 正式净值写入暂停 sub-line;
+            # 确认影响 and same-screen「全部待核实 / 正式净值写入暂停」MUST both fit within viewport at 390x844, 320x640, AND 320x568!
+            assert check['refreshVisible'] is True and check['refreshBtnH'] >= 44.0, (w, h, check)
+            assert check['blockerText'] == '富途出金待核实' and check['blockerSubHidden'] is True and check['blockerSub'] == '' and check['blockerBtn'] == '确认影响' and check['blockerBtnH'] >= 44.0, (w, h, check)
+            assert check['labels'] == ['净出入金', '入金', '出金', '全部待核实'], (w, h, check)
+            assert all(x['lines'] == 1 and not x['clipped'] for x in check['statInfos']), (w, h, check)
+            assert check['statInfos'][0]['fontSize'] > check['statInfos'][1]['fontSize'], (w, h, check)
+            assert check['statInfos'][2]['val'] == '-¥3,704,820.00', (w, h, check)
+            assert check['summaryPendingVal'] == '1\xa0笔' and check['summaryPendingSub'] == '正式净值写入暂停' and check['sameScreenBoth'] is True, (w, h, check)
+            if h <= 640:
+                assert abs(check['statInfos'][0]['top'] - check['statInfos'][1]['top']) <= 1.0, (w, h, check)
+            else:
+                assert check['statInfos'][0]['fontSize'] == 22.0 and check['statInfos'][0]['w'] > 300.0, (w, h, check)
+            assert check['pendingHidden'] is True and check['usdUnclipped'] and check['cnyUnclipped'] and check['colCount'] == 9 and check['overflowX'] == 0, (w, h, check)
+
+        # Clicking top blocker opens confirm modal directly and displays investment account name
+        await evaluate("document.getElementById('cash-blocker-focus').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        eff_sum = await evaluate("document.getElementById('effect-summary').textContent")
+        assert 'acct_primary' in eff_sum and '180,000.00' in eff_sum and 'USD' in eff_sum, eff_sum
+        await evaluate("document.querySelector('[data-close=effect-confirm-dialog]').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open")
+
+        # Opposite-sign correction leg (WITHDRAW with +20,000 delta) MUST use 调整余额 & 本次变动 (NOT 扣减美元余额 / 出金!)
+        await evaluate("window.__a2Mode='multileg'; document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('cash-nav-blocker-text').textContent === '中金财富出金待核实'")
+        await evaluate("document.getElementById('cash-blocker-focus').click()")
+        await wait("document.getElementById('effect-confirm-dialog').open")
+        assert await evaluate("document.querySelector('#effect-action option[value=\"apply_delta\"]').textContent") == '调整余额'
+        await evaluate("document.getElementById('effect-action').value='apply_delta'; document.getElementById('effect-action').dispatchEvent(new Event('change'))")
+        await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('本次变动')")
+        opp_lines = await evaluate("[...document.querySelectorAll('#effect-preview-detail .cf-line')].map(el => el.textContent)")
+        assert any('本次变动' in x and '+20,000.00' in x for x in opp_lines) and not any('出金' in x for x in opp_lines), opp_lines
+        await evaluate("document.querySelector('[data-close=effect-confirm-dialog]').click()")
+        await wait("!document.getElementById('effect-confirm-dialog').open")
+
+        # Verify remaining 3 states: preview-blocked (both 390x844 AND 320x568), multi-pending, and unknown state ALL retain consequence sub-line!
+        await evaluate("window.__a2Mode='blocked'; document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('cash-nav-blocker-text').textContent.includes('预览受阻')")
+        for bw, bh in ((390, 844), (320, 568)):
+            await send('Emulation.setDeviceMetricsOverride', {'width': bw, 'height': bh, 'deviceScaleFactor': 1, 'mobile': True})
+            await evaluate("window.scrollTo(0, 0); window.dispatchEvent(new Event('resize'))")
+            blocked_snap = await evaluate("""(() => {
+                const sub = document.getElementById('cash-nav-blocker-sub');
+                const btnR = document.getElementById('cash-blocker-focus').getBoundingClientRect();
+                const c4SubR = document.querySelectorAll('#cash-summary .cash-stat-sub')[3].getBoundingClientRect();
+                return {
+                    text: document.getElementById('cash-nav-blocker-text').textContent,
+                    sub: sub.textContent,
+                    subHidden: sub.hidden,
+                    btn: document.getElementById('cash-blocker-focus').textContent.trim(),
+                    btnH: +btnR.height.toFixed(1),
+                    c4SubBottom: +c4SubR.bottom.toFixed(1),
+                    vpH: window.innerHeight,
+                    overflowX: Math.max(0, document.documentElement.scrollWidth - innerWidth),
+                };
+            })()""")
+            assert blocked_snap['text'] == '预览受阻 · 需重新核对 · 富途出金' and blocked_snap['sub'] == '正式净值写入暂停' and blocked_snap['subHidden'] is False and blocked_snap['btn'] == '确认影响' and blocked_snap['btnH'] >= 44.0 and blocked_snap['c4SubBottom'] <= bh and blocked_snap['overflowX'] == 0, (bw, bh, blocked_snap)
+
+        await send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True})
+        await evaluate("window.dispatchEvent(new Event('resize'))")
+
+        await evaluate("window.__a2Mode='multi'; document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('cash-nav-blocker-text').textContent.includes('2')")
+        multi_snap = await evaluate("({ text: document.getElementById('cash-nav-blocker-text').textContent, sub: document.getElementById('cash-nav-blocker-sub').textContent, subHidden: document.getElementById('cash-nav-blocker-sub').hidden, btn: document.getElementById('cash-blocker-focus').textContent.trim(), pendingBars: document.querySelectorAll('#cash-pending .cash-pending-bar').length })")
+        assert multi_snap == {'text': '2\xa0笔外部现金流待核实', 'sub': '正式净值写入暂停', 'subHidden': False, 'btn': '查看待办', 'pendingBars': 2}, multi_snap
+
+        await evaluate("window.__a2Mode='unknown'; document.getElementById('cash-year').dispatchEvent(new Event('change'))")
+        await wait("document.getElementById('cash-nav-blocker-text').textContent.includes('暂不可用')")
+        unknown_snap = await evaluate("({ text: document.getElementById('cash-nav-blocker-text').textContent, sub: document.getElementById('cash-nav-blocker-sub').textContent, subHidden: document.getElementById('cash-nav-blocker-sub').hidden, btn: document.getElementById('cash-blocker-focus').textContent.trim(), card4Val: document.querySelectorAll('#cash-summary .cash-stat-value')[3]?.textContent || '', card4Sub: document.querySelectorAll('#cash-summary .cash-stat-sub')[3]?.textContent || '' })")
+        assert unknown_snap == {'text': '现金影响状态暂不可用', 'sub': '净值写入状态待核实', 'subHidden': False, 'btn': '查看待办', 'card4Val': '—', 'card4Sub': '净值写入状态待核实'}, unknown_snap
+
+        await evaluate("window.fetch = window.__origFetchA2")
+        await send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        await send('Emulation.setDeviceMetricsOverride', {'width': 1440, 'height': 900, 'deviceScaleFactor': 1, 'mobile': False})
+
+    run_chrome_flow(tmp_path, flow)

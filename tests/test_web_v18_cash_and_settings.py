@@ -40,15 +40,16 @@ def test_v18_cash_preview_delta_zero_missing_multi_target_and_filter_summary_chr
         await evaluate("[...[...document.querySelectorAll('#cash-table tbody tr')].find(r=>r.textContent.includes('已含测试')).querySelectorAll('button')].find(b=>b.textContent==='确认影响').click()")
         await wait("document.getElementById('effect-confirm-dialog').open")
         await evaluate("document.getElementById('effect-action').value='already_reflected';document.getElementById('effect-action').dispatchEvent(new Event('change'))")
-        await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('本次变化')")
+        await wait("!document.getElementById('effect-confirm').disabled && document.getElementById('effect-preview-detail').textContent.includes('原余额')")
         prev_included = await evaluate("""(() => {
             const lines = [...document.querySelectorAll('#effect-preview-detail .cf-line')].map(el => el.textContent);
             const total = document.querySelector('#effect-preview-detail .cf-total')?.textContent || '';
             return { summary: document.getElementById('effect-summary').textContent, lines, total };
         })()""")
         assert '500.00' in prev_included['summary'], prev_included
-        assert any('当前余额' in x and '0.00' in x for x in prev_included['lines']), prev_included
-        assert any('本次变化' in x and '0.00' in x for x in prev_included['lines']), prev_included
+        assert any('原余额' in x and '0.00' in x for x in prev_included['lines']), prev_included
+        assert any('本次变动' in x and '0.00' in x for x in prev_included['lines']), prev_included
+        assert not any('入金' in x or '出金' in x for x in prev_included['lines']), prev_included
         assert not any('500.00' in x for x in prev_included['lines']), prev_included
         assert '0.00' in prev_included['total'], prev_included
 
@@ -78,7 +79,7 @@ def test_v18_cash_preview_delta_zero_missing_multi_target_and_filter_summary_chr
         assert '仅看出金' in sum_info['sub0'], sum_info
         assert '0.00' in sum_info['depVal'] and '-¥100.00' in sum_info['wdVal'], sum_info
         assert '2\u00a0笔' == sum_info['pendingVal'], sum_info
-        assert '净值写入已暂停' in sum_info['pendingSub'], sum_info
+        assert '正式净值写入暂停' in sum_info['pendingSub'], sum_info
         assert '查看筛选外待办 1\u00a0笔' in sum_info['jumpText'], sum_info
 
         # Clicking off-filter jump restores full filter and reveals hidden pending item
@@ -1187,7 +1188,7 @@ def test_v18_r2_review_findings_02_to_09_and_effects_unavailable_chrome(tmp_path
         await evaluate("window.__r2.effectsUnavailableWithFx=true;document.getElementById('cash-year').dispatchEvent(new Event('change'))")
         await wait("document.querySelectorAll('#cash-summary .cash-stat-value')[3]?.textContent === '—'")
         sub_txt = await evaluate("document.querySelectorAll('#cash-summary .cash-stat-sub')[3].textContent")
-        assert '净值写入已暂停' in sub_txt and '现金影响待核实' in sub_txt, sub_txt
+        assert '正式净值写入暂停' in sub_txt and '现金影响待核实' in sub_txt, sub_txt
         await evaluate("window.__r2.effectsUnavailableWithFx=false;document.getElementById('cash-year').dispatchEvent(new Event('change'))")
         await wait("document.querySelectorAll('#cash-summary .cash-stat-value')[3]?.textContent !== '—'")
 
@@ -1678,7 +1679,7 @@ def test_v18_r3_filter_failure_scope_consistency_and_overlap_unknown_chrome(tmp_
                 search: window.location.search,
             };
         })()""")
-        assert '8,000.00' in after_fail['net'] and '当前筛选' in after_fail['scope'] and '仅看出金' not in after_fail['scope'], after_fail
+        assert '8,000.00' in after_fail['net'] and '筛选后' in after_fail['scope'] and '仅看出金' not in after_fail['scope'], after_fail
         assert after_fail['typeVal'] == '' and 'dir=WITHDRAW' not in after_fail['search'], after_fail
 
         # #03: Single manual deposit edited to USD pending_fx (in BOTH pending_effects and pending_fx_count=1)
@@ -2363,6 +2364,9 @@ def test_v18_r4_protected_409_readonly_futu_claimed_voucher_and_delete_nav_risk_
                 if (s.includes('/cf_p5_a/delete-preview') && m === 'POST') {
                     return new Response(JSON.stringify({ success: true, will_create_effect: true, requires_reversal_choice: true, mode: 'apply', target_rows: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
                 }
+                if (s.includes('/cf_p5_b/delete-preview') && m === 'POST') {
+                    return new Response(JSON.stringify({ success: true, will_create_effect: true, requires_reversal_choice: false, mode: 'record_only', target_rows: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+                }
                 if (s.includes('/cf_p6_futu/delete-preview') && m === 'POST') {
                     return new Response(JSON.stringify({ success: true, will_create_effect: true, requires_reversal_choice: false, mode: 'record_only', target_rows: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
                 }
@@ -2377,25 +2381,50 @@ def test_v18_r4_protected_409_readonly_futu_claimed_voucher_and_delete_nav_risk_
         await wait("document.querySelector('tr[data-record-id=\"cf_p5_a\"]') !== null")
 
         # --- #07: Delete dialog conditional NAV-pause disclosure ---
-        # (a) Manual with prior effect (will_create_effect=true, mode=apply)
+        # (a) Manual with prior effect (will_create_effect=true, requires_reversal_choice=true)
         await evaluate("document.querySelector('tr[data-record-id=\"cf_p5_a\"] button[data-action=\"delete\"]').click()")
         await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('delete-reversal-wrap').hidden")
-        assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('若删除核对未能自动闭环，将暂停本账户后续正式净值写入')") is True
+        assert await evaluate("(() => { const t = document.getElementById('cash-delete-note').textContent; return t.includes('余额冲销待办') && t.includes('核对前暂停正式净值写入') && t.includes('删除不可撤销') && t.includes('不自动重算历史净值'); })()") is True
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open")
 
-        # (b) Futu with prior effect (will_create_effect=true, mode=record_only)
-        await evaluate("document.querySelector('tr[data-record-id=\"cf_p6_futu\"] button[data-action=\"delete\"]').click()")
-        await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
-        assert await evaluate("document.getElementById('cash-delete-note').textContent.includes('富途流水不冲销余额') && document.getElementById('cash-delete-note').textContent.includes('若删除核对未能自动闭环') && document.getElementById('delete-preview-card').textContent.includes('暂停')") is True
-        await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
-        await wait("!document.getElementById('delete-confirm-dialog').open")
+        # (b) Record-only (will_create_effect=true, requires_reversal_choice=false) for BOTH Futu and manual:
+        # full risk appears ONCE in #cash-delete-note, #delete-preview-card & status row stay hidden/empty, MUST NOT claim 余额冲销待办
+        for rec_id, expected_no_rev in (('cf_p6_futu', '富途流水不冲销余额'), ('cf_p5_b', '本次不冲销现金余额')):
+            await evaluate(f"document.querySelector('tr[data-record-id=\"{rec_id}\"] button[data-action=\"delete\"]').click()")
+            await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
+            ro_snap = await evaluate("""(() => {
+                const dlg = document.getElementById('delete-confirm-dialog');
+                const note = document.getElementById('cash-delete-note').textContent;
+                const card = document.getElementById('delete-preview-card');
+                const statusRow = document.getElementById('delete-status-row');
+                const dlgText = dlg.innerText || dlg.textContent || '';
+                return {
+                    note,
+                    cardHidden: card.hidden,
+                    cardFlat: card.classList.contains('is-flat'),
+                    cardText: card.textContent.trim(),
+                    revHidden: document.getElementById('delete-reversal-wrap').hidden,
+                    statusRowHidden: statusRow.hidden,
+                    noRevCount: (dlgText.match(/不冲销/g) || []).length,
+                    reconcileCount: (dlgText.match(/生成核对记录/g) || []).length,
+                };
+            })()""")
+            assert ro_snap['cardHidden'] is True and ro_snap['cardFlat'] is False and ro_snap['cardText'] == '', (rec_id, ro_snap)
+            assert ro_snap['revHidden'] is True and ro_snap['statusRowHidden'] is True, (rec_id, ro_snap)
+            assert ro_snap['noRevCount'] == 1 and ro_snap['reconcileCount'] == 1, (rec_id, ro_snap)
+            assert expected_no_rev in ro_snap['note'], (rec_id, ro_snap)
+            assert '删除不可撤销' in ro_snap['note'] and '不自动重算历史净值' in ro_snap['note'], (rec_id, ro_snap)
+            assert '删除后将生成核对记录' in ro_snap['note'] and '核对前暂停正式净值写入' in ro_snap['note'], (rec_id, ro_snap)
+            assert '余额冲销待办' not in ro_snap['note'], (rec_id, ro_snap)
+            await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
+            await wait("!document.getElementById('delete-confirm-dialog').open")
 
         # (c) No prior effect (will_create_effect=false, mode=none) -> MUST NOT claim NAV pause!
         await evaluate("document.querySelector('tr[data-record-id=\"cf_p7_none\"] button[data-action=\"delete\"]').click()")
         await wait("document.getElementById('delete-confirm-dialog').open && !document.getElementById('cash-delete-submit').disabled")
         none_txt = await evaluate("({ note: document.getElementById('cash-delete-note').textContent, card: document.getElementById('delete-preview-card').textContent })")
-        assert '暂停' not in none_txt['note'] and '暂停' not in none_txt['card'] and '无需额外核对' in none_txt['card'], none_txt
+        assert '暂停' not in none_txt['note'] and '暂停' not in none_txt['card'] and '不冲销现金余额' in none_txt['note'], none_txt
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open")
 
@@ -3180,7 +3209,7 @@ def test_v18_r6b_dup_identity_uncertain_create_stale_switch_and_single_notice_ch
             };
         })()""")
         assert del_ui['amtText'] == '+1,000.00 CNY' and del_ui['amtSize'] >= 20, del_ui
-        assert '2026-12-18' in del_ui['metaText'] and 'IBKR' in del_ui['metaText'] and '删除不可撤销' in del_ui['note'] and '不自动重算历史净值' in del_ui['note'], del_ui
+        assert '2026-12-18' in del_ui['metaText'] and 'IBKR' in del_ui['metaText'] and '删除不可撤销' in del_ui['note'] and '不自动重算历史净值' in del_ui['note'] and '核对前暂停正式净值写入' in del_ui['note'], del_ui
         await evaluate("document.querySelector('[data-close=delete-confirm-dialog]').click()")
         await wait("!document.getElementById('delete-confirm-dialog').open")
 
@@ -3857,15 +3886,16 @@ def test_v18_r8_nav_blocker_ordering_and_same_note_recheck_preservation_chrome(t
             snap = await evaluate("""({
                 cashBlockerHidden: document.getElementById('cash-nav-blocker').hidden,
                 cashBlockerText: document.getElementById('cash-nav-blocker-text').textContent,
+                cashBlockerSub: document.getElementById('cash-nav-blocker-sub').textContent,
                 ovBlockerHidden: document.getElementById('overview-nav-blocker').hidden,
                 ovBlockerText: document.getElementById('overview-nav-blocker-text').textContent,
                 staleHidden: document.getElementById('cash-stale-bar').hidden,
                 card4Sub: document.querySelectorAll('#cash-summary .cash-stat-sub')[3]?.textContent || '',
             })""")
             assert snap['cashBlockerHidden'] is False and snap['ovBlockerHidden'] is False, (ov_mode, snap)
-            assert '1\xa0项待处理阻断' in snap['cashBlockerText'] and '净值写入已暂停' in snap['cashBlockerText'], (ov_mode, snap)
-            assert '1\xa0项待处理阻断' in snap['ovBlockerText'] and '净值写入已暂停' in snap['ovBlockerText'], (ov_mode, snap)
-            assert snap['staleHidden'] is False and '净值写入已暂停' in snap['card4Sub'], (ov_mode, snap)
+            assert '1\xa0项待核实' in snap['cashBlockerText'] and '正式净值写入暂停' in snap['cashBlockerSub'], (ov_mode, snap)
+            assert '1\xa0项待核实' in snap['ovBlockerText'] and '正式净值写入暂停' in snap['ovBlockerText'], (ov_mode, snap)
+            assert snap['staleHidden'] is False and '正式净值写入暂停' in snap['card4Sub'], (ov_mode, snap)
 
         # --- #01b: Same-note parallel recheck (before AND after overview finishes) ---
         await evaluate("window.__r8a.phase = '01b'")
