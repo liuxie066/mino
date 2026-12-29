@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.51 - 2026-12-29
+
+- Unify light and dark themes across Mino Web and keep chart ranges, signed amounts and currencies readable on narrow screens (#199).
+- Open cash flow confirmation directly from a single pending item and show the account, balance impact and any pause in NAV updates. Clarify refresh errors and deletion consequences (#199).
+
 ## 0.2.50 - 2026-12-28
 
 - Batch OpenD trading calendar requests, isolate each operation’s calendar lookup, and show the upstream cause when a lookup fails (#192).
