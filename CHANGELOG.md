@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.53 - 2026-12-30
+
+- Guide daily NAV automation setup, detect missing days, recalculate gaps from historical evidence, and flag coverage issues on the overview page (#197).
+
 ## 0.2.52 - 2026-12-30
 
 - Refine daily NAV Feishu receipt formatting (#201).
