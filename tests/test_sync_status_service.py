@@ -13,7 +13,7 @@ from src.app.futu_balance_sync_service import (
 )
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import NavWriteContext
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.app.sync_status_service import SyncStatusService
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,

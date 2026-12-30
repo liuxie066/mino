@@ -706,7 +706,7 @@ def _register_schemas(registry: SchemaRegistry) -> None:
 
     for aud_act, desc in (
         ("holdings", "Holdings workflow audit, reconcile, changes, cases, resolve, recover, and events."),
-        ("cash-flow", "Cash-flow ledger audit: duplicates, reconcile, fx-evidence, review, and effects."),
+        ("cash-flow", "Cash-flow ledger audit: duplicates, reconcile, review, and effects."),
         ("receipts", "Durable notification receipt outbox dispatch and resolution."),
         ("events", "Combined Feishu Bitable event ingress status, subscribe, and listen."),
         ("compensation", "List and retry durable compensation tasks."),
@@ -1045,13 +1045,6 @@ def register_admin_resource(
     p_acf_rec.add_argument("--apply", action="store_true")
     p_acf_rec.add_argument("--confirm", action="store_true")
     p_acf_rec.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_reconcile, command_label="mino admin audit cash-flow reconcile"), needs_service=False)
-
-    p_acf_fx = acf_sub.add_parser("fx-evidence", parents=[shared_parent], help="Import legacy local FX confirmation evidence.")
-    acf_fx_sub = p_acf_fx.add_subparsers(dest="cash_flow_fx_cmd", metavar="<op>")
-    p_acf_fxi = acf_fx_sub.add_parser("import-legacy", parents=[shared_parent])
-    p_acf_fxi.add_argument("--legacy-db", default=None)
-    p_acf_fxi.add_argument("--confirm", action="store_true")
-    p_acf_fxi.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_fx_import_legacy, command_label="mino admin audit cash-flow fx-evidence import-legacy"), needs_service=False)
 
     p_acf_rev = acf_sub.add_parser("review", parents=[shared_parent], help="Scan and show unresolved effects.")
     p_acf_rev.add_argument("--account", default=None)

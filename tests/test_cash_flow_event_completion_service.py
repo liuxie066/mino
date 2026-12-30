@@ -8,7 +8,7 @@ from src.app.cash_flow_event_completion_service import (
     CASH_FLOW_ATTENTION_RECEIPT_TYPE,
     CashFlowEventCompletionService,
 )
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 
 
 class _CashFlowStorage:

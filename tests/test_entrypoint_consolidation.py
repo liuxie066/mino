@@ -4,7 +4,7 @@ import pytest
 
 from scripts import mino
 from scripts import nav_history_repair
-from scripts.migrate_schema import parse_docs_schema, run_schema_check, schema_expectations
+from scripts.migrate_schema import run_schema_check, schema_expectations
 from src.feishu.contracts import TABLE_CONTRACTS
 
 
@@ -42,7 +42,6 @@ def test_nav_history_repair_runs_patch_module(monkeypatch):
     assert captured["args"].patch_file == "audit/x.json"
     assert captured["args"].mode == "strong-consistency-gap"
     assert captured["args"].apply is True
-    assert captured["args"].validate_level == "basic"
     assert captured["args"].validate_scope == "changed"
 
 
@@ -139,27 +138,6 @@ def test_schema_expectations_are_available_from_migrate_schema():
     assert "flow_type" in result["tables"]["cash_flow"]["required"]
     assert "dedup_key" in result["tables"]["cash_flow"]["required"]
     assert "price_cache" not in result["tables"]
-
-
-def test_docs_schema_field_parser_ignores_non_field_backticks():
-    specs = parse_docs_schema()
-
-    assert "price_cache" not in specs
-    assert "flow_type" in specs["cash_flow"].required
-    assert "direction" not in specs["cash_flow"].required
-    assert "broker" in specs["cash_flow"].required
-    assert "exchange_rate_date" not in specs["cash_flow"].optional
-    assert specs["cash_flow"].forbidden == {
-        "exchange_rate_date",
-        "exchange_rate_source",
-        "exchange_rate_evidence_type",
-    }
-    assert "total_value" in specs["nav_history"].required
-    assert "exchange_fund" not in specs["holdings"].optional
-    assert "otc_fund" not in specs["holdings"].optional
-    assert "asset_type" not in specs["holdings_snapshot"].required
-    assert specs["transactions"].role == "optional"
-    assert specs["cash_flow"].role == "core"
 
 
 def test_schema_check_does_not_block_on_missing_optional_tables(monkeypatch):

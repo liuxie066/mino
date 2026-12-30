@@ -219,7 +219,7 @@ def test_empty_v1_and_v2_cold_start_retry_preserves_schema_version_and_write_seq
     from datetime import date
     from src import config
     from src.app.cash_flow_effect_store import CashFlowEffectStore
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.storage.sqlite.backup import init_sqlite_storage
     from src.storage.sqlite.migrations import verify_schema_readonly
 

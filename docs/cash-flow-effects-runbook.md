@@ -12,14 +12,6 @@ delivery. The existing durable compensation log owns compensation task state.
 2. Configure one persistent `data.dir`, `cash_flow.effects.db_path`, immutable
    `cash_flow.effects.cutover_date`, `futu.profiles`, and the existing
    canonical `feishu.agent.app_id` / `feishu.agent.open_id` receipt values.
-   On upgrade, confirmations in the default `cash_flow_effects.sqlite3` are
-   imported idempotently into `mino_operation_state.sqlite3` by NAV preflight.
-   For a non-default legacy DB path, import it before enabling timers:
-
-   ```bash
-   mino admin audit cash-flow fx-evidence import-legacy \
-     --legacy-db /persistent/path/cash_flow_effects.sqlite3 --confirm --json
-   ```
 3. Preview and apply the Feishu schema migration:
 
    ```bash

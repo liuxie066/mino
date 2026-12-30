@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from src.app.nav_receipt_outbox_service import NavReceiptOutboxService
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.app.operation_state import (
     CashFlowEventMixin,
     FxConfirmationMixin,
@@ -14,7 +14,6 @@ from src.app.operation_state import (
     OperationReceiptMixin,
     OperationStateBase,
 )
-from src.app.cash_flow_effect_store import CashFlowEffectStore
 
 
 def test_operation_state_mixins_have_disjoint_method_names():
@@ -276,65 +275,3 @@ def test_nav_receipt_sender_exception_stays_unknown_on_repeat(tmp_path):
     assert service.enqueue_and_dispatch(payload)["status"] == "unknown"
     assert service.enqueue_and_dispatch(payload)["status"] == "unknown"
     assert attempts == [payload]
-
-
-def test_legacy_fx_confirmation_import_is_explicit_and_idempotent(tmp_path):
-    legacy = CashFlowEffectStore.initialize(
-        cutover_date="2026-07-01",
-        db_path=tmp_path / "effects.sqlite3",
-    )
-    legacy.record_fx_confirmation(
-        record_id="rec_legacy",
-        source_hash="hash_legacy",
-        exchange_rate="7.1",
-        exchange_rate_date="2026-07-01",
-        exchange_rate_source="provider:legacy",
-        exchange_rate_evidence_type="provider",
-        cny_amount="71",
-        confirmation={"operator": "legacy"},
-    )
-    store = OperationStateStore(tmp_path / "operations.sqlite3")
-
-    first = store.import_legacy_fx_confirmations(legacy.db_path)
-    second = store.import_legacy_fx_confirmations(legacy.db_path)
-
-    assert first == {"scanned": 1, "imported": 1}
-    assert second == {"scanned": 1, "imported": 0}
-    assert (
-        store.latest_fx_confirmation("rec_legacy")["exchange_rate_source"]
-        == "provider:legacy"
-    )
-
-
-def test_default_operation_store_auto_imports_default_legacy_fx_confirmations(
-    tmp_path,
-    monkeypatch,
-):
-    from src import config
-
-    legacy_path = tmp_path / "cash_flow_effects.sqlite3"
-    legacy = CashFlowEffectStore.initialize(
-        cutover_date="2026-07-01",
-        db_path=legacy_path,
-    )
-    legacy.record_fx_confirmation(
-        record_id="rec_upgrade",
-        source_hash="hash_upgrade",
-        exchange_rate="7.1",
-        exchange_rate_date="2026-07-01",
-        exchange_rate_source="provider:legacy",
-        exchange_rate_evidence_type="provider",
-        cny_amount="71",
-        confirmation={"operator": "legacy"},
-    )
-    monkeypatch.setattr(config, "get_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(
-        CashFlowEffectStore,
-        "resolve_db_path",
-        staticmethod(lambda db_path=None: legacy_path),
-    )
-
-    store = OperationStateStore()
-    store.import_default_legacy_fx_confirmations()
-
-    assert store.latest_fx_confirmation("rec_upgrade")["source_hash"] == "hash_upgrade"

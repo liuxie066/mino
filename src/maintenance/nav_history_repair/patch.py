@@ -1052,12 +1052,6 @@ def main(argv=None):
     action.add_argument("--rollback-journal")
     ap.add_argument("--backup-file", default=None, help="where to write backup JSON before apply")
     ap.add_argument("--no-validate", action="store_true")
-    ap.add_argument(
-        "--validate-level",
-        choices=["basic", "full"],
-        default="basic",
-        help="compatibility option; both levels enforce canonical invariants",
-    )
     ap.add_argument("--validate-scope", choices=["changed", "patched", "all"], default="changed")
     args = ap.parse_args(argv)
     return run(args)

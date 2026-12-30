@@ -471,7 +471,7 @@ def test_nav_calendar_sdk_import_oserror_fails_closed_sanitized_without_retry(
     import builtins
 
     from src.app.nav_history_receipt_service import NavHistoryReceiptService
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.service.application import PortfolioService
 
     nav_scope_config(["lx"])
@@ -516,7 +516,7 @@ def test_nav_calendar_sdk_import_oserror_fails_closed_sanitized_without_retry(
 def test_daily_nav_job_downstream_failure_keeps_selected_date_without_requerying_calendar(
     monkeypatch, tmp_path, nav_scope_config
 ):
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.service.application import PortfolioService
 
     nav_scope_config(["lx"])

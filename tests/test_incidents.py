@@ -14,7 +14,7 @@ import pytest
 from src import config as app_config
 from src.app.cash_flow_effect_store import CashFlowEffectStore
 from src.app.incident_service import IncidentService, _open_sqlite_readonly
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.cli.main import main as cli_main
 from src.domain.incidents import (
     EMPTY_BASELINE_CURSOR,

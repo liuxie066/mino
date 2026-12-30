@@ -44,14 +44,12 @@ class BatchPricePlanner:
         accept_stale_when_closed: bool = False,
         max_stale_after_expiry_sec: int = 0,
         force_refresh: bool = False,
-        use_concurrent: bool = True,
         skip_us: bool = False,
         use_cache_only: bool = False,
         deadline: float | None = None,
     ) -> Dict[str, Dict]:
         """Fetch quotes without allowing work to outlive the caller deadline."""
         with batch_fetched_at_scope(bj_now_naive().isoformat()):
-            del use_concurrent  # compatibility flag; deadline safety requires synchronous ownership
             name_map = name_map or {}
             original_by_canonical: Dict[str, List[str]] = {}
             primary_by_canonical: Dict[str, str] = {}
@@ -167,8 +165,6 @@ class BatchPricePlanner:
         self,
         codes: List[str],
         name_map: Dict[str, str],
-        max_workers: int = 5,
-        _nested: bool = False,
         asset_type_map: Dict[str, Any] | None = None,
         deadline: float | None = None,
         *,
@@ -176,7 +172,6 @@ class BatchPricePlanner:
         market_closed_ttl_multiplier: float = 1.0,
     ) -> Dict[str, Dict]:
         """Fetch non-US quotes via bounded Tencent batch, then sequential fallback."""
-        del max_workers, _nested
         results: Dict[str, Dict] = {}
         errors: List[str] = []
 

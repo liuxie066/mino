@@ -9,7 +9,7 @@ from src import config
 from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 
 from .nav_history_receipt_service import NavHistoryReceiptService
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 from .receipt_delivery import receipt_outcome
 
 

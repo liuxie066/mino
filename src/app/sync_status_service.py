@@ -26,7 +26,7 @@ from src.app.cash_flow_fx_confirmation import evaluate_cash_flow_fx_confirmation
 from src.app.compensation_service import CompensationService
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import evaluate_nav_finality
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
     cash_flow_generated_fingerprint,

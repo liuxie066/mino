@@ -130,7 +130,7 @@ def test_real_cli_normalizes_backend_before_any_side_effect(tmp_path, backend, e
 
 
 def test_feishu_scan_skips_sqlite_guard_and_backfill(tmp_path, monkeypatch):
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     monkeypatch.setenv('MINO_STORAGE_BACKEND', 'Feishu')
     monkeypatch.setenv('MINO_DATA_DIR', str(tmp_path))
     (tmp_path/'pm_operation_state.sqlite3').write_bytes(b'fictional legacy sentinel')

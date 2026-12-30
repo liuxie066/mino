@@ -1057,7 +1057,7 @@ def test_r1_deepreview_v8_edge_cases_chrome(tmp_path, monkeypatch):
                 "INSERT INTO cash_flow(record_id,flow_date,account,broker,amount,currency,flow_type,exchange_rate,cny_amount,source,remark,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,'7.20','720.00','manual','2026美元已完成',?,?)",
                 ('cf-usd-2026', '2026-12-18', 'acct_primary', '中金财富', '100', 'USD', 'DEPOSIT', '2026-12-18T01:00:00Z', '2026-12-18T01:00:00Z'),
             )
-        from src.app.operation_state_store import OperationStateStore
+        from src.app.operation_state import OperationStateStore
         OperationStateStore(db_path=settings.operation_state_db_path, data_dir=settings.data_dir)
         with sqlite3.connect(settings.operation_state_db_path) as odb:
             odb.execute("DELETE FROM futu_refresh_inbox")

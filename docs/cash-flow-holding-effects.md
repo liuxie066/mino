@@ -257,10 +257,7 @@ effects cutover。`confirmation_json` 与第 13 节相同，只保存未认证�
 generated fields 后续被修改时，旧 `source_hash` 的确认不得继续使用；
 重新 reconcile 和确认后才可通过 gate。
 
-默认 effects DB 路径升级时，旧确认会在 NAV preflight 中幂等迁移。
-自定义旧库路径必须先执行
-`pm cash-flow fx-evidence import-legacy --legacy-db PATH --confirm`，再启用 NAV
-timer。repository 级 provider `fx_rates` 只允许 dry-run；没有 application
+repository 级 provider `fx_rates` 只允许 dry-run；没有 application
 readback 与本地确认编排时拒绝真实 apply。
 
 ### 5.7 `cash_flow_effect_receipts`

@@ -13,7 +13,7 @@ from .cash_flow_event_service import (
     CashFlowEventTargetMismatch,
     normalize_cash_flow_event,
 )
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 
 
 MAX_CASH_FLOW_EVENT_ATTEMPTS = 4

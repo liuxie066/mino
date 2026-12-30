@@ -8,6 +8,7 @@ from ...feishu_client import FeishuBatchWriteError
 from ...models import NAVHistory
 from ...process_lock import nav_history_lock_key, process_lock
 from ..contracts import get_table_contract
+from ._helpers import list_records_optional_updated_at
 
 
 class NavHistoryReadIntegrityError(ValueError):
@@ -47,9 +48,6 @@ class NavHistoryRepository:
     NAV_CANONICAL_PROJECTION_FIELDS: List[str] = [
         field.name for field in get_table_contract('nav_history').fields
     ]
-    # Compatibility alias for callers that historically inspected this name.
-    # The projection is now the complete canonical row, not a lossy index row.
-    NAV_INDEX_PROJECTION_FIELDS = NAV_CANONICAL_PROJECTION_FIELDS
 
     NAV_DERIVED_PATCH_FIELDS = {
         'stock_weight',
@@ -317,17 +315,9 @@ class NavHistoryRepository:
 
     def _list_nav_records(self, filter_str: Optional[str], fields: List[str]) -> List[Dict[str, Any]]:
         """Read the requested projection, tolerating legacy tables without updated_at."""
-        try:
-            return self.client.list_records(
-                'nav_history', filter_str=filter_str, field_names=fields,
-            )
-        except Exception as exc:
-            if 'FieldNameNotFound' not in str(exc):
-                raise
-            return self.client.list_records(
-                'nav_history', filter_str=filter_str,
-                field_names=[field for field in fields if field != 'updated_at'],
-            )
+        return list_records_optional_updated_at(
+            self.client, 'nav_history', filter_str=filter_str, field_names=fields
+        )
 
     def audit_nav_history_duplicates(self, account: Optional[str] = None) -> Dict[str, Any]:
         """Read-only audit for duplicate nav_history rows by business key."""
@@ -335,7 +325,7 @@ class NavHistoryRepository:
         if account:
             filter_str = f'CurrentValue.[account] = "{self._escape_filter_value(account)}"'
 
-        records = self._list_nav_records(filter_str, self.NAV_INDEX_PROJECTION_FIELDS)
+        records = self._list_nav_records(filter_str, self.NAV_CANONICAL_PROJECTION_FIELDS)
 
         try:
             payload = self._build_nav_index_payload(account or '', records)
@@ -375,7 +365,7 @@ class NavHistoryRepository:
         cached_local = self._local_nav_index_cache.get_account(account)
 
         filter_str = f'CurrentValue.[account] = "{self._escape_filter_value(account)}"'
-        records = self._list_nav_records(filter_str, self.NAV_INDEX_PROJECTION_FIELDS)
+        records = self._list_nav_records(filter_str, self.NAV_CANONICAL_PROJECTION_FIELDS)
 
         try:
             payload = self._build_nav_index_payload(account, records)
@@ -723,36 +713,27 @@ class NavHistoryRepository:
                 'fields': feishu_fields,
             }
 
+        def _write(fields_to_send: Dict[str, Any]) -> None:
+            if existing_record_id:
+                self.client.update_record('nav_history', existing_record_id, fields_to_send)
+                nav.record_id = existing_record_id
+            else:
+                result = self.client.create_record('nav_history', fields_to_send)
+                nav.record_id = result['record_id']
+
         used_fields = feishu_fields
         try:
-            if existing_record_id:
-                self.client.update_record('nav_history', existing_record_id, feishu_fields)
-                nav.record_id = existing_record_id
-            else:
-                result = self.client.create_record('nav_history', feishu_fields)
-                nav.record_id = result['record_id']
+            _write(feishu_fields)
         except Exception as e:
-            msg = str(e)
-            if 'FieldNameNotFound' not in msg:
+            if 'FieldNameNotFound' not in str(e):
                 raise
-
-            operation = 'update' if existing_record_id else 'create'
             self._fail_closed_if_finality_would_be_dropped(
                 [{'record_id': existing_record_id, 'fields': feishu_fields}],
-                operation=operation,
+                operation='update' if existing_record_id else 'create',
                 cause=e,
             )
-
-            fallback_fields = dict(feishu_fields)
-            fallback_fields.pop('details', None)
-            used_fields = fallback_fields
-
-            if existing_record_id:
-                self.client.update_record('nav_history', existing_record_id, fallback_fields)
-                nav.record_id = existing_record_id
-            else:
-                result = self.client.create_record('nav_history', fallback_fields)
-                nav.record_id = result['record_id']
+            used_fields = {k: v for k, v in feishu_fields.items() if k != 'details'}
+            _write(used_fields)
 
         cache_row = self._nav_cache_row_after_write(nav.record_id, used_fields, existing_row)
         return {
@@ -761,6 +742,73 @@ class NavHistoryRepository:
             'fields': used_fields,
             'cache_row': cache_row,
         }
+
+    def _execute_batch_nav_stage(
+        self,
+        *,
+        account: str,
+        operation: str,
+        payloads: List[Dict[str, Any]],
+        update_rows: List[Dict[str, Any]],
+        create_rows: List[Dict[str, Any]],
+        existing_row_by_date: Dict[str, Dict[str, Any]],
+        confirmed_update_results: Optional[List[Dict[str, Any]]] = None,
+    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Run one batch update/create stage with fail-closed finality and details fallback."""
+        is_update = operation == 'update'
+        client_fn = self.client.batch_update_records if is_update else self.client.batch_create_records
+        stage_rows = update_rows if is_update else create_rows
+
+        def _stage_error(cause: Exception, rows_for_err: List[Dict[str, Any]], confirmed: List[Dict[str, Any]]):
+            return self._stage_aware_batch_error(
+                account=account,
+                failed_operation=operation,
+                unconfirmed_outcome='failed' if 'FieldNameNotFound' in str(cause) else 'unknown',
+                cause=cause,
+                update_rows=rows_for_err if is_update else update_rows,
+                create_rows=[] if is_update else rows_for_err,
+                confirmed_update_results=confirmed if is_update else confirmed_update_results,
+                confirmed_create_results=None if is_update else confirmed,
+            )
+
+        try:
+            return client_fn('nav_history', payloads), stage_rows
+        except Exception as exc:
+            confirmed = list(getattr(exc, 'confirmed_results', None) or [])
+            if 'FieldNameNotFound' not in str(exc) or confirmed:
+                raise _stage_error(exc, stage_rows, confirmed) from exc
+            try:
+                self._fail_closed_if_finality_would_be_dropped(
+                    payloads,
+                    operation=f'batch {operation}',
+                    cause=exc,
+                )
+            except RuntimeError as finality_error:
+                if not is_update and confirmed_update_results:
+                    raise _stage_error(finality_error, stage_rows, []) from finality_error
+                raise
+            fallback_payloads = [
+                {**p, 'fields': {k: v for k, v in (p.get('fields') or {}).items() if k != 'details'}}
+                for p in payloads
+            ]
+            fallback_rows = (
+                [
+                    self._nav_cache_row_after_write(
+                        p['record_id'], p['fields'], existing_row_by_date.get(row['date'])
+                    )
+                    for p, row in zip(fallback_payloads, update_rows)
+                ]
+                if is_update
+                else [self._nav_cache_row_after_write(None, p['fields']) for p in fallback_payloads]
+            )
+            try:
+                return client_fn('nav_history', fallback_payloads), fallback_rows
+            except Exception as fallback_error:
+                raise _stage_error(
+                    fallback_error,
+                    fallback_rows if is_update else stage_rows,
+                    list(getattr(fallback_error, 'confirmed_results', None) or []),
+                ) from fallback_error
 
     def _write_nav_full_records(
         self,
@@ -853,130 +901,25 @@ class NavHistoryRepository:
                         updated_records: List[Dict[str, Any]] = []
                         created_records: List[Dict[str, Any]] = []
                         if update_payloads:
-                            try:
-                                updated_records = self.client.batch_update_records('nav_history', update_payloads)
-                            except Exception as e:
-                                msg = str(e)
-                                confirmed_updates = list(getattr(e, 'confirmed_results', None) or [])
-                                if 'FieldNameNotFound' in msg and not confirmed_updates:
-                                    self._fail_closed_if_finality_would_be_dropped(
-                                        update_payloads,
-                                        operation='batch update',
-                                        cause=e,
-                                    )
-                                    fallback_updates = []
-                                    fallback_rows = []
-                                    for p, row in zip(update_payloads, update_rows_for_cache):
-                                        f = dict(p.get('fields') or {})
-                                        f.pop('details', None)
-                                        fallback_updates.append({'record_id': p['record_id'], 'fields': f})
-                                        fallback_rows.append(self._nav_cache_row_after_write(
-                                            p['record_id'], f, existing_row_by_date.get(row['date']),
-                                        ))
-                                    try:
-                                        updated_records = self.client.batch_update_records(
-                                            'nav_history',
-                                            fallback_updates,
-                                        )
-                                    except Exception as fallback_error:
-                                        raise self._stage_aware_batch_error(
-                                            account=account,
-                                            failed_operation='update',
-                                            unconfirmed_outcome=(
-                                                'failed'
-                                                if 'FieldNameNotFound' in str(fallback_error)
-                                                else 'unknown'
-                                            ),
-                                            cause=fallback_error,
-                                            update_rows=fallback_rows,
-                                            create_rows=[],
-                                            confirmed_update_results=list(
-                                                getattr(fallback_error, 'confirmed_results', None) or []
-                                            ),
-                                        ) from fallback_error
-                                    update_rows_for_cache = fallback_rows
-                                else:
-                                    raise self._stage_aware_batch_error(
-                                        account=account,
-                                        failed_operation='update',
-                                        unconfirmed_outcome=(
-                                            'failed' if 'FieldNameNotFound' in msg else 'unknown'
-                                        ),
-                                        cause=e,
-                                        update_rows=update_rows_for_cache,
-                                        create_rows=[],
-                                        confirmed_update_results=confirmed_updates,
-                                    ) from e
+                            updated_records, update_rows_for_cache = self._execute_batch_nav_stage(
+                                account=account,
+                                operation='update',
+                                payloads=update_payloads,
+                                update_rows=update_rows_for_cache,
+                                create_rows=[],
+                                existing_row_by_date=existing_row_by_date,
+                            )
 
                         if create_payloads:
-                            try:
-                                created_records = self.client.batch_create_records('nav_history', create_payloads)
-                            except Exception as e:
-                                msg = str(e)
-                                confirmed_creates = list(getattr(e, 'confirmed_results', None) or [])
-                                if 'FieldNameNotFound' in msg and not confirmed_creates:
-                                    try:
-                                        self._fail_closed_if_finality_would_be_dropped(
-                                            create_payloads,
-                                            operation='batch create',
-                                            cause=e,
-                                        )
-                                    except RuntimeError as finality_error:
-                                        if updated_records:
-                                            raise self._stage_aware_batch_error(
-                                                account=account,
-                                                failed_operation='create',
-                                                unconfirmed_outcome='failed',
-                                                cause=finality_error,
-                                                update_rows=update_rows_for_cache,
-                                                create_rows=create_rows_for_cache,
-                                                confirmed_update_results=updated_records,
-                                            ) from finality_error
-                                        raise
-                                    fallback_creates = []
-                                    for p in create_payloads:
-                                        f = dict((p.get('fields') or {}))
-                                        f.pop('details', None)
-                                        fallback_creates.append({'fields': f})
-                                    try:
-                                        created_records = self.client.batch_create_records(
-                                            'nav_history',
-                                            fallback_creates,
-                                        )
-                                    except Exception as fallback_error:
-                                        raise self._stage_aware_batch_error(
-                                            account=account,
-                                            failed_operation='create',
-                                            unconfirmed_outcome=(
-                                                'failed'
-                                                if 'FieldNameNotFound' in str(fallback_error)
-                                                else 'unknown'
-                                            ),
-                                            cause=fallback_error,
-                                            update_rows=update_rows_for_cache,
-                                            create_rows=create_rows_for_cache,
-                                            confirmed_update_results=updated_records,
-                                            confirmed_create_results=list(
-                                                getattr(fallback_error, 'confirmed_results', None) or []
-                                            ),
-                                        ) from fallback_error
-                                    create_rows_for_cache = [
-                                        self._nav_cache_row_after_write(None, p['fields'])
-                                        for p in fallback_creates
-                                    ]
-                                else:
-                                    raise self._stage_aware_batch_error(
-                                        account=account,
-                                        failed_operation='create',
-                                        unconfirmed_outcome=(
-                                            'failed' if 'FieldNameNotFound' in msg else 'unknown'
-                                        ),
-                                        cause=e,
-                                        update_rows=update_rows_for_cache,
-                                        create_rows=create_rows_for_cache,
-                                        confirmed_update_results=updated_records,
-                                        confirmed_create_results=confirmed_creates,
-                                    ) from e
+                            created_records, create_rows_for_cache = self._execute_batch_nav_stage(
+                                account=account,
+                                operation='create',
+                                payloads=create_payloads,
+                                update_rows=update_rows_for_cache,
+                                create_rows=create_rows_for_cache,
+                                existing_row_by_date=existing_row_by_date,
+                                confirmed_update_results=updated_records,
+                            )
 
                             for rec, nav, cache_row in zip(created_records, created_navs, create_rows_for_cache):
                                 nav.record_id = rec['record_id']

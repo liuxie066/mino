@@ -142,7 +142,6 @@ class PortfolioManager:
     # ========== 估值计算 ==========
 
     def calculate_valuation(self, account: str, fetch_prices: bool = True, price_timeout_seconds: int = 25,
-                            allow_stale_price_fallback: bool = True,
                             price_market_closed_ttl_multiplier: float = 1.0,
                             run_quote_pool: Any = None,
                             supplemental_codes: list[str] | None = None,
@@ -163,14 +162,12 @@ class PortfolioManager:
             account: 账户
             fetch_prices: 是否拉取价格
             price_timeout_seconds: 本次价格批量获取总超时（秒）
-            allow_stale_price_fallback: 超时/异常时是否允许回退到“仅缓存”（可能过期），避免日报/记账卡死
         """
         self.valuation_service.price_fetcher = self.price_fetcher
         return self.valuation_service.calculate_valuation(
             account=account,
             fetch_prices=fetch_prices,
             price_timeout_seconds=price_timeout_seconds,
-            allow_stale_price_fallback=allow_stale_price_fallback,
             price_market_closed_ttl_multiplier=price_market_closed_ttl_multiplier,
             run_quote_pool=run_quote_pool,
             supplemental_codes=supplemental_codes,
@@ -192,7 +189,6 @@ class PortfolioManager:
         account: str,
         fetch_prices: bool = True,
         price_timeout_seconds: int = 25,
-        allow_stale_price_fallback: bool = True,
         price_market_closed_ttl_multiplier: float = 1.0,
         run_quote_pool: Any = None,
         supplemental_codes: list[str] | None = None,
@@ -215,7 +211,6 @@ class PortfolioManager:
             account=account,
             fetch_prices=fetch_prices,
             price_timeout_seconds=price_timeout_seconds,
-            allow_stale_price_fallback=allow_stale_price_fallback,
             price_market_closed_ttl_multiplier=(
                 price_market_closed_ttl_multiplier
             ),
@@ -416,7 +411,7 @@ class PortfolioManager:
         initial_value: Optional[float] = None, cumulative_cash_flow: float = 0.0,
     ):
         """对即将写入的 NAV 记录做运行时自校验，防止不自洽数据静默落库。"""
-        self.nav_calculator.validate_nav_record(
+        self.nav_calculator.assert_nav_invariants(
             nav_record=nav_record,
             last_nav=last_nav,
             prev_month_end_nav=prev_month_end_nav,

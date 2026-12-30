@@ -120,7 +120,7 @@ class CashFlowSummaryService:
                 evaluate_cash_flow_fx_confirmation,
                 frozen_fx_confirmation_identity,
             )
-            from src.app.operation_state_store import OperationStateStore
+            from src.app.operation_state import OperationStateStore
 
             resolved_store = operation_state_store or self.operation_state_store
             if resolved_store is not None:
@@ -137,7 +137,6 @@ class CashFlowSummaryService:
                     )
                 else:
                     operation_store = OperationStateStore()
-            operation_store.import_default_legacy_fx_confirmations()
             for facts in foreign_in_window:
                 row = {
                     "record_id": facts.record_id,

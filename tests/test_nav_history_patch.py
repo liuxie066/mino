@@ -119,7 +119,6 @@ def _args(**overrides):
         "rollback_journal": None,
         "backup_file": None,
         "no_validate": False,
-        "validate_level": "basic",
         "validate_scope": "changed",
     }
     values.update(overrides)

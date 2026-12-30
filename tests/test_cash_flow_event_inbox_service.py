@@ -8,7 +8,7 @@ import pytest
 from src.app.cash_flow_event_completion_service import CashFlowEventCompletionService
 from src.app.cash_flow_event_inbox_service import CashFlowEventInboxService
 from src.app.cash_flow_event_service import CASH_FLOW_EVENT_TYPE, CashFlowEventTarget
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 
 
 TARGET = CashFlowEventTarget("cli_data", "base_portfolio", "tbl_cash_flow")

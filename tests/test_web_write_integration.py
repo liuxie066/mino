@@ -32,7 +32,7 @@ def serve(role, settings, port):
         from src.app.cash_flow_effect_store import CashFlowEffectStore
         from src.app.cash_flow_effect_service import CashFlowEffectService
         from src.app.cash_flow_api_service import CashFlowApiService
-        from src.app.operation_state_store import OperationStateStore
+        from src.app.operation_state import OperationStateStore
         from src.app.futu_sync_evidence import FutuSyncEvidenceStore
         from src.app.compensation_service import CompensationService
         from tests.test_cash_flow_api_service import _OfflineCalendar

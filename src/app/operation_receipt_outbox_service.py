@@ -11,7 +11,7 @@ from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 
 from .cash_flow_receipt_service import CashFlowReceiptService
 from .holdings_receipt_service import HoldingsReceiptService
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 from .receipt_delivery import receipt_outcome
 
 

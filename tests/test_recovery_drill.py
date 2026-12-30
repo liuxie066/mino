@@ -40,7 +40,7 @@ from src.app.futu_sync_evidence import (
     FUTU_HOLDINGS_DIGEST_VERSION, FutuSyncEvidenceStore,
     futu_holdings_digest, futu_holdings_digest_legacy_v2,
 )
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_contracts import CompletedCashFlowFacts
 from src.models import AssetType, Holding, NAVHistory
 from src.service.auth import BackupQuiesceCoordinator

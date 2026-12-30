@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -23,49 +21,6 @@ from src.feishu.contracts import (  # noqa: E402
 )
 from src.feishu_client import FeishuClient  # noqa: E402
 from src.storage import require_feishu_backend  # noqa: E402
-
-
-DOCS_SCHEMA = REPO_ROOT / "docs" / "schema.md"
-
-
-@dataclass(frozen=True)
-class TableSpec:
-    """Compatibility projection of one registry table.
-
-    The historical type is retained for callers that imported
-    ``parse_docs_schema``. Its values are registry-owned and markdown is never
-    parsed as runtime input.
-    """
-
-    name: str
-    required: Any
-    optional: Any
-    forbidden: frozenset[str]
-    role: str
-
-
-def parse_docs_schema(path: Path = DOCS_SCHEMA) -> dict[str, TableSpec]:
-    """Return registry-backed specs without reading the legacy markdown path."""
-
-    del path
-    return {
-        table_name: TableSpec(
-            name=table_name,
-            required=MappingProxyType({
-                field.name: field
-                for field in table.fields
-                if field.schema_required
-            }),
-            optional=MappingProxyType({
-                field.name: field
-                for field in table.fields
-                if not field.schema_required
-            }),
-            forbidden=table.forbidden_fields,
-            role=table.role.value,
-        )
-        for table_name, table in TABLE_CONTRACTS.items()
-    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -259,12 +214,9 @@ def _list_live_fields(
 def run_schema_check(strict: bool = False) -> dict[str, Any]:
     """Read live field metadata and compare configured tables with the registry."""
     require_feishu_backend("Feishu Bitable live schema check")
-    if not DOCS_SCHEMA.exists():
-        raise SystemExit(f"docs/schema.md not found: {DOCS_SCHEMA}")
 
     client = FeishuClient()
     report: dict[str, Any] = {
-        "schema_doc": str(DOCS_SCHEMA),
         "contract_source": "src.feishu.contracts.TABLE_CONTRACTS",
         "tables": {},
         "configured_ok": True,

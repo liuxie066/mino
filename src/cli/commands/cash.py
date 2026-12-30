@@ -9,7 +9,7 @@ from typing import Any, Mapping, Optional
 
 from src.app.futu_balance_sync_service import FutuOpenApiBalanceProvider
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.holding_values import canonical_holding_number
 from src.domain.mmf_transit import adjustments_by_currency
 from src.models import AssetType, FUTU_PENDING_ASSET_ID

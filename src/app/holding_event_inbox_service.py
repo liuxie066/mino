@@ -16,7 +16,7 @@ from .holdings_event_service import (
     normalize_holding_event,
 )
 from .holdings_workflow_service import HoldingsWorkflowService
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 
 
 class HoldingEventInboxService:

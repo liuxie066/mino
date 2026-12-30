@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from scripts import migrate_schema
@@ -180,14 +178,11 @@ def test_optional_missing_fields_are_reported_without_failing(monkeypatch):
     assert result["tables"]["nav_history"]["missing_optional"] == ["updated_at"]
 
 
-def test_schema_expectations_come_from_registry_not_document_prose(tmp_path, monkeypatch):
-    schema_path = Path(tmp_path) / "schema.md"
-    schema_path.write_text("not a schema definition", encoding="utf-8")
-    monkeypatch.setattr(migrate_schema, "DOCS_SCHEMA", schema_path)
-
+def test_schema_expectations_come_from_registry_not_document_prose():
     result = migrate_schema.schema_expectations()
 
     assert result["source"] == "src.feishu.contracts.TABLE_CONTRACTS"
+    assert set(result["tables"]) == set(TABLE_CONTRACTS)
     assert result["tables"]["holdings"]["fields"]["asset_type"] == {
         "type": 3,
         "ui_type": "SingleSelect",
@@ -199,11 +194,8 @@ def test_schema_expectations_come_from_registry_not_document_prose(tmp_path, mon
             TABLE_CONTRACTS["holdings"].fields_by_name["asset_type"].select_options
         ),
     }
-
-    compatibility = migrate_schema.parse_docs_schema(schema_path)
-    assert set(compatibility) == set(TABLE_CONTRACTS)
-    assert "flow_type" in compatibility["cash_flow"].required
-    assert compatibility["cash_flow"].forbidden == TABLE_CONTRACTS["cash_flow"].forbidden_fields
+    assert "flow_type" in result["tables"]["cash_flow"]["required"]
+    assert set(result["tables"]["cash_flow"]["forbidden"]) == TABLE_CONTRACTS["cash_flow"].forbidden_fields
 
 
 def test_cash_flow_effect_schema_migration_is_dry_run_then_confirmed_apply():

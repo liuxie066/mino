@@ -37,7 +37,7 @@ from src.app.cash_flow_fx_confirmation import (
 )
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.broker_policy import (
     BrokerPolicyError,
     evaluate_cash_flow_broker_policy,

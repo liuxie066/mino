@@ -67,19 +67,15 @@ class PriceFailure:
     error_type: str
     message: str
     source_chain: list[str] = field(default_factory=list)
-    fallback_quote: Optional[PriceQuote] = None
 
     def to_payload(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+        return {
             "code": self.code,
             "success": False,
             "error_type": self.error_type,
             "error": self.message,
             "source_chain": list(self.source_chain),
         }
-        if self.fallback_quote is not None:
-            data["fallback_quote"] = self.fallback_quote.to_payload()
-        return data
 
 
 @dataclass

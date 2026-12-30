@@ -676,7 +676,7 @@ def test_full_report_response_model_requires_object_distribution():
 
 
 def test_v1_full_report_real_service_path_multi_currency_and_empty_account(tmp_path, monkeypatch):
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.models import AssetClass, AssetType, Holding
     from src.portfolio import PortfolioManager
     from src.storage.sqlite.storage import SqliteStorage

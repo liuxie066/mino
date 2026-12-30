@@ -14,7 +14,7 @@ from src.app.business_calendar_service import BusinessCalendarService
 from src.app.cash_flow_effect_store import CashFlowEffectStore
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import NavWriteContext
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.models import NAVHistory
 from src.service.application import PortfolioService
 from src.service.auth import LynxAuthConfig, PM_LYNX_API_VERSION

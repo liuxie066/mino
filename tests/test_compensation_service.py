@@ -131,7 +131,7 @@ def _snapshot_recovery_details(plan, authority, *, task_id="repair-snapshot"):
 
 
 def test_nav_recovery_reads_details_from_the_nav_index():
-    assert "details" in NavHistoryRepository.NAV_INDEX_PROJECTION_FIELDS
+    assert "details" in NavHistoryRepository.NAV_CANONICAL_PROJECTION_FIELDS
 
 
 def test_compensation_service_persists_local_before_best_effort_mirror(tmp_path):

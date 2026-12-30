@@ -21,7 +21,7 @@ from src.app.cash_flow_effect_store import (
 from src.app.compensation_service import CompensationService
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import NavWriteContext
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.broker_policy import BrokerPolicyError
 from src.domain.cash_flow_contracts import ManualCashFlowFacts, RawCashFlowRecord
 from src.models import AssetClass, AssetType, CashFlow, Holding, NAVHistory
@@ -2180,7 +2180,7 @@ def test_finding_06_cli_manual_fx_correction_preflights_before_primary_write(
     import io
     from contextlib import redirect_stdout
     from src.cli import admin_ops as pm
-    import src.app.operation_state_store as op_mod
+    import src.app.operation_state as op_mod
     import src.storage as storage_mod
     from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
 
