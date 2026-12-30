@@ -697,7 +697,8 @@ def test_negative_pending_end_to_end_valuation_nav_reports_and_web(tmp_path):
             },
         }],
     })
-    assert "现金（含在途） 8.00%" in nav_receipt
+    assert "现金 8.00%" in nav_receipt
+    assert "现金含在途资产" in nav_receipt
 
     # WebRepository (with snapshot persisted)
     storage.write_nav_record(nav_rec, overwrite_existing=True, dry_run=False)
