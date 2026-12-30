@@ -215,7 +215,7 @@ class FutuSyncReceiptService:
             fields.append(('持仓事务', '已证实回滚；后续资产写入未执行'))
         count = sync_result.get('cost_basis_exception_count', 0)
         if count:
-            fields.append(('成本精度', f'{count} 项采用既有成本（原生浮点相邻且无已观测成交）'))
+            fields.append(('成本精度', f'{count} 项富途原生浮点成本已按 8 位小数确定性量化'))
         if partial_write_possible:
             failed_stage = _failed_stage(stages) or str(
                 sync_result.get("write_stage") or "unknown"

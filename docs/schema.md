@@ -411,10 +411,23 @@ Together with local evidence directories (`futu_sync_receipts/`,
 `FUTU_MMF_FUNDING_DIR` manifests, these three SQLite databases form the
 consistent recovery set captured by `mino admin storage backup --mode consistent-recovery`.
 
-Futu's narrowly authorized native-float source exception may choose an existing
-exact cost before diffing when the full identity and five zero-activity checks
-hold. Original observations are retained; this is not a persistence/readback
-tolerance. See [the operating boundary](runbook.md#futu-native-float-adjacent-cost-exception).
-SQLite bulk writes verify final exact targets before commit. Futu holdings digest
-v3 includes canonical exact costs; historical v1/v2 verification does not constitute
-a new cost proof. No numeric field, scale limit or table schema is changed.
+For official `futu-openapi` snapshots, over-scale (`scale > 8`) finite
+nonnegative native Python `float` `average_cost` values on nonzero eligible
+positions are deterministically quantized once at the source boundary to 8
+decimal places (`ROUND_HALF_UP`, canonical trailing-zero-stripped text, in an
+isolated `prec=80` Decimal context), guaranteeing exact `±1 ULP` recovery for
+positive `<= 8dp` base values in `[1e-8, 2^22)` (`1.5 ULP < 5e-9`) and
+deterministic idempotence within any single 8dp rounding bucket that passes
+guardrails (`0.0` passes through untouched, while `math.nextafter(0.0, ±inf)`
+is strictly rejected fail-closed), with fail-closed guards against collapse
+to zero (`0 < raw < 5e-9`), overflow (`>= 10^9`), negatives, non-`float` inputs,
+and non-`futu-openapi` sources. Original observations and `payload_sha256`
+remain bound to the raw source payload; this is not a persistence/readback
+tolerance. See
+[the operating boundary](runbook.md#futu-native-float-cost-quantization-boundary).
+SQLite bulk writes verify the written/mutated target batch before commit, and
+SQLite `dry_run=True` previews and pre-write unchanged-target checks run the
+same `validate_price_or_cost` guard without holdings DB or receipt writes. Futu
+holdings digest v3 includes canonical exact costs; historical v1/v2 verification
+does not constitute a new cost proof. No numeric field,
+`MAX_PRICE_OR_COST_SCALE = 8` limit, or table schema is changed.

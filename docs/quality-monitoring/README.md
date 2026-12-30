@@ -16,7 +16,7 @@
 旧回执的成本 trusted 不能升级为新成本证明；质量 producer 将其标为 unavailable，
 保留历史失败以及现金、货基等其他 dataset 的既有语义。最终读回已经证实的成本
 不等会保留为 untrusted，不能仅将顶层同步置为失败而留下成本 trusted。
-源处的一格浮点业务例外及恢复历史兼容边界见 [Runbook](../runbook.md#futu-native-float-adjacent-cost-exception)。
+源边界的 8 位小数确定性浮点量化规则及恢复历史兼容边界见 [Runbook](../runbook.md#futu-native-float-cost-quantization-boundary)。
 
 新版 producer 使用 `quality-policy-v2-exact-cost`。读取升级前已发布的本地
 artifact 时，只把旧策略的成本 trusted 降为 unavailable，保留其他 dataset，
