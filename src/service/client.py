@@ -206,7 +206,7 @@ class PortfolioServiceClient:
         return result.get("success") is True and result.get("service") == "portfolio-management"
 
     def list_accounts(self, *, include_default: bool = True) -> Dict[str, Any]:
-        return self._get("/accounts", {"include_default": include_default})
+        return self._get("/api/v1/accounts", {"include_default": include_default})
 
     def list_nav_accounts(self, *, include_default: bool = False) -> Dict[str, Any]:
         return self._get("/accounts/nav", {"include_default": include_default})
@@ -219,7 +219,7 @@ class PortfolioServiceClient:
         include_details: bool = False,
     ) -> Dict[str, Any]:
         return self._get(
-            "/accounts/overview",
+            "/api/v1/accounts/overview",
             {
                 "accounts": _query_value(accounts),
                 "price_timeout": price_timeout,
@@ -236,7 +236,7 @@ class PortfolioServiceClient:
         include_price: bool = False,
     ) -> Dict[str, Any]:
         return self._get(
-            "/holdings",
+            "/api/v1/holdings",
             {
                 "account": account,
                 "include_cash": include_cash,
@@ -246,7 +246,7 @@ class PortfolioServiceClient:
         )
 
     def get_cash(self, *, account: str) -> Dict[str, Any]:
-        return self._get("/cash", {"account": account})
+        return self._get("/api/v1/cash", {"account": account})
 
     def sync_futu_holdings(
         self,
@@ -256,7 +256,7 @@ class PortfolioServiceClient:
         confirm: bool = False,
         allow_empty_stock_snapshot: bool = False,
     ) -> Dict[str, Any]:
-        return self._post("/futu/holdings/sync", {
+        return self._post("/api/v1/futu/holdings/sync", {
             "account": account,
             "dry_run": dry_run,
             "confirm": confirm,
@@ -264,11 +264,11 @@ class PortfolioServiceClient:
         })
 
     def get_nav(self, *, account: str, days: int = 30) -> Dict[str, Any]:
-        return self._get("/nav", {"account": account, "days": days})
+        return self._get("/api/v1/nav", {"account": account, "days": days})
 
     def get_capital_facts(self, *, account: str, period: str, as_of_month: str) -> Dict[str, Any]:
         return self._get(
-            "/analysis/capital-facts",
+            "/api/v1/analysis/capital-facts",
             {"account": account, "period": period, "as_of_month": as_of_month},
         )
 
@@ -319,10 +319,10 @@ class PortfolioServiceClient:
         params["include_value"] = include_value
         if group_cash:
             params["group_cash"] = True
-        return self._get("/distribution", params)
+        return self._get("/api/v1/distribution", params)
 
     def full_report(self, *, account: str, price_timeout: int = 30) -> Dict[str, Any]:
-        return self._get("/report/full", {"account": account, "price_timeout": price_timeout})
+        return self._get("/api/v1/report/full", {"account": account, "price_timeout": price_timeout})
 
     def generate_report(self, *, account: str, report_type: str = "daily", price_timeout: int = 30) -> Dict[str, Any]:
         return self._get(

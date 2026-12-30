@@ -33,7 +33,6 @@ LynxScope = Literal["read", "write"]
 _READ_ONLY_POST_PATHS = frozenset({
     "/api/lynx/v1/groups/adhoc/overview",
     "/api/v1/analysis/valuation-evidence",
-    "/analysis/valuation-evidence",
 })
 
 _BEARER_SCHEME = HTTPBearer(

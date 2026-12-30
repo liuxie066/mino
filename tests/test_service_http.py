@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 from fastapi.testclient import TestClient
 
 from src.service import PortfolioService
@@ -216,29 +214,29 @@ def test_http_service_routes_delegate_to_portfolio_service():
     client = _client(create_app(service=service))
 
     assert client.get("/health").json()["status"] == "ok"
-    assert client.get("/accounts", params={"include_default": False}).json()["accounts"] == ["alice"]
+    assert client.get("/api/v1/accounts", params={"include_default": False}).json()["accounts"] == ["alice"]
     assert client.get("/accounts/nav", params={"include_default": True}).json()["accounts"] == ["alice"]
-    assert client.get("/accounts/overview", params={"accounts": "alice,bob", "price_timeout": 7}).json()["accounts"] == ["alice", "bob"]
-    assert client.get("/holdings", params={"account": "alice/bob", "include_cash": False, "group_by_market": True, "include_price": True}).json()["account"] == "alice/bob"
-    assert client.get("/cash", params={"account": "alice/bob"}).json()["account"] == "alice/bob"
-    assert client.get("/nav", params={"account": "alice/bob", "days": 14}).json()["days"] == 14
-    assert client.get("/analysis/capital-facts", params={"account": "alice/bob", "period": "mtd", "as_of_month": "2026-06"}).json()["status"] == "ok"
+    assert client.get("/api/v1/accounts/overview", params={"accounts": "alice,bob", "price_timeout": 7}).json()["accounts"] == ["alice", "bob"]
+    assert client.get("/api/v1/holdings", params={"account": "alice/bob", "include_cash": False, "group_by_market": True, "include_price": True}).json()["account"] == "alice/bob"
+    assert client.get("/api/v1/cash", params={"account": "alice/bob"}).json()["account"] == "alice/bob"
+    assert client.get("/api/v1/nav", params={"account": "alice/bob", "days": 14}).json()["days"] == 14
+    assert client.get("/api/v1/analysis/capital-facts", params={"account": "alice/bob", "period": "mtd", "as_of_month": "2026-06"}).json()["status"] == "ok"
     evidence = client.post(
-        "/analysis/valuation-evidence",
+        "/api/v1/analysis/valuation-evidence",
         json={"accounts": ["alice"], "supplemental_codes": ["NVDA"], "price_timeout": 13},
     ).json()
     assert evidence["status"] == "complete"
     assert client.post("/nav/record", json={"account": "alice/bob", "price_timeout": 8, "dry_run": False, "confirm": True, "overwrite_existing": False, "run_id": "run-nav-1"}).json()["dry_run"] is False
     assert client.get("/nav/duplicates", params={"account": "alice/bob"}).json()["duplicate_group_count"] == 0
-    assert client.get("/distribution", params={"account": "alice/bob"}).json()["account"] == "alice/bob"
-    assert client.get("/report/full", params={"account": "alice/bob", "price_timeout": 9}).json()["account"] == "alice/bob"
+    assert client.get("/api/v1/distribution", params={"account": "alice/bob"}).json()["account"] == "alice/bob"
+    assert client.get("/api/v1/report/full", params={"account": "alice/bob", "price_timeout": 9}).json()["account"] == "alice/bob"
     assert client.post("/report/daily-bundle", json={"account": "alice/bob", "price_timeout": 10, "dry_run": False, "confirm": True, "use_bulk_persist": True, "sync_futu_cash_mmf": True, "sync_futu_dry_run": False, "run_id": "run-report-1"}).json()["dry_run"] is False
     assert client.post("/daily-nav-job", json={"accounts": ["alice", "bob"], "nav_date": "2026-05-22", "price_timeout": 12, "dry_run": True, "overwrite_existing": False}).json()["status"] == "completed"
     replay_ref = "nav-valuation-evidence:v1:alice:2026-05-22:" + "1" * 64
     assert client.post("/daily-nav-job", json={"account": "alice", "nav_date": "2026-05-22", "valuation_ref": replay_ref}).json()["status"] == "completed"
     assert client.get("/report/monthly", params={"account": "alice/bob", "price_timeout": 11}).json()["report_type"] == "monthly"
 
-    assert service.calls == [
+    assert [call for call in service.calls if call[0] != "quality_status"] == [
         ("health", {}),
         ("list_accounts", {"include_default": False}),
         ("list_nav_accounts", {"include_default": True}),
@@ -333,15 +331,15 @@ def test_http_capital_facts_validates_period_and_month():
     client = _client(create_app(service=FakePortfolioService()))
 
     assert client.get(
-        "/analysis/capital-facts",
+        "/api/v1/analysis/capital-facts",
         params={"account": "alice", "period": "weekly", "as_of_month": "2026-06"},
     ).status_code == 422
     assert client.get(
-        "/analysis/capital-facts",
+        "/api/v1/analysis/capital-facts",
         params={"account": "alice", "period": "mtd", "as_of_month": "2026-6"},
     ).status_code == 422
     assert client.get(
-        "/analysis/capital-facts",
+        "/api/v1/analysis/capital-facts",
         params={"account": "alice", "period": "mtd"},
     ).status_code == 422
 
@@ -373,13 +371,7 @@ def test_http_futu_holdings_sync_routes_delegate_to_service():
     service = FutuService()
     client = _client(create_app(service=service))
 
-    query = client.post("/futu/holdings/sync", json={
-        "account": "lx",
-        "dry_run": False,
-        "confirm": True,
-        "allow_empty_stock_snapshot": True,
-    }).json()
-    assert query["account"] == "lx"
+    assert client.post("/futu/holdings/sync", json={"account": "lx"}).status_code == 404
     versioned = client.post("/api/v1/futu/holdings/sync", json={
         "account": "lx",
         "dry_run": False,
@@ -395,86 +387,20 @@ def test_http_futu_holdings_sync_routes_delegate_to_service():
             "confirm": True,
             "allow_empty_stock_snapshot": True,
         }),
-        ("sync_futu_holdings", {
-            "account": "lx",
-            "dry_run": False,
-            "confirm": True,
-            "allow_empty_stock_snapshot": True,
-        }),
     ]
 
 
-def test_http_futu_holdings_refresh_accepts_and_runs_background_task_once():
-    service = FakePortfolioService()
-    response = _client(create_app(service=service)).post(
+def test_retired_refresh_request_routes_return_404():
+    client = _client(create_app(service=FakePortfolioService()))
+    for path in (
         "/api/v1/futu/holdings/refresh-requests",
-        json={"account": "lx", "request_id": "stock-refresh:abc_123"},
-    )
-
-    assert response.status_code == 202
-    assert response.json() == {
-        "success": True,
-        "status": "accepted",
-        "account": "lx",
-        "request_id": "stock-refresh:abc_123",
-    }
-    assert response.headers["x-pm-api-version"] == "portfolio.api.v1"
-    assert service.calls == [
-        (
-            "refresh_futu_holdings",
-            {"account": "lx", "request_id": "stock-refresh:abc_123"},
-        )
-    ]
-
-
-def test_http_futu_holdings_refresh_rejects_invalid_or_extra_input():
-    service = FakePortfolioService()
-    client = _client(create_app(service=service))
-
-    for payload in (
-        {"account": "LX", "request_id": "stock-refresh:abc"},
-        {"account": "lx", "request_id": "stock/refresh/abc"},
-        {"account": "lx", "request_id": "stock-refresh:abc", "quantity": 100},
+        "/api/v1/futu/holdings/durable-refresh-requests",
     ):
-        response = client.post(
-            "/api/v1/futu/holdings/refresh-requests",
-            json=payload,
-        )
-        assert response.status_code == 422
-        assert response.headers["x-pm-api-version"] == "portfolio.api.v1"
-        assert response.json()["error_code"] == "INPUT_VALIDATION_ERROR"
-
-    assert service.calls == []
+        response = client.post(path, json={"account": "lx", "request_id": "stock-refresh:abc"})
+        assert response.status_code == 404
 
 
-def test_http_futu_holdings_refresh_remains_accepted_when_background_sync_fails(
-    caplog,
-):
-    service = PortfolioService(storage=object(), futu_receipt_service=Mock())
-    service._run_futu_holdings_sync = Mock(side_effect=RuntimeError("sync failed"))
-    response = _client(create_app(service=service)).post(
-        "/api/v1/futu/holdings/refresh-requests",
-        json={"account": "lx", "request_id": "stock-refresh:failed"},
-    )
-
-    assert response.status_code == 202
-    assert response.json()["status"] == "accepted"
-    service._futu_receipt_service.send.assert_not_called()
-    assert "pm_futu_refresh_failed account=lx request_id=stock-refresh:failed" in caplog.text
-
-
-def test_http_futu_holdings_refresh_rejects_remote_clients():
-    service = FakePortfolioService()
-    response = _client(create_app(service=service), "203.0.113.5").post(
-        "/api/v1/futu/holdings/refresh-requests",
-        json={"account": "lx", "request_id": "stock-refresh:abc"},
-    )
-
-    assert response.status_code == 403
-    assert service.calls == []
-
-
-def test_om_facing_v1_routes_match_legacy_and_expose_version_headers():
+def test_om_facing_v1_routes_expose_version_headers_and_unversioned_aliases_are_removed():
     service = FakePortfolioService()
     client = _client(create_app(service=service))
     cases = [
@@ -501,29 +427,22 @@ def test_om_facing_v1_routes_match_legacy_and_expose_version_headers():
 
     for method, legacy_path, params, payload in cases:
         legacy = client.request(method, legacy_path, params=params, json=payload)
+        if legacy_path != "/report/full":
+            assert legacy.status_code == 404
+        else:
+            assert legacy.status_code == 400
         versioned = client.request(method, f"/api/v1{legacy_path}", params=params, json=payload)
-        assert versioned.status_code == legacy.status_code == 200
+        assert versioned.status_code == 200
         versioned_payload = versioned.json()
-        assert versioned_payload.pop("freshness")["status"] == "fresh"
-        assert versioned_payload.pop("retrieved_at_utc").endswith("Z")
-        legacy_payload = {key: value for key, value in legacy.json().items() if value is not None}
-        if legacy_path == "/report/full":
-            assert isinstance(legacy_payload["distribution"], list)
-            assert versioned_payload.pop("distribution") == {"by_type": legacy_payload.pop("distribution")}
-        assert versioned_payload == legacy_payload
+        assert versioned_payload["freshness"]["status"] == "fresh"
+        assert versioned_payload["retrieved_at_utc"].endswith("Z")
         assert versioned.headers["x-pm-api-version"] == "portfolio.api.v1"
-        assert legacy.headers["deprecation"] == "true"
-        assert legacy.headers["link"] == f'</api/v1{legacy_path}>; rel="successor-version"'
 
 
-def test_v1_errors_are_stable_and_legacy_payload_is_unchanged():
+def test_v1_errors_are_stable():
     service = FakePortfolioService()
     service.get_holdings = lambda **_: {"success": False, "error": "broker unavailable"}
     client = _client(create_app(service=service))
-
-    legacy = client.get("/holdings", params={"account": "alice"})
-    assert legacy.status_code == 200
-    assert legacy.json() == {"success": False, "error": "broker unavailable"}
 
     versioned = client.get("/api/v1/holdings", params={"account": "alice"})
     assert versioned.status_code == 503
@@ -759,13 +678,10 @@ def test_v1_full_report_real_service_path_multi_currency_and_empty_account(tmp_p
 
     # 1. Multi-currency, multi-category non-empty account
     v1_resp = client.get("/api/v1/report/full", params={"account": "multi"})
-    legacy_resp = client.get("/report/full", params={"account": "multi"})
     assert v1_resp.status_code == 200
-    assert legacy_resp.status_code == 200
     assert v1_resp.headers["x-pm-api-version"] == "portfolio.api.v1"
 
     v1_body = v1_resp.json()
-    legacy_body = legacy_resp.json()
     assert v1_body["success"] is True
     assert isinstance(v1_body["generated_at"], str) and v1_body["generated_at"]
     assert isinstance(v1_body["overview"], dict)
@@ -781,25 +697,19 @@ def test_v1_full_report_real_service_path_multi_currency_and_empty_account(tmp_p
     assert by_type["fund"]["value"] == 2000.0
     assert by_type["cash"]["value"] == 1000.0
     assert abs(sum(row["ratio"] for row in v1_body["distribution"]["by_type"]) - 1.0) < 1e-9
-    assert v1_body["distribution"] == {"by_type": legacy_body["distribution"]}
 
     sqlite_storage.upsert_holding(Holding(
         asset_id="MISSING", asset_name="Synthetic unpriced", asset_type=AssetType.A_STOCK,
         account="unpriced", quantity=100, currency="CNY", broker="offline",
     ))
-    missing_bodies = [client.get(path, params={"account": "unpriced"}).json()
-                      for path in ("/api/v1/report/full", "/report/full")]
-    assert missing_bodies[0]["distribution"] == {"by_type": missing_bodies[1]["distribution"]}
-    for body in missing_bodies:
-        row = next(r for r in body["top_holdings"] if r["code"] == "MISSING")
-        assert row["market_value"] is None
-        assert row["weight"] is None
+    missing_body = client.get("/api/v1/report/full", params={"account": "unpriced"}).json()
+    row = next(r for r in missing_body["top_holdings"] if r["code"] == "MISSING")
+    assert row["market_value"] is None
+    assert row["weight"] is None
 
     # 2. Empty account (no holdings, no NAV)
     empty_v1 = client.get("/api/v1/report/full", params={"account": "empty"})
-    empty_legacy = client.get("/report/full", params={"account": "empty"})
     assert empty_v1.status_code == 200
-    assert empty_legacy.status_code == 200
     assert empty_v1.headers["x-pm-api-version"] == "portfolio.api.v1"
     empty_body = empty_v1.json()
     assert empty_body["success"] is True
@@ -807,7 +717,6 @@ def test_v1_full_report_real_service_path_multi_currency_and_empty_account(tmp_p
     assert empty_body["top_holdings"] == []
     assert empty_body["overview"]["total_value"] == 0
     assert "nav" not in empty_body
-    assert empty_body["distribution"] == {"by_type": empty_legacy.json()["distribution"]}
 
 
 def test_full_report_projection_preserves_input_and_fails_closed():

@@ -21,7 +21,7 @@
 - 日净值任务统一处理业务日期、重复记录、现金流与持仓问题的写入门禁，输出汇总回执。
 - Futu OpenD 股票、ETF、期权、账户现金和货币基金同步，以及外部现金流的发现、预览和确认流程。
 - 显式账户范围、默认关闭的非富途股票／非 MMF 基金表内变动监控：静默基线后观察数量、身份、归零及确认删除，持久回执；不证明成交或券商来源。操作见[监听手册](holdings-event-listener-runbook.md#non-futu-holdings-change-monitor)。
-- 从共享估值快照生成日报数据和本地 HTML；为 OM 提供持仓/估值证据、刷新受理和质量状态。
+- 从共享估值快照生成日报数据和本地 HTML；为 OM 提供持仓/估值证据、现金流事实和质量状态。
 
 依据：[主工作流](INDEX.md#main-workflows)、[服务边界](service.md)、
 [Cash Effects](cash-flow-holding-effects.md)、[质量文档](quality-monitoring/README.md)。
@@ -39,9 +39,9 @@
   只有满足 finality 的同日记录可幂等跳过，不能把“已有行”当作完成。
   见 [交易日历](nav-trading-calendar.md)、[服务](service.md#daily-nav-job)。
 - **外部依赖**：`feishu` 模式下依赖飞书多维表且跨表写入无数据库事务；`sqlite` 模式下核心业务表本地 WAL 事务化，支持无飞书多维表依赖的本地运行（飞书 IM 通知可通过 `notifications.feishu.enabled` 可选开关），但行情/FX/OpenD 的可用性与证据仍会影响估值与日历判定；跨库恢复与下云接管须使用 `consistent-recovery` 一致恢复集，切库开放写入进入 T1 后不提供自动回写飞书同步。见 [架构](architecture.md) 与 [迁移手册](migrations.md)。
-- **入口与隔离**：产品为 CLI + 单进程 HTTP 服务（强制 `proxy_headers=False`）；`/api/v1/*`（含 `/api/v1/agent/*`）、legacy 别名、`/health`、`/quality/status` 与 `/internal/*` 严格限定 loopback；可选私网/Tailscale 套接字仅暴露 `/api/lynx/v1/*`，并强制校验 CIDR 白名单、常量时间 Bearer Token（`mino-lynx-api-token` 等加密凭据或 Keychain）与路由级 `read`/`write` Scope。Mino Web 界面（当前独立服务实现入口 `scripts/serve_web.py`）使用独立的单用户会话认证（`auth.sqlite3`）与直连 CIDR/Host/Origin/CSRF 边界，写请求仅转发至带三库账本指纹校验的 loopback `/internal/web/v2/*`。不把现有服务等同于面向公网的多租户系统；未来对客发布或放宽确认门禁须单独产品裁决并更新本页。Agent 与 Listener 的飞书权限分离，密钥不落 YAML 或版本库。见 [README](../README.md#本地服务)、[服务](service.md)、[部署](deploy-linux.md)。
+- **入口与隔离**：产品为 CLI + 单进程 HTTP 服务（强制 `proxy_headers=False`）；`/api/v1/*`（含 `/api/v1/agent/*`）、`/health`、`/quality/status` 与 `/internal/*` 严格限定 loopback；可选私网/Tailscale 套接字仅暴露 `/api/lynx/v1/*`，并强制校验 CIDR 白名单、常量时间 Bearer Token（`mino-lynx-api-token` 等加密凭据或 Keychain）与路由级 `read`/`write` Scope。Mino Web 界面（当前独立服务实现入口 `scripts/serve_web.py`）使用独立的单用户会话认证（`auth.sqlite3`）与直连 CIDR/Host/Origin/CSRF 边界，写请求仅转发至带三库账本指纹校验的 loopback `/internal/web/v2/*`。不把现有服务等同于面向公网的多租户系统；未来对客发布或放宽确认门禁须单独产品裁决并更新本页。Agent 与 Listener 的飞书权限分离，密钥不落 YAML 或版本库。见 [README](../README.md#本地服务)、[服务](service.md)、[部署](deploy-linux.md)。
 - **输出与证明**：日报只承诺本地静态产物，`public_url=null`；`/health=ok` 只证明
-  进程可用，刷新请求 202 只证明受理，二者均不证明持仓或 NAV 已可信更新。
+  进程可用，不证明持仓或 NAV 已可信更新。
   见 [日报](../README.md#日报与发布)、[质量](quality-monitoring/README.md)、[OM 契约](om-api-contract.md)。
 - **跨项目边界**：OM-facing API 由 PM 维护，破坏性变更另开 V2；跨系统质量语义以
   `investment-quality` 为唯一权威，本仓不复制定义。发布、升级与生产写入独立授权。

@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from threading import Thread
@@ -12,7 +11,7 @@ from typing import Any, Literal, Optional
 from uuid import uuid4
 
 import anyio
-from fastapi import BackgroundTasks, Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import (
     http_exception_handler,
     request_validation_exception_handler,
@@ -39,19 +38,6 @@ from src import config
 
 REPORT_TYPES = {"daily", "monthly", "yearly"}
 PM_API_VERSION = "portfolio.api.v1"
-LOGGER = logging.getLogger(__name__)
-LEGACY_SUCCESSORS = {
-    "/accounts": "/api/v1/accounts",
-    "/accounts/overview": "/api/v1/accounts/overview",
-    "/holdings": "/api/v1/holdings",
-    "/cash": "/api/v1/cash",
-    "/nav": "/api/v1/nav",
-    "/analysis/capital-facts": "/api/v1/analysis/capital-facts",
-    "/analysis/valuation-evidence": "/api/v1/analysis/valuation-evidence",
-    "/distribution": "/api/v1/distribution",
-    "/report/full": "/api/v1/report/full",
-    "/futu/holdings/sync": "/api/v1/futu/holdings/sync",
-}
 
 
 class NavRecordRequest(BaseModel):
@@ -83,12 +69,6 @@ class FutuHoldingsSyncRequest(BaseModel):
     dry_run: bool = True
     confirm: bool = False
     allow_empty_stock_snapshot: bool = False
-
-
-class FutuHoldingsRefreshRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    account: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
-    request_id: str = Field(min_length=1, max_length=96, pattern=r"^[A-Za-z0-9._:-]{1,96}$")
 
 
 class DailyNavJobRequest(BaseModel):
@@ -214,13 +194,6 @@ class FutuHoldingsSyncResponse(BaseModel):
     positions: list[dict[str, Any]]
 
 
-class FutuHoldingsRefreshAcceptedResponse(BaseModel):
-    success: Literal[True]
-    status: Literal["accepted"]
-    account: str
-    request_id: str
-
-
 class CapitalFactsResponse(PublicResponse):
     schema_version: str
     status: str
@@ -263,14 +236,6 @@ V1_RESPONSES = {
         "headers": _VERSION_HEADER,
     },
     503: {"model": PublicErrorResponse, "headers": _VERSION_HEADER},
-}
-FUTU_REFRESH_RESPONSES = {
-    202: {"headers": _VERSION_HEADER},
-    422: {
-        "model": PublicErrorResponse,
-        "description": "Unprocessable Content",
-        "headers": _VERSION_HEADER,
-    },
 }
 
 
@@ -327,7 +292,7 @@ def _public_result(
     dataset_ids: tuple[str, ...] = (),
     accounts: tuple[str, ...] = (),
 ) -> Any:
-    if not _is_v1(request) or not isinstance(result, dict):
+    if not isinstance(result, dict):
         return result
     if result.get("success") is not False:
         enriched = dict(result)
@@ -560,16 +525,6 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         if path.startswith("/api/v1/"):
             response.headers["X-PM-API-Version"] = PM_API_VERSION
-        elif path in LEGACY_SUCCESSORS:
-            successor = LEGACY_SUCCESSORS[path]
-            response.headers["Deprecation"] = "true"
-            response.headers["Link"] = f'<{successor}>; rel="successor-version"'
-            LOGGER.info(
-                "pm_api_legacy_request method=%s path=%s successor=%s",
-                request.method,
-                path,
-                successor,
-            )
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -774,7 +729,6 @@ def create_app(
             return Response(status_code=304, headers=headers)
         return JSONResponse(content=payload, headers=headers)
 
-    @app.get("/accounts", tags=["accounts"], include_in_schema=False)
     @app.get("/api/v1/accounts", tags=["accounts"], response_model=AccountsResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def list_accounts(
         request: Request,
@@ -793,7 +747,6 @@ def create_app(
     ):
         return _service(request).list_nav_accounts(include_default=include_default)
 
-    @app.get("/accounts/overview", tags=["accounts"], include_in_schema=False)
     @app.get("/api/v1/accounts/overview", tags=["accounts"], response_model=AccountsOverviewResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def multi_account_overview(
         request: Request,
@@ -814,7 +767,6 @@ def create_app(
             "pm.fx",
         ), accounts=selected_accounts)
 
-    @app.get("/holdings", tags=["holdings"], include_in_schema=False)
     @app.get("/api/v1/holdings", tags=["holdings"], response_model=HoldingsResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def get_holdings_query(
         request: Request,
@@ -838,7 +790,6 @@ def create_app(
     def get_cash_flows_query(request: Request, account: str = Query(..., min_length=1)):
         return _public_result(request, _service(request).get_cash_flows(account=account))
 
-    @app.get("/cash", tags=["cash"], include_in_schema=False)
     @app.get("/api/v1/cash", tags=["cash"], response_model=CashResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def get_cash_query(request: Request, account: str = Query(...)):
         return _public_result(
@@ -849,64 +800,11 @@ def create_app(
         )
 
 
-    @app.post("/futu/holdings/sync", tags=["holdings"], include_in_schema=False)
     @app.post("/api/v1/futu/holdings/sync", tags=["holdings"], response_model=FutuHoldingsSyncResponse, responses=V1_RESPONSES)
     def sync_futu_holdings_query(request: Request, payload: FutuHoldingsSyncRequest):
         return _public_result(request, _service(request).sync_futu_holdings(**_payload_dict(payload)))
 
 
-    @app.post(
-        "/api/v1/futu/holdings/refresh-requests",
-        tags=["holdings"],
-        status_code=202,
-        response_model=FutuHoldingsRefreshAcceptedResponse,
-        responses=FUTU_REFRESH_RESPONSES,
-        deprecated=True,
-        description="Legacy non-durable background hint. A 202 does not survive a PM restart; replayable handoffs must use durable-refresh-requests.",
-    )
-    def request_futu_holdings_refresh(
-        request: Request,
-        payload: FutuHoldingsRefreshRequest,
-        background_tasks: BackgroundTasks,
-    ):
-        from src.app.futu_listener_config import listener_config
-        if listener_config()[0] == 'active':
-            return _public_result(request, {'success': False, 'error_code': 'PM_SERVICE_UNAVAILABLE',
-                                            'error': 'OM refresh disabled in active listener mode'})
-        background_tasks.add_task(
-            _service(request).refresh_futu_holdings,
-            account=payload.account,
-            request_id=payload.request_id,
-        )
-        return {
-            "success": True,
-            "status": "accepted",
-            "account": payload.account,
-            "request_id": payload.request_id,
-        }
-
-
-    @app.post(
-        "/api/v1/futu/holdings/durable-refresh-requests",
-        tags=["holdings"],
-        status_code=202,
-        response_model=FutuHoldingsRefreshAcceptedResponse,
-        responses={**FUTU_REFRESH_RESPONSES,
-                   400: V1_RESPONSES[400], 503: V1_RESPONSES[503]},
-        description="Durably admit an account/request identity before 202; duplicates, including completed requests, are absorbed. Acceptance does not prove sync completion.",
-    )
-    def request_durable_futu_holdings_refresh(request: Request, payload: FutuHoldingsRefreshRequest):
-        from src.app.futu_listener_config import listener_config
-        if listener_config()[0] == 'active':
-            return _public_result(request, {'success': False, 'error_code': 'PM_SERVICE_UNAVAILABLE',
-                                            'error': 'OM refresh disabled in active listener mode'})
-        return _public_result(
-            request, _service(request).accept_futu_holdings_refresh(**_payload_dict(payload)),
-            input_error_status=400,
-        )
-
-
-    @app.get("/nav", tags=["nav"], include_in_schema=False)
     @app.get("/api/v1/nav", tags=["nav"], response_model=NavResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def get_nav_query(
         request: Request,
@@ -920,7 +818,6 @@ def create_app(
             accounts=(account,),
         )
 
-    @app.get("/analysis/capital-facts", tags=["analysis"], include_in_schema=False)
     @app.get(
         "/api/v1/analysis/capital-facts",
         tags=["analysis"],
@@ -939,7 +836,6 @@ def create_app(
             as_of_month=as_of_month,
         ), dataset_ids=("pm.nav_history",), accounts=(account,))
 
-    @app.post("/analysis/valuation-evidence", tags=["analysis"], include_in_schema=False)
     @app.post(
         "/api/v1/analysis/valuation-evidence",
         tags=["analysis"],
@@ -954,8 +850,6 @@ def create_app(
         if payload.holdings_scope == "all":
             params.pop("holdings_scope")
         result = _service(request).get_valuation_evidence(**params)
-        if not _is_v1(request) and result.get("success") is False and result.get("error_code") == "INPUT_ERROR":
-            return JSONResponse(status_code=400, content=result)
         return _public_result(
             request,
             result,
@@ -975,7 +869,6 @@ def create_app(
     def audit_nav_history_duplicates(request: Request, account: Optional[str] = Query(None)):
         return _service(request).audit_nav_history_duplicates(account=account)
 
-    @app.get("/distribution", tags=["positions"], include_in_schema=False)
     @app.get("/api/v1/distribution", tags=["positions"], response_model=DistributionResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def get_distribution_query(
         request: Request,
@@ -1008,16 +901,15 @@ def create_app(
         )
 
 
-    @app.get("/report/full", tags=["reports"], include_in_schema=False)
     @app.get("/api/v1/report/full", tags=["reports"], response_model=FullReportResponse, response_model_exclude_none=True, responses=V1_RESPONSES)
     def full_report_query(
         request: Request,
         account: str = Query(...),
         price_timeout: int = Query(30, ge=1, le=300),
     ):
-        result = _service(request).full_report(account=account, price_timeout=price_timeout)
-        if _is_v1(request):
-            result = _project_v1_full_report(result)
+        result = _project_v1_full_report(
+            _service(request).full_report(account=account, price_timeout=price_timeout)
+        )
         return _public_result(
             request,
             result,

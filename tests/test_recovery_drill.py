@@ -48,7 +48,7 @@ from src.storage.sqlite import SqliteStorage, init_sqlite_storage
 
 ROOT = Path(__file__).resolve().parents[1]
 OM_OPENAPI_BASELINE_SHA256 = (
-    "bc191d74793790e19cec3f2f1fec2056708d700779adbf0275a14c305aa1bcee"
+    "fc2af4327fa862755b0d2a23df1569e93631e72d5ef5cc953f99add4001208ef"
 )
 
 

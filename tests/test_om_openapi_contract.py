@@ -18,7 +18,7 @@ def test_checked_in_openapi_matches_fastapi_and_manifest() -> None:
     assert manifest["release_state"] == "unreleased"
     assert manifest["contract_release"] is None
     assert "source_commit" not in manifest
-    assert manifest["sha256"] == "bc191d74793790e19cec3f2f1fec2056708d700779adbf0275a14c305aa1bcee"
+    assert manifest["sha256"] == "fc2af4327fa862755b0d2a23df1569e93631e72d5ef5cc953f99add4001208ef"
     assert manifest["sha256"] == hashlib.sha256(CONTRACT.read_bytes()).hexdigest()
 
 
@@ -36,27 +36,10 @@ def test_openapi_required_response_contracts_are_machine_readable() -> None:
     assert capital["responses"]["200"]["content"]["application/json"]["schema"]
     assert valuation["responses"]["200"]["content"]["application/json"]["schema"]
     assert capital["responses"]["503"]["content"]["application/json"]["schema"]
-    refresh = document["paths"]["/api/v1/futu/holdings/refresh-requests"]["post"]
-    assert "202" in refresh["responses"]
-    assert "200" not in refresh["responses"]
-    assert refresh["responses"]["202"]["content"]["application/json"]["schema"]
-    assert refresh["responses"]["422"]["content"]["application/json"]["schema"]
-    for response in refresh["responses"].values():
-        assert (
-            response["headers"]["X-PM-API-Version"]["schema"]["const"]
-            == "portfolio.api.v1"
-        )
-    request_schema = document["components"]["schemas"]["FutuHoldingsRefreshRequest"]
-    assert request_schema["additionalProperties"] is False
-    durable = document["paths"]["/api/v1/futu/holdings/durable-refresh-requests"]["post"]
-    assert set(durable["responses"]) == {"202", "400", "422", "503"}
-    assert durable["requestBody"] == refresh["requestBody"]
-    for code, response in durable["responses"].items():
-        schema = response["content"]["application/json"]["schema"]
-        assert schema["$ref"].endswith(
-            "/FutuHoldingsRefreshAcceptedResponse" if code == "202" else "/PublicErrorResponse"
-        )
-        assert response["headers"]["X-PM-API-Version"]["schema"]["const"] == "portfolio.api.v1"
+    assert "/api/v1/futu/holdings/refresh-requests" not in document["paths"]
+    assert "/api/v1/futu/holdings/durable-refresh-requests" not in document["paths"]
+    assert "FutuHoldingsRefreshRequest" not in document["components"]["schemas"]
+    assert "FutuHoldingsRefreshAcceptedResponse" not in document["components"]["schemas"]
     assert "NavRecordRequest" not in document["components"]["schemas"]
     assert "DailyNavJobRequest" not in document["components"]["schemas"]
     full_report_schema = document["components"]["schemas"]["FullReportResponse"]

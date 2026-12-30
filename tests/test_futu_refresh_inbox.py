@@ -20,7 +20,6 @@ from src.process_lock import process_lock
 from src.service.application import PortfolioService
 from src.service.http import create_app
 
-PATH = "/api/v1/futu/holdings/durable-refresh-requests"
 IDENTITY = {"account": "alice", "request_id": "stock-refresh:1"}
 
 
@@ -81,18 +80,16 @@ def state(store, **identity):
     return store.get_futu_refresh(**(identity or IDENTITY))["state"]
 
 
-def test_concurrent_http_admission_commits_once_and_response_loss_is_absorbed(store):
+def test_concurrent_service_admission_commits_once_and_duplicate_is_absorbed(store):
     service = service_for(store)
 
-    def post(_):
-        return client_for(service).post(PATH, json=IDENTITY)
+    def admit(_):
+        return service.accept_futu_holdings_refresh(**IDENTITY)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        responses = list(pool.map(post, range(16)))
-    assert {response.status_code for response in responses} == {202}
-    assert all(response.json() == {"success": True, "status": "accepted", **IDENTITY}
+        responses = list(pool.map(admit, range(16)))
+    assert all(response == {"success": True, "status": "accepted", **IDENTITY}
                for response in responses)
-    assert all(response.headers["x-pm-api-version"] == "portfolio.api.v1" for response in responses)
     assert state(OperationStateStore(store.db_path)) == "pending"
     with store._connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM futu_refresh_inbox").fetchone()[0] == 1
@@ -100,8 +97,8 @@ def test_concurrent_http_admission_commits_once_and_response_loss_is_absorbed(st
 
     with running_worker(store, service.refresh_futu_holdings):
         wait_for(lambda: state(store) == "completed")
-        # Pretend the original 202 was lost, retry even after completion.
-        assert client_for(service).post(PATH, json=IDENTITY).status_code == 202
+        # Retry even after completion is absorbed.
+        assert service.accept_futu_holdings_refresh(**IDENTITY)["success"] is True
         assert state(store) == "completed"
     service.refresh_futu_holdings.assert_called_once_with(**IDENTITY)
 
@@ -109,25 +106,18 @@ def test_concurrent_http_admission_commits_once_and_response_loss_is_absorbed(st
 @pytest.mark.parametrize("account", ["unknown", "broken", "ALICE", "", " alice "])
 def test_wrong_account_never_admitted_or_synced(store, account):
     service = service_for(store)
-    response = client_for(service).post(PATH, json={**IDENTITY, "account": account})
-    assert response.status_code in (400, 422)
-    assert response.json()["success"] is False
+    response = service.accept_futu_holdings_refresh(**{**IDENTITY, "account": account})
+    assert response["success"] is False
+    assert response["error_code"] == "INPUT_ERROR"
     with store._connect() as conn:
         assert conn.execute("SELECT COUNT(*) FROM futu_refresh_inbox").fetchone()[0] == 0
     service.refresh_futu_holdings.assert_not_called()
 
 
-def test_explicit_account_required_and_extra_fields_rejected(store):
-    client = client_for(service_for(store))
-    for payload in ({"request_id": "id"}, {**IDENTITY, "delta": 100},
-                    {**IDENTITY, "request_id": "bad/id"}):
-        assert client.post(PATH, json=payload).status_code == 422
-
-
 def test_same_request_id_is_isolated_by_account(store):
     service = service_for(store)
     for account in ("alice", "bob"):
-        assert client_for(service).post(PATH, json={**IDENTITY, "account": account}).status_code == 202
+        assert service.accept_futu_holdings_refresh(**{**IDENTITY, "account": account})["success"] is True
     with running_worker(store, service.refresh_futu_holdings):
         wait_for(lambda: all(state(store, **{**IDENTITY, "account": account}) == "completed"
                              for account in ("alice", "bob")))
@@ -276,8 +266,8 @@ def test_lock_permission_outage_retries_same_worker_or_stops(store, caplog, stop
         with running_worker(store, service.refresh_futu_holdings) as (worker, thread):
             wait_for(lambda: any(record.getMessage() == "pm_futu_refresh_ownership_failed"
                                  for record in caplog.records))
-            response = client_for(service).post(PATH, json=IDENTITY)
-            assert response.status_code == 202
+            response = service.accept_futu_holdings_refresh(**IDENTITY)
+            assert response["success"] is True
             assert state(store) == "pending"
             service.refresh_futu_holdings.assert_not_called()
             assert thread.is_alive()
@@ -297,16 +287,15 @@ def test_lock_permission_outage_retries_same_worker_or_stops(store, caplog, stop
         worker_lock_file.chmod(0o600)
 
 
-def test_db_locked_admission_is_503_not_accepted(store):
+def test_db_locked_admission_is_unavailable_not_accepted(store):
     service = service_for(store)
     with store._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        response = client_for(service).post(PATH, json=IDENTITY)
-    assert response.status_code == 503
-    assert response.headers["x-pm-api-version"] == "portfolio.api.v1"
-    assert response.json()["error_code"] == "PM_SERVICE_UNAVAILABLE"
+        response = service.accept_futu_holdings_refresh(**IDENTITY)
+    assert response["success"] is False
+    assert response["error_code"] == "PM_SERVICE_UNAVAILABLE"
     assert store.get_futu_refresh(**IDENTITY) is None
-    assert client_for(service).post(PATH, json=IDENTITY).status_code == 202
+    assert service.accept_futu_holdings_refresh(**IDENTITY)["success"] is True
 
 
 def quantity_result():
@@ -427,13 +416,6 @@ def test_receipt_identity_is_account_scoped_and_next_unchanged_request_is_silent
     assert {json.loads(row["payload_json"])["account"] for row in rows} == {"alice", "bob"}
 
 
-def test_remote_admission_rejected_before_store(store):
-    service = service_for(store)
-    client = TestClient(create_app(service), client=("203.0.113.5", 50000))
-    assert client.post(PATH, json=IDENTITY).status_code == 403
-    assert store.get_futu_refresh(**IDENTITY) is None
-
-
 def test_lifespan_reuses_confirmed_full_sync_owner_without_receipt(store, monkeypatch):
     storage = object()
     sync = Mock(return_value={"success": True, "status": "written"})
@@ -442,8 +424,8 @@ def test_lifespan_reuses_confirmed_full_sync_owner_without_receipt(store, monkey
     receipt = Mock()
     service = PortfolioService(storage=storage, operation_state_store=store,
                                futu_receipt_service=receipt)
-    with client_for(service) as client:
-        assert client.post(PATH, json=IDENTITY).status_code == 202
+    with client_for(service):
+        assert service.accept_futu_holdings_refresh(**IDENTITY)["success"] is True
         wait_for(lambda: state(store) == "completed")
     factory.assert_called_once_with(storage)
     sync.assert_called_once_with(account="alice", dry_run=False, confirm=True,
