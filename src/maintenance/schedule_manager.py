@@ -34,6 +34,7 @@ MACOS_NAV_MORNING_LABEL = "com.liuxie.mino.nav-morning"
 MACOS_LEGACY_PREFIX = "com.liuxie.portfolio-management."
 LINUX_NAV_TIMER_UNIT = "mino-nav-daily.timer"
 LINUX_NAV_SERVICE_UNIT = "mino-nav-daily.service"
+LINUX_API_SERVICE_UNIT = "mino-api.service"
 LINUX_LEGACY_PREFIX = "portfolio-"
 
 OFFLINE_LIMITATIONS_SUMMARY = (
@@ -48,6 +49,7 @@ SCHEDULE_STATES = frozenset({
     "registered_broken",
     "legacy_conflict",
     "legacy_disabled_present",
+    "unknown",
 })
 
 
@@ -589,51 +591,190 @@ def _parse_systemd_on_calendar(expr: str) -> tuple[int, int, tuple[int, ...], st
     return hour, minute, weekdays, tz_name, True
 
 
-def _parse_systemd_env_lines(service_lines: Sequence[str]) -> dict[str, str]:
-    env_map: dict[str, str] = {}
-    for ln in service_lines:
-        if not ln.startswith("Environment="):
+_SYSTEMD_INSTANCE_ENV_KEYS = (
+    "MINO_CONFIG_FILE",
+    "PORTFOLIO_CONFIG_FILE",
+    "MINO_DATA_DIR",
+    "PM_DATA_DIR",
+    "MINO_DEFAULT_DATA_DIR",
+    "MINO_SQLITE_DB_PATH",
+    "PM_SQLITE_DB_PATH",
+    "MINO_OPERATION_STATE_DB_PATH",
+    "PM_OPERATION_STATE_DB_PATH",
+    "MINO_CASH_FLOW_EFFECTS_DB_PATH",
+    "PM_CASH_FLOW_EFFECTS_DB_PATH",
+)
+
+
+_KNOWN_INSTALLER_ENV_EXEC_KEYS = frozenset({
+    "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS",
+    "CREDENTIALS_DIRECTORY",
+})
+
+
+@dataclass(frozen=True)
+class _ParsedSystemdService:
+    inline_env: dict[str, str]
+    env_files: tuple[tuple[bool, str, str], ...]  # (optional, normalized_path, raw_path)
+    invalid_env_files: tuple[str, ...]
+    exec_starts: tuple[tuple[str, ...], ...]
+    working_directory: Optional[str]
+    unset_env: tuple[str, ...] = ()
+    pass_env: tuple[str, ...] = ()
+
+
+def _extract_systemd_service_directives(unit_text: str) -> list[tuple[str, str]]:
+    """Extract ordered ``(key, value)`` pairs from ``[Service]`` sections only.
+
+    Supports ``systemctl cat`` output containing the main unit and any drop-ins.
+    If ``unit_text`` has no section headers at all, all non-comment key=value lines
+    are treated as ``[Service]`` directives.
+    """
+    raw_lines = unit_text.splitlines()
+    has_section_header = any(
+        ln.strip().startswith("[") and ln.strip().endswith("]")
+        for ln in raw_lines
+    )
+    in_service = not has_section_header
+    directives: list[tuple[str, str]] = []
+    for raw in raw_lines:
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith(";"):
             continue
-        rhs = ln.split("=", 1)[1].strip()
-        try:
-            parts = shlex.split(rhs)
-        except ValueError:
-            parts = [rhs.strip('"').strip("'")]
-        for part in parts:
-            if "=" in part:
-                k, _, v = part.partition("=")
-                env_map[k.strip()] = v.strip()
-    return env_map
+        if s.startswith("[") and s.endswith("]"):
+            in_service = (s == "[Service]")
+            continue
+        if not in_service or "=" not in s:
+            continue
+        k, _, v = s.partition("=")
+        directives.append((k.strip(), v.strip()))
+    return directives
 
 
-def _parse_systemd_env_files(service_lines: Sequence[str]) -> tuple[dict[str, str], list[str]]:
+def _parse_systemd_service_spec(unit_text: str) -> _ParsedSystemdService:
+    inline_env: dict[str, str] = {}
+    env_files: list[tuple[bool, str, str]] = []
+    invalid_env_files: list[str] = []
+    exec_starts: list[tuple[str, ...]] = []
+    working_directory: Optional[str] = None
+    unset_env: list[str] = []
+    pass_env: list[str] = []
+
+    for key, val in _extract_systemd_service_directives(unit_text):
+        if key == "Environment":
+            if not val:
+                inline_env.clear()
+                continue
+            try:
+                parts = shlex.split(val)
+            except ValueError:
+                parts = [val.strip('"').strip("'")]
+            for part in parts:
+                if "=" in part:
+                    ek, _, ev = part.partition("=")
+                    inline_env[ek.strip()] = ev.strip()
+        elif key == "EnvironmentFile":
+            if not val:
+                env_files.clear()
+                invalid_env_files.clear()
+                continue
+            optional = val.startswith("-")
+            rest = val[1:].strip() if optional else val
+            if not rest:
+                invalid_env_files.append(val)
+                continue
+            try:
+                parts = shlex.split(rest)
+            except ValueError:
+                invalid_env_files.append(val)
+                continue
+            if len(parts) != 1 or not parts[0]:
+                invalid_env_files.append(val)
+                continue
+            raw_path = parts[0]
+            norm_path = os.path.normpath(raw_path)
+            env_files.append((optional, norm_path, raw_path))
+        elif key == "ExecStart":
+            if not val:
+                exec_starts.clear()
+                continue
+            try:
+                toks = tuple(shlex.split(val))
+            except ValueError:
+                toks = tuple(val.split())
+            if toks:
+                exec_starts.append(toks)
+        elif key == "WorkingDirectory":
+            if not val:
+                working_directory = None
+                continue
+            try:
+                parts = shlex.split(val)
+                working_directory = parts[0] if len(parts) == 1 else val
+            except ValueError:
+                working_directory = val.strip('"').strip("'")
+        elif key == "UnsetEnvironment":
+            if not val:
+                unset_env.clear()
+                continue
+            try:
+                parts = shlex.split(val)
+            except ValueError:
+                parts = val.split()
+            for part in parts:
+                entry = part.strip()
+                if entry:
+                    unset_env.append(entry)
+        elif key == "PassEnvironment":
+            if not val:
+                pass_env.clear()
+                continue
+            try:
+                parts = shlex.split(val)
+            except ValueError:
+                parts = val.split()
+            for part in parts:
+                name = part.strip()
+                if name:
+                    pass_env.append(name)
+
+    return _ParsedSystemdService(
+        inline_env=inline_env,
+        env_files=tuple(env_files),
+        invalid_env_files=tuple(invalid_env_files),
+        exec_starts=tuple(exec_starts),
+        working_directory=working_directory,
+        unset_env=tuple(unset_env),
+        pass_env=tuple(pass_env),
+    )
+
+
+def _read_systemd_env_files(
+    env_files: Sequence[tuple[bool, str, str]],
+) -> tuple[dict[str, str], list[str], list[str]]:
     """Read systemd ``EnvironmentFile=`` directives (overrides inline ``Environment=``).
 
-    Returns ``(file_env_map, unreadable_paths)``. Required or optional files that cannot be
-    read are reported in ``unreadable_paths`` so callers can distinguish unverifiable
-    ownership (``unknown``) from explicit mismatch (``registered_broken``).
+    Returns ``(file_env_map, permission_denied_paths, other_unreadable_paths)``.
+    Separating ``PermissionError`` from missing/other I/O errors ensures only genuine
+    permission denials on protected ``EnvironmentFile`` entries can use read-only
+    managed-API co-source verification.
     """
     env_map: dict[str, str] = {}
-    unreadable: list[str] = []
-    for ln in service_lines:
-        if not ln.startswith("EnvironmentFile="):
-            continue
-        raw = ln.split("=", 1)[1].strip()
-        if not raw:
-            continue
-        optional = raw.startswith("-")
-        path_str = raw[1:].strip() if optional else raw
-        try:
-            parts = shlex.split(path_str)
-            path_str = parts[0] if parts else path_str
-        except ValueError:
-            path_str = path_str.strip('"').strip("'")
-        p = Path(path_str)
+    permission_denied: list[str] = []
+    other_unreadable: list[str] = []
+    for optional, norm_path, raw_path in env_files:
+        p = Path(raw_path)
         try:
             content = p.read_text(encoding="utf-8")
-        except OSError:
-            if not optional or p.exists():
-                unreadable.append(path_str)
+        except PermissionError:
+            permission_denied.append(norm_path)
+            continue
+        except FileNotFoundError:
+            if not optional:
+                other_unreadable.append(norm_path)
+            continue
+        except (OSError, UnicodeError):
+            other_unreadable.append(norm_path)
             continue
         for fln in content.splitlines():
             s = fln.strip()
@@ -646,7 +787,7 @@ def _parse_systemd_env_files(service_lines: Sequence[str]) -> tuple[dict[str, st
             if len(v) >= 2 and v[0] == v[-1] and v[0] in {"'", '"'}:
                 v = v[1:-1]
             env_map[k.strip()] = v
-    return env_map, unreadable
+    return env_map, permission_denied, other_unreadable
 
 
 def _has_broken_symlink(path: Path) -> bool:
@@ -659,6 +800,272 @@ def _has_broken_symlink(path: Path) -> bool:
         if parent == cur:
             return False
         cur = parent
+
+
+def _compare_systemd_paths(actual: str | Path, expected: Path) -> str:
+    """Return ``'match'``, ``'mismatch'``, or ``'permission_denied'``."""
+    try:
+        actual_path = Path(actual).expanduser()
+        expected_path = Path(expected).expanduser()
+        if _has_broken_symlink(actual_path) or _has_broken_symlink(expected_path):
+            return "mismatch"
+        actual_exists = actual_path.exists()
+        expected_exists = expected_path.exists()
+        if actual_exists and expected_exists:
+            return "match" if actual_path.resolve(strict=True) == expected_path.resolve(strict=True) else "mismatch"
+        if os.path.normpath(str(actual_path)) == os.path.normpath(str(expected_path)):
+            return "match"
+        if not actual_exists and not expected_exists:
+            return "match" if actual_path.resolve(strict=False) == expected_path.resolve(strict=False) else "mismatch"
+        return "mismatch"
+    except PermissionError:
+        return "permission_denied"
+    except (OSError, RuntimeError):
+        return "mismatch"
+
+
+def _verify_systemd_target_path(
+    actual_path: Path,
+    expected_path: Path,
+    *,
+    label: str,
+) -> Optional[str]:
+    """Verify ``actual_path`` matches ``expected_path`` (supports ``current`` symlinks, rejects broken symlinks)."""
+    try:
+        if _has_broken_symlink(actual_path):
+            return f"{label} symlink is broken: {actual_path}"
+        if _has_broken_symlink(expected_path):
+            return f"{label} expected path symlink is broken: {expected_path}"
+        actual_exists = actual_path.exists()
+        exp_exists = expected_path.exists()
+        if actual_exists and exp_exists:
+            if actual_path.resolve(strict=True) == expected_path.resolve(strict=True):
+                return None
+        elif os.path.normpath(str(actual_path)) == os.path.normpath(str(expected_path)):
+            return None
+        elif not actual_exists and not exp_exists:
+            if actual_path.resolve(strict=False) == expected_path.resolve(strict=False):
+                return None
+    except PermissionError as exc:
+        return f"unable to read {label} ({actual_path}): {exc}; instance ownership unknown"
+    except (OSError, RuntimeError):
+        pass
+    return f"{label} mismatch (expected {expected_path}, got {actual_path})"
+
+
+def _is_static_systemd_env_file_path(raw_path: str) -> bool:
+    """Return True only for concrete absolute EnvironmentFile paths without systemd specifiers or globs."""
+    if not raw_path or not raw_path.startswith("/"):
+        return False
+    return not any(ch in raw_path for ch in "%*?[]")
+
+
+def _check_nav_inline_conflicts(
+    inline_env: Mapping[str, str],
+    *,
+    expected_config_file: Optional[Path],
+    expected_data_dir: Optional[Path],
+) -> Optional[tuple[str, str]]:
+    """Independently check explicit NAV inline config/data directives for contradictions.
+
+    Used in the permission-denied branch so explicit NAV inline conflicts cannot be
+    masked by subsequent readable EnvironmentFiles or ``MINO_DATA_DIR`` / ``MINO_DEFAULT_DATA_DIR``
+    precedence chains. Returns ``('broken' | 'unknown', message)`` or ``None``.
+    """
+    if expected_config_file is not None:
+        for key in ("MINO_CONFIG_FILE", "PORTFOLIO_CONFIG_FILE"):
+            val = (inline_env.get(key) or "").strip()
+            if not val:
+                continue
+            cmp_res = _compare_systemd_paths(val, expected_config_file)
+            if cmp_res == "permission_denied":
+                return (
+                    "unknown",
+                    f"unable to read systemd service inline {key} target ({val}); instance ownership unknown",
+                )
+            if cmp_res != "match":
+                return (
+                    "broken",
+                    f"systemd service inline {key} mismatch (expected {expected_config_file}, got {val})",
+                )
+    if expected_data_dir is not None:
+        for key in ("MINO_DATA_DIR", "PM_DATA_DIR", "MINO_DEFAULT_DATA_DIR"):
+            val = (inline_env.get(key) or "").strip()
+            if not val:
+                continue
+            cmp_res = _compare_systemd_paths(val, expected_data_dir)
+            if cmp_res == "permission_denied":
+                return (
+                    "unknown",
+                    f"unable to read systemd service inline {key} target ({val}); instance ownership unknown",
+                )
+            if cmp_res != "match":
+                return (
+                    "broken",
+                    f"systemd service inline {key} mismatch (expected {expected_data_dir}, got {val})",
+                )
+    return None
+
+
+def _inspect_env_wrapper_instance_conflict(toks: Sequence[str]) -> Optional[str]:
+    """Detect explicit ``/usr/bin/env`` options/assignments that break instance-identity inheritance.
+
+    Handles ``--`` (which in ``env`` ends option parsing but still allows subsequent ``NAME=VALUE``
+    assignments before the command).
+    """
+    idx = 1
+    parsing_options = True
+    while idx < len(toks):
+        tok = toks[idx]
+        if parsing_options:
+            if tok == "--":
+                parsing_options = False
+                idx += 1
+                continue
+            if tok in {"-i", "--ignore-environment"}:
+                return "ExecStart env wrapper clears inherited EnvironmentFile variables"
+            if tok in {"-u", "--unset"}:
+                if idx + 1 < len(toks) and toks[idx + 1].strip() in _SYSTEMD_INSTANCE_ENV_KEYS:
+                    return f"ExecStart env wrapper unsets instance-identity variable {toks[idx + 1].strip()}"
+                idx += 2
+                continue
+            if tok.startswith("-u") and len(tok) > 2:
+                unset_key = tok[2:].strip()
+                if unset_key in _SYSTEMD_INSTANCE_ENV_KEYS:
+                    return f"ExecStart env wrapper unsets instance-identity variable {unset_key}"
+                idx += 1
+                continue
+            if tok.startswith("--unset="):
+                unset_key = tok.split("=", 1)[1].strip()
+                if unset_key in _SYSTEMD_INSTANCE_ENV_KEYS:
+                    return f"ExecStart env wrapper unsets instance-identity variable {unset_key}"
+                idx += 1
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+        if "=" in tok:
+            k, _, _ = tok.partition("=")
+            if k.strip() in _SYSTEMD_INSTANCE_ENV_KEYS:
+                return f"ExecStart env wrapper overrides instance-identity variable {k.strip()}"
+            idx += 1
+            continue
+        break
+    return None
+
+
+def _verify_known_installer_nav_exec(
+    exec_starts: Sequence[Sequence[str]],
+    expected_app_dir: Path,
+) -> tuple[str, Optional[str]]:
+    """Strictly verify NAV ``ExecStart`` matches known ``install_linux.py`` forms.
+
+    Allowed positive form (only used on system-level permission-denied co-source proof):
+      ``[/usr/bin/env [SAFE_CRED_KEY=VAL ...]] [/usr/bin/flock -n <lockfile>] <app>/scripts/mino_scheduled_job.sh morning``
+
+    Returns ``('ok', None)``, ``('broken', err)`` for explicit NAV defects, or
+    ``('unknown', err)`` for non-installer wrappers whose behavior cannot be proven.
+    """
+    if not exec_starts:
+        return "broken", "systemd service missing ExecStart"
+    if len(exec_starts) != 1:
+        return "unknown", "systemd service has multiple ExecStart entries; instance ownership unknown"
+
+    toks = exec_starts[0]
+    if not toks:
+        return "broken", "systemd service empty ExecStart"
+
+    idx = 0
+    if os.path.basename(toks[idx].lstrip("-@+!:")) == "env":
+        conflict = _inspect_env_wrapper_instance_conflict(toks)
+        if conflict is not None:
+            return "broken", f"systemd service {conflict}"
+        if toks[idx] != "/usr/bin/env":
+            return "unknown", "systemd service ExecStart env wrapper is not known installer form"
+        idx += 1
+        while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith("-"):
+            ek = toks[idx].partition("=")[0].strip()
+            if ek not in _KNOWN_INSTALLER_ENV_EXEC_KEYS:
+                return "unknown", f"systemd service ExecStart env sets non-installer variable {ek}"
+            idx += 1
+        if idx >= len(toks) or toks[idx].startswith("-"):
+            return "unknown", "systemd service ExecStart env options do not match known installer form"
+
+    if idx < len(toks) and toks[idx] == "/usr/bin/flock":
+        if idx + 2 >= len(toks) or toks[idx + 1] != "-n" or toks[idx + 2].startswith("-"):
+            return "unknown", "systemd service ExecStart flock arguments do not match known installer form"
+        idx += 3
+
+    if idx >= len(toks) or not toks[idx].endswith("scripts/mino_scheduled_job.sh"):
+        return "unknown", "systemd service ExecStart does not match known installer command form"
+
+    script_err = _verify_systemd_target_path(
+        Path(toks[idx]),
+        expected_app_dir / "scripts/mino_scheduled_job.sh",
+        label="systemd service ExecStart script",
+    )
+    if script_err is not None:
+        if script_err.startswith("unable to read"):
+            return "unknown", script_err
+        return "broken", script_err
+
+    remaining = tuple(toks[idx + 1 :])
+    if remaining != ("morning",):
+        return (
+            "broken",
+            f"systemd service ExecStart must invoke scripts/mino_scheduled_job.sh with sole argument 'morning' (got {list(remaining)})",
+        )
+    return "ok", None
+
+
+def _verify_known_installer_api_exec(
+    exec_starts: Sequence[Sequence[str]],
+    expected_app_dir: Path,
+) -> Optional[str]:
+    """Strictly verify ``mino-api.service`` ``ExecStart`` matches known ``install_linux.py`` forms.
+
+    Allowed positive form:
+      ``[/usr/bin/env [SAFE_CRED_KEY=VAL ...]] <python_bin> <app>/scripts/serve.py [args...]``
+    """
+    if len(exec_starts) != 1 or not exec_starts[0]:
+        return f"{LINUX_API_SERVICE_UNIT} ExecStart cannot be verified; instance ownership unknown"
+
+    toks = exec_starts[0]
+    idx = 0
+    if os.path.basename(toks[idx].lstrip("-@+!:")) == "env":
+        if toks[idx] != "/usr/bin/env":
+            return f"{LINUX_API_SERVICE_UNIT} ExecStart env wrapper is not known installer form; instance ownership unknown"
+        idx += 1
+        while idx < len(toks) and "=" in toks[idx] and not toks[idx].startswith("-"):
+            ek = toks[idx].partition("=")[0].strip()
+            if ek not in _KNOWN_INSTALLER_ENV_EXEC_KEYS:
+                return f"{LINUX_API_SERVICE_UNIT} ExecStart env sets non-installer variable {ek}; instance ownership unknown"
+            idx += 1
+        if idx >= len(toks) or toks[idx].startswith("-"):
+            return f"{LINUX_API_SERVICE_UNIT} ExecStart env options do not match known installer form; instance ownership unknown"
+
+    if idx + 1 >= len(toks):
+        return f"{LINUX_API_SERVICE_UNIT} ExecStart does not match known installer python serve.py form; instance ownership unknown"
+
+    python_tok = toks[idx]
+    serve_tok = toks[idx + 1]
+    if (
+        python_tok.startswith("-")
+        or not python_tok.startswith("/")
+        or not re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", os.path.basename(python_tok))
+    ):
+        return f"{LINUX_API_SERVICE_UNIT} ExecStart wrapper ({python_tok}) is not known installer form; instance ownership unknown"
+    if not serve_tok.endswith("scripts/serve.py"):
+        return f"{LINUX_API_SERVICE_UNIT} ExecStart does not directly target scripts/serve.py; instance ownership unknown"
+
+    api_exec_err = _verify_systemd_target_path(
+        Path(serve_tok),
+        expected_app_dir / "scripts/serve.py",
+        label=f"{LINUX_API_SERVICE_UNIT} ExecStart",
+    )
+    if api_exec_err is not None:
+        return f"{api_exec_err}; instance ownership unknown"
+    return None
 
 
 def _verify_systemd_exec_script_target(
@@ -683,29 +1090,17 @@ def _verify_systemd_exec_script_target(
         for tok in toks:
             if not tok.endswith("scripts/mino_scheduled_job.sh"):
                 continue
-            tok_path = Path(tok)
-            try:
-                if _has_broken_symlink(tok_path):
-                    broken_err = f"systemd service ExecStart script symlink is broken: {tok}"
-                    continue
-                tok_exists = tok_path.exists()
-                exp_exists = expected_script.exists()
-                if tok_exists and exp_exists:
-                    if tok_path.resolve(strict=True) == expected_script.resolve(strict=True):
-                        return None
-                elif tok == expected_str:
-                    return None
-                elif not tok_exists and not exp_exists:
-                    if tok_path.resolve(strict=False) == expected_script.resolve(strict=False):
-                        return None
-            except PermissionError as exc:
-                unverifiable_err = (
-                    f"unable to read systemd service ExecStart script target ({tok}): {exc}; "
-                    "instance ownership unknown"
-                )
-                continue
-            except OSError:
-                continue
+            err = _verify_systemd_target_path(
+                Path(tok),
+                expected_script,
+                label="systemd service ExecStart script",
+            )
+            if err is None:
+                return None
+            if "symlink is broken" in err:
+                broken_err = err
+            elif err.startswith("unable to read"):
+                unverifiable_err = err
 
     if broken_err is not None:
         return broken_err
@@ -721,6 +1116,7 @@ def _validate_systemd_unit_files(
     expected_app_dir: Optional[Path] = None,
     expected_config_file: Optional[Path] = None,
     expected_data_dir: Optional[Path] = None,
+    api_permission_fallback: Optional[Callable[[_ParsedSystemdService], tuple[str, Optional[str]]]] = None,
 ) -> tuple[Optional[str], int, int, tuple[int, ...], str, bool]:
     try:
         timer_text = timer_path.read_text(encoding="utf-8")
@@ -735,7 +1131,6 @@ def _validate_systemd_unit_files(
             False,
         )
     timer_lines = [ln.strip() for ln in timer_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    service_lines = [ln.strip() for ln in service_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     on_cal_vals = [ln.split("=", 1)[1].strip() for ln in timer_lines if ln.startswith("OnCalendar=") and ln.split("=", 1)[1].strip()]
     if not on_cal_vals:
         return (
@@ -759,13 +1154,9 @@ def _validate_systemd_unit_files(
             f"systemd timer Unit mismatch (expected {LINUX_NAV_SERVICE_UNIT}, got {unit_lines})",
             hour, minute, weekdays, tz_name, rule_verified,
         )
-    exec_lines = [ln.split("=", 1)[1].strip() for ln in service_lines if ln.startswith("ExecStart=")]
-    parsed_execs: list[list[str]] = []
-    for cmd in exec_lines:
-        try:
-            parsed_execs.append(shlex.split(cmd))
-        except ValueError:
-            parsed_execs.append(cmd.split())
+
+    parsed_service = _parse_systemd_service_spec(service_text)
+    parsed_execs = parsed_service.exec_starts
     if not parsed_execs or not any(
         any(tok.endswith("scripts/mino_scheduled_job.sh") for tok in toks) and "morning" in toks
         for toks in parsed_execs
@@ -778,42 +1169,152 @@ def _validate_systemd_unit_files(
         exec_target_err = _verify_systemd_exec_script_target(parsed_execs, expected_app_dir)
         if exec_target_err is not None:
             return exec_target_err, hour, minute, weekdays, tz_name, rule_verified
-    inline_env = _parse_systemd_env_lines(service_lines)
-    file_env, unreadable_env_files = _parse_systemd_env_files(service_lines)
+
+    inline_env = parsed_service.inline_env
+    file_env, permission_denied_env_files, other_unreadable_env_files = _read_systemd_env_files(
+        parsed_service.env_files
+    )
+
+    # System-level permission-denied branch: check explicit NAV inline conflicts independently
+    # BEFORE any effective_env/precedence masking, then require full managed-API co-source proof
+    # (never bypassed even when expected_config_file/expected_data_dir are omitted).
+    if permission_denied_env_files and api_permission_fallback is not None:
+        deferred_unknown: Optional[str] = None
+        inline_conflict = _check_nav_inline_conflicts(
+            inline_env,
+            expected_config_file=expected_config_file,
+            expected_data_dir=expected_data_dir,
+        )
+        if inline_conflict is not None:
+            conflict_kind, conflict_msg = inline_conflict
+            if conflict_kind == "broken":
+                return conflict_msg, hour, minute, weekdays, tz_name, rule_verified
+            deferred_unknown = deferred_unknown or conflict_msg
+        readable_conflict = _check_nav_inline_conflicts(
+            file_env,
+            expected_config_file=expected_config_file,
+            expected_data_dir=expected_data_dir,
+        )
+        if readable_conflict is not None:
+            conflict_kind, conflict_msg = readable_conflict
+            if conflict_kind == "broken":
+                return conflict_msg, hour, minute, weekdays, tz_name, rule_verified
+            deferred_unknown = deferred_unknown or conflict_msg
+        fb_status, fb_err = api_permission_fallback(parsed_service)
+        if fb_status == "broken":
+            return fb_err or "systemd service invalid for managed instance", hour, minute, weekdays, tz_name, rule_verified
+        if parsed_service.invalid_env_files:
+            return (
+                f"unable to read systemd EnvironmentFile (invalid directive: {', '.join(parsed_service.invalid_env_files)}); instance ownership unknown",
+                hour, minute, weekdays, tz_name, rule_verified,
+            )
+        if other_unreadable_env_files:
+            all_unreadable = [*other_unreadable_env_files, *permission_denied_env_files]
+            return (
+                f"unable to read systemd EnvironmentFile ({', '.join(all_unreadable)}); instance ownership unknown",
+                hour, minute, weekdays, tz_name, rule_verified,
+            )
+        if deferred_unknown is not None:
+            return (
+                f"unable to read systemd EnvironmentFile ({', '.join(permission_denied_env_files)}); {deferred_unknown}",
+                hour, minute, weekdays, tz_name, rule_verified,
+            )
+        if fb_status == "ok":
+            return None, hour, minute, weekdays, tz_name, rule_verified
+        return (
+            f"unable to read systemd EnvironmentFile ({', '.join(permission_denied_env_files)}); {fb_err or 'instance ownership unknown'}",
+            hour, minute, weekdays, tz_name, rule_verified,
+        )
+
+    # Full readable / systemd --user path: preserve original effective_env precedence unchanged.
     # Per systemd.exec(5), EnvironmentFile= overrides earlier inline Environment= assignments.
     effective_env = {**inline_env, **file_env}
 
     # Check explicit contradictions FIRST (known values that explicitly disagree with expected instance -> broken!)
     if expected_config_file is not None:
-        actual_cfg = effective_env.get("MINO_CONFIG_FILE", "")
-        if actual_cfg and actual_cfg != str(expected_config_file):
-            return (
-                f"systemd service MINO_CONFIG_FILE mismatch (expected {expected_config_file}, got {actual_cfg})",
-                hour, minute, weekdays, tz_name, rule_verified,
-            )
+        actual_cfg_can = (effective_env.get("MINO_CONFIG_FILE") or "").strip()
+        actual_cfg_leg = (effective_env.get("PORTFOLIO_CONFIG_FILE") or "").strip()
+        if actual_cfg_can and actual_cfg_leg:
+            cmp_both = _compare_systemd_paths(actual_cfg_can, Path(actual_cfg_leg))
+            if cmp_both == "permission_denied":
+                return (
+                    "unable to read systemd service MINO_CONFIG_FILE target; instance ownership unknown",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+            if cmp_both != "match":
+                return (
+                    f"systemd service conflicting MINO_CONFIG_FILE ({actual_cfg_can}) and PORTFOLIO_CONFIG_FILE ({actual_cfg_leg})",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+        actual_cfg = actual_cfg_can or actual_cfg_leg
+        if actual_cfg:
+            cmp_cfg = _compare_systemd_paths(actual_cfg, expected_config_file)
+            if cmp_cfg == "permission_denied":
+                return (
+                    f"unable to read systemd service MINO_CONFIG_FILE target ({actual_cfg}); instance ownership unknown",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+            if cmp_cfg != "match":
+                return (
+                    f"systemd service MINO_CONFIG_FILE mismatch (expected {expected_config_file}, got {actual_cfg})",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
     if expected_data_dir is not None:
-        actual_data = effective_env.get("MINO_DATA_DIR") or effective_env.get("MINO_DEFAULT_DATA_DIR") or ""
-        if actual_data and actual_data != str(expected_data_dir):
+        actual_data_can = (effective_env.get("MINO_DATA_DIR") or "").strip()
+        actual_data_leg = (effective_env.get("PM_DATA_DIR") or "").strip()
+        if actual_data_can and actual_data_leg:
+            cmp_both_d = _compare_systemd_paths(actual_data_can, Path(actual_data_leg))
+            if cmp_both_d == "permission_denied":
+                return (
+                    "unable to read systemd service MINO_DATA_DIR target; instance ownership unknown",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+            if cmp_both_d != "match":
+                return (
+                    f"systemd service conflicting MINO_DATA_DIR ({actual_data_can}) and PM_DATA_DIR ({actual_data_leg})",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+        actual_data = actual_data_can or actual_data_leg or (effective_env.get("MINO_DEFAULT_DATA_DIR") or "").strip()
+        if actual_data:
+            cmp_data = _compare_systemd_paths(actual_data, expected_data_dir)
+            if cmp_data == "permission_denied":
+                return (
+                    f"unable to read systemd service MINO_DATA_DIR target ({actual_data}); instance ownership unknown",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+            if cmp_data != "match":
+                return (
+                    f"systemd service MINO_DATA_DIR mismatch (expected {expected_data_dir}, got {actual_data})",
+                    hour, minute, weekdays, tz_name, rule_verified,
+                )
+
+    # If an EnvironmentFile directive is invalid or unreadable, ownership cannot be proven directly.
+    if expected_config_file is not None or expected_data_dir is not None:
+        if parsed_service.invalid_env_files:
             return (
-                f"systemd service MINO_DATA_DIR mismatch (expected {expected_data_dir}, got {actual_data})",
+                f"unable to read systemd EnvironmentFile (invalid directive: {', '.join(parsed_service.invalid_env_files)}); instance ownership unknown",
                 hour, minute, weekdays, tz_name, rule_verified,
             )
-
-    # If an EnvironmentFile is unreadable, we cannot verify whether it overrides config/data dir -> ownership unknown!
-    if unreadable_env_files and (expected_config_file is not None or expected_data_dir is not None):
-        return (
-            f"unable to read systemd EnvironmentFile ({', '.join(unreadable_env_files)}); instance ownership unknown",
-            hour, minute, weekdays, tz_name, rule_verified,
-        )
+        unreadable_env_files = [*other_unreadable_env_files, *permission_denied_env_files]
+        if unreadable_env_files:
+            return (
+                f"unable to read systemd EnvironmentFile ({', '.join(unreadable_env_files)}); instance ownership unknown",
+                hour, minute, weekdays, tz_name, rule_verified,
+            )
 
     # Otherwise check missing required env bindings (when no unreadable EnvironmentFile hides them)
-    if expected_config_file is not None and not effective_env.get("MINO_CONFIG_FILE"):
+    if expected_config_file is not None and not (
+        (effective_env.get("MINO_CONFIG_FILE") or "").strip()
+        or (effective_env.get("PORTFOLIO_CONFIG_FILE") or "").strip()
+    ):
         return (
             f"systemd service MINO_CONFIG_FILE mismatch (expected {expected_config_file}, got <missing>)",
             hour, minute, weekdays, tz_name, rule_verified,
         )
     if expected_data_dir is not None and not (
-        effective_env.get("MINO_DATA_DIR") or effective_env.get("MINO_DEFAULT_DATA_DIR")
+        (effective_env.get("MINO_DATA_DIR") or "").strip()
+        or (effective_env.get("PM_DATA_DIR") or "").strip()
+        or (effective_env.get("MINO_DEFAULT_DATA_DIR") or "").strip()
     ):
         return (
             f"systemd service MINO_DATA_DIR mismatch (expected {expected_data_dir}, got <missing>)",
@@ -1101,6 +1602,264 @@ class SystemdSystemReadOnlyBackend:
         self.expected_config_file = Path(expected_config_file) if expected_config_file is not None else None
         self.expected_data_dir = Path(expected_data_dir) if expected_data_dir is not None else None
 
+    def _verify_permission_denied_env_via_api(
+        self,
+        _nav_main_spec: _ParsedSystemdService,
+    ) -> tuple[str, Optional[str]]:
+        """Prove same-instance ownership without reading protected ``0600`` ``EnvironmentFile``.
+
+        Uses ONLY the existing read-only ``command_runner`` (``systemctl cat`` on both
+        ``mino-nav-daily.service`` and ``mino-api.service``, plus ``systemctl show`` on
+        ``mino-api.service``) and live calling-process identity/env.
+        Returns ``('ok', None)`` only when all equivalence and provenance checks pass;
+        ``('broken', reason)`` for explicit NAV defects; ``('unknown', reason)`` otherwise.
+        """
+        # 0. Require all three expected instance bindings (never bypass provenance checks)
+        if (
+            self.expected_app_dir is None
+            or self.expected_config_file is None
+            or self.expected_data_dir is None
+        ):
+            return (
+                "unknown",
+                "expected_app_dir, expected_config_file, and expected_data_dir are all required "
+                "to verify managed API co-sourcing; instance ownership unknown",
+            )
+
+        # 1. Read complete NAV unit declaration (including drop-ins) via read-only systemctl cat
+        nav_cat_res = self.command_runner(["systemctl", "cat", LINUX_NAV_SERVICE_UNIT])
+        if nav_cat_res.returncode != 0 or not (nav_cat_res.stdout or "").strip():
+            return "unknown", f"{LINUX_NAV_SERVICE_UNIT} unavailable via systemctl cat; instance ownership unknown"
+
+        nav_spec = _parse_systemd_service_spec(nav_cat_res.stdout)
+
+        # Check ALL explicit NAV 'broken' defects FIRST before returning any 'unknown'
+        nav_unknown_reason: Optional[str] = None
+
+        nav_inline_conflict = _check_nav_inline_conflicts(
+            nav_spec.inline_env,
+            expected_config_file=self.expected_config_file,
+            expected_data_dir=self.expected_data_dir,
+        )
+        if nav_inline_conflict is not None:
+            if nav_inline_conflict[0] == "broken":
+                return nav_inline_conflict
+            nav_unknown_reason = nav_unknown_reason or nav_inline_conflict[1]
+
+        # Unconditional UnsetEnvironment on instance-identity keys -> explicit broken;
+        # conditional (KEY=VAL) or unrelated keys (e.g. LANG) -> deferred to unknown.
+        for unset_item in nav_spec.unset_env:
+            if "=" not in unset_item and unset_item in _SYSTEMD_INSTANCE_ENV_KEYS:
+                return (
+                    "broken",
+                    f"{LINUX_NAV_SERVICE_UNIT} UnsetEnvironment removes instance-identity variable {unset_item}",
+                )
+
+        # Strictly verify NAV ExecStart matches known installer form (and WorkingDirectory if present)
+        nav_exec_status, nav_exec_err = _verify_known_installer_nav_exec(
+            nav_spec.exec_starts,
+            self.expected_app_dir,
+        )
+        if nav_exec_status == "broken":
+            return "broken", nav_exec_err
+        if nav_exec_status != "ok":
+            nav_unknown_reason = nav_unknown_reason or nav_exec_err
+
+        if nav_spec.working_directory is not None:
+            nav_wd_err = _verify_systemd_target_path(
+                Path(nav_spec.working_directory),
+                self.expected_app_dir,
+                label=f"{LINUX_NAV_SERVICE_UNIT} WorkingDirectory",
+            )
+            if nav_wd_err is not None:
+                if nav_wd_err.startswith("unable to read"):
+                    nav_unknown_reason = nav_unknown_reason or nav_wd_err
+                else:
+                    return "broken", nav_wd_err
+
+        nav_file_env, _, nav_other_unreadable = _read_systemd_env_files(nav_spec.env_files)
+        nav_readable_conflict = _check_nav_inline_conflicts(
+            nav_file_env,
+            expected_config_file=self.expected_config_file,
+            expected_data_dir=self.expected_data_dir,
+        )
+        if nav_readable_conflict is not None:
+            if nav_readable_conflict[0] == "broken":
+                return nav_readable_conflict
+            nav_unknown_reason = nav_unknown_reason or nav_readable_conflict[1]
+
+        # Now return any deferred NAV uncertainty ('unknown') after all explicit NAV 'broken' checks passed
+        if nav_unknown_reason is not None:
+            return "unknown", nav_unknown_reason
+        if nav_spec.unset_env or nav_spec.pass_env:
+            return (
+                "unknown",
+                f"{LINUX_NAV_SERVICE_UNIT} modifies environment inheritance via UnsetEnvironment/PassEnvironment; instance ownership unknown",
+            )
+        if nav_spec.invalid_env_files:
+            return "unknown", f"{LINUX_NAV_SERVICE_UNIT} has invalid EnvironmentFile directive; instance ownership unknown"
+        if nav_other_unreadable:
+            return (
+                "unknown",
+                f"{LINUX_NAV_SERVICE_UNIT} has non-permission unreadable EnvironmentFile ({', '.join(nav_other_unreadable)}); instance ownership unknown",
+            )
+
+        # 2. Read complete API unit declaration (including drop-ins) via read-only systemctl cat
+        cat_res = self.command_runner(["systemctl", "cat", LINUX_API_SERVICE_UNIT])
+        if cat_res.returncode != 0 or not (cat_res.stdout or "").strip():
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} unavailable via systemctl cat; instance ownership unknown"
+
+        api_spec = _parse_systemd_service_spec(cat_res.stdout)
+        if api_spec.invalid_env_files:
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} has invalid EnvironmentFile directive; instance ownership unknown"
+        if api_spec.unset_env or api_spec.pass_env:
+            return (
+                "unknown",
+                f"{LINUX_API_SERVICE_UNIT} modifies environment inheritance via UnsetEnvironment/PassEnvironment; instance ownership unknown",
+            )
+
+        # 3. Exact normalized static EnvironmentFile declaration list parity (order, optional '-', count, path)
+        for _, _, raw_path in (*nav_spec.env_files, *api_spec.env_files):
+            if not _is_static_systemd_env_file_path(raw_path):
+                return (
+                    "unknown",
+                    f"EnvironmentFile path ({raw_path}) contains dynamic specifier/glob or is non-absolute; instance ownership unknown",
+                )
+        nav_decl = [(opt, norm) for opt, norm, _ in nav_spec.env_files]
+        api_decl = [(opt, norm) for opt, norm, _ in api_spec.env_files]
+        if not nav_decl or nav_decl != api_decl:
+            return (
+                "unknown",
+                f"{LINUX_API_SERVICE_UNIT} EnvironmentFile declarations differ from "
+                f"{LINUX_NAV_SERVICE_UNIT}; instance ownership unknown",
+            )
+
+        # 4. Strictly verify API ExecStart matches known installer form (and WorkingDirectory if present)
+        api_exec_err = _verify_known_installer_api_exec(api_spec.exec_starts, self.expected_app_dir)
+        if api_exec_err is not None:
+            return "unknown", api_exec_err
+
+        if api_spec.working_directory is not None:
+            api_wd_err = _verify_systemd_target_path(
+                Path(api_spec.working_directory),
+                self.expected_app_dir,
+                label=f"{LINUX_API_SERVICE_UNIT} WorkingDirectory",
+            )
+            if api_wd_err is not None:
+                return "unknown", f"{api_wd_err}; instance ownership unknown"
+
+        # 5. Verify API inline config/data has no contradiction and matches NAV inline instance-identity env
+        api_cfg_can = (api_spec.inline_env.get("MINO_CONFIG_FILE") or "").strip()
+        api_cfg_leg = (api_spec.inline_env.get("PORTFOLIO_CONFIG_FILE") or "").strip()
+        if api_cfg_can and api_cfg_leg and _compare_systemd_paths(api_cfg_can, Path(api_cfg_leg)) != "match":
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} has conflicting inline config vars; instance ownership unknown"
+        api_cfg = api_cfg_can or api_cfg_leg
+        if api_cfg and _compare_systemd_paths(api_cfg, self.expected_config_file) != "match":
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} inline config points to another instance; instance ownership unknown"
+
+        api_data_can = (api_spec.inline_env.get("MINO_DATA_DIR") or "").strip()
+        api_data_leg = (api_spec.inline_env.get("PM_DATA_DIR") or "").strip()
+        api_data_def = (api_spec.inline_env.get("MINO_DEFAULT_DATA_DIR") or "").strip()
+        if api_data_can and api_data_leg and _compare_systemd_paths(api_data_can, Path(api_data_leg)) != "match":
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} has conflicting inline data dir vars; instance ownership unknown"
+        api_data = api_data_can or api_data_leg or api_data_def
+        if api_data and _compare_systemd_paths(api_data, self.expected_data_dir) != "match":
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} inline data dir points to another instance; instance ownership unknown"
+
+        for key in _SYSTEMD_INSTANCE_ENV_KEYS:
+            nv = (nav_spec.inline_env.get(key) or "").strip()
+            av = (api_spec.inline_env.get(key) or "").strip()
+            if bool(nv) != bool(av):
+                return (
+                    "unknown",
+                    f"inline {key} differs between {LINUX_NAV_SERVICE_UNIT} and "
+                    f"{LINUX_API_SERVICE_UNIT}; instance ownership unknown",
+                )
+            if nv and av and _compare_systemd_paths(nv, Path(av)) != "match":
+                return (
+                    "unknown",
+                    f"inline {key} mismatch between {LINUX_NAV_SERVICE_UNIT} and "
+                    f"{LINUX_API_SERVICE_UNIT}; instance ownership unknown",
+                )
+
+        # 6. Prove the current calling process IS this active managed mino-api.service instance
+        show_res = self.command_runner([
+            "systemctl",
+            "show",
+            LINUX_API_SERVICE_UNIT,
+            "--property=LoadState,ActiveState,SubState,MainPID,InvocationID,NeedDaemonReload",
+        ])
+        if show_res.returncode != 0:
+            return "unknown", f"unable to inspect active state of {LINUX_API_SERVICE_UNIT}; instance ownership unknown"
+
+        props: dict[str, str] = {}
+        for ln in (show_res.stdout or "").splitlines():
+            if "=" in ln:
+                pk, _, pv = ln.partition("=")
+                props[pk.strip()] = pv.strip()
+
+        if (
+            props.get("LoadState") != "loaded"
+            or props.get("ActiveState") != "active"
+            or props.get("SubState") != "running"
+            or props.get("NeedDaemonReload", "").lower() == "yes"
+        ):
+            return "unknown", f"{LINUX_API_SERVICE_UNIT} is not an active up-to-date managed service; instance ownership unknown"
+
+        main_pid_raw = props.get("MainPID", "")
+        if not main_pid_raw.isdigit() or int(main_pid_raw) <= 0 or int(main_pid_raw) != os.getpid():
+            return "unknown", f"calling process is not active {LINUX_API_SERVICE_UNIT} MainPID; instance ownership unknown"
+
+        proc_env = os.environ
+        unit_inv_id = props.get("InvocationID", "")
+        proc_inv_id = str(proc_env.get("INVOCATION_ID") or "").strip()
+        if not unit_inv_id or proc_inv_id != unit_inv_id:
+            return "unknown", f"calling process INVOCATION_ID does not match active {LINUX_API_SERVICE_UNIT}; instance ownership unknown"
+
+        # 7. Prove the calling managed API process is co-sourced with expected config & data dir
+        p_cfg_can = str(proc_env.get("MINO_CONFIG_FILE") or "").strip()
+        p_cfg_leg = str(proc_env.get("PORTFOLIO_CONFIG_FILE") or "").strip()
+        if p_cfg_can and p_cfg_leg and _compare_systemd_paths(p_cfg_can, Path(p_cfg_leg)) != "match":
+            return "unknown", "calling process has conflicting config env vars; instance ownership unknown"
+        p_cfg = p_cfg_can or p_cfg_leg
+        if not p_cfg or _compare_systemd_paths(p_cfg, self.expected_config_file) != "match":
+            return "unknown", "calling process config file does not match expected_config_file; instance ownership unknown"
+
+        p_data_can = str(proc_env.get("MINO_DATA_DIR") or "").strip()
+        p_data_leg = str(proc_env.get("PM_DATA_DIR") or "").strip()
+        if p_data_can and p_data_leg and _compare_systemd_paths(p_data_can, Path(p_data_leg)) != "match":
+            return "unknown", "calling process has conflicting data dir env vars; instance ownership unknown"
+        p_explicit_data = p_data_can or p_data_leg
+        if p_explicit_data:
+            if _compare_systemd_paths(p_explicit_data, self.expected_data_dir) != "match":
+                return "unknown", "calling process MINO_DATA_DIR does not match expected_data_dir; instance ownership unknown"
+        else:
+            yaml_data_dir: Optional[str] = None
+            try:
+                cfg_obj = yaml.safe_load(self.expected_config_file.read_text(encoding="utf-8")) or {}
+            except Exception:
+                return "unknown", "unable to read config.yaml to verify calling process data.dir; instance ownership unknown"
+            if not isinstance(cfg_obj, dict):
+                return "unknown", "invalid config.yaml mapping while verifying calling process data.dir; instance ownership unknown"
+            data_sec = cfg_obj.get("data")
+            if isinstance(data_sec, dict) and data_sec.get("dir"):
+                yaml_data_dir = str(data_sec["dir"]).strip()
+            if yaml_data_dir:
+                try:
+                    resolved_yaml_data = Path(yaml_data_dir).expanduser()
+                except (OSError, RuntimeError):
+                    return "unknown", "calling process config.yaml data.dir cannot be expanded; instance ownership unknown"
+                if not resolved_yaml_data.is_absolute():
+                    resolved_yaml_data = self.expected_app_dir / resolved_yaml_data
+                if _compare_systemd_paths(resolved_yaml_data, self.expected_data_dir) != "match":
+                    return "unknown", "calling process config.yaml data.dir does not match expected_data_dir; instance ownership unknown"
+            else:
+                p_default_data = str(proc_env.get("MINO_DEFAULT_DATA_DIR") or "").strip()
+                if not p_default_data or _compare_systemd_paths(p_default_data, self.expected_data_dir) != "match":
+                    return "unknown", "calling process MINO_DEFAULT_DATA_DIR does not match expected_data_dir; instance ownership unknown"
+
+        return "ok", None
+
     def probe(self) -> BackendProbeResult:
         timer = self.systemd_dir / LINUX_NAV_TIMER_UNIT
         service = self.systemd_dir / LINUX_NAV_SERVICE_UNIT
@@ -1157,6 +1916,7 @@ class SystemdSystemReadOnlyBackend:
             expected_app_dir=self.expected_app_dir,
             expected_config_file=self.expected_config_file,
             expected_data_dir=self.expected_data_dir,
+            api_permission_fallback=self._verify_permission_denied_env_via_api,
         )
         if unit_err:
             if unit_err.startswith("unable to read"):
