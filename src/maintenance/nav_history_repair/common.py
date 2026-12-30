@@ -35,6 +35,107 @@ MAINTENANCE_FIELDS = (
     "details",
 )
 
+# Protected snapshot and finality provenance keys inside ``details``.
+# Derived-only maintenance patches may preserve existing stored values verbatim,
+# but must NEVER add, upgrade/forge, delete, or alter them.
+PROTECTED_SNAPSHOT_EVIDENCE_KEYS = (
+    "evidence_version",
+    "snapshot_evidence",
+    "snapshot_persisted",
+    "snapshot_status",
+    "snapshot_digest",
+    "snapshot_plan_digest",
+)
+PROTECTED_EVIDENCE_KEYS = (
+    *PROTECTED_SNAPSHOT_EVIDENCE_KEYS,
+    "finality",
+)
+
+
+def _claims_v2_snapshot_complete(details: Mapping[str, Any]) -> bool:
+    evidence_version = str(details.get("evidence_version") or "").strip().lower()
+    snapshot_evidence = details.get("snapshot_evidence")
+    snapshot_version = (
+        str((snapshot_evidence or {}).get("version") or "").strip().lower()
+        if isinstance(snapshot_evidence, Mapping)
+        else ""
+    )
+    snapshot_status = (
+        str((snapshot_evidence or {}).get("status") or "").strip().lower()
+        if isinstance(snapshot_evidence, Mapping)
+        else ""
+    )
+    return evidence_version in {"2", "v2"} or (
+        snapshot_version in {"2", "v2"} and snapshot_status == "complete"
+    )
+
+
+def validate_protected_evidence_preservation(
+    existing_details: Optional[Mapping[str, Any]],
+    incoming_details: Optional[Mapping[str, Any]],
+    *,
+    require_known_baseline: bool = False,
+) -> None:
+    """Enforce verbatim preservation of protected snapshot & finality evidence on derived maintenance."""
+    if require_known_baseline and existing_details is None:
+        raise ValueError(
+            "derived-only NAV maintenance cannot patch details without a readable baseline"
+        )
+    if not isinstance(incoming_details, Mapping):
+        if isinstance(existing_details, Mapping):
+            for key in PROTECTED_EVIDENCE_KEYS:
+                if existing_details.get(key) is not None:
+                    raise ValueError(
+                        f"derived-only NAV maintenance cannot delete protected evidence key: {key}"
+                    )
+        return
+
+    if existing_details is None:
+        # Without a persisted baseline, reject any attempt to claim snapshot v2 complete.
+        if _claims_v2_snapshot_complete(incoming_details):
+            raise ValueError(
+                "derived-only NAV maintenance cannot claim snapshot v2 complete"
+            )
+        return
+
+    existing = dict(existing_details)
+    incoming = dict(incoming_details)
+
+    for key in PROTECTED_SNAPSHOT_EVIDENCE_KEYS:
+        ex_present = key in existing and existing[key] is not None
+        in_present = key in incoming and incoming[key] is not None
+        if ex_present != in_present:
+            if not ex_present and _claims_v2_snapshot_complete(incoming):
+                raise ValueError(
+                    "derived-only NAV maintenance cannot claim snapshot v2 complete"
+                )
+            raise ValueError(
+                f"derived-only NAV maintenance cannot add or delete protected evidence key: {key}"
+            )
+        if ex_present and existing[key] != incoming[key]:
+            if _claims_v2_snapshot_complete(incoming) and not _claims_v2_snapshot_complete(existing):
+                raise ValueError(
+                    "derived-only NAV maintenance cannot claim snapshot v2 complete"
+                )
+            raise ValueError(
+                f"derived-only NAV maintenance cannot alter protected evidence key: {key}"
+            )
+
+    # Finality: existing finality MUST be preserved verbatim (manual stays manual, final stays final).
+    # Legacy rows without finality may receive maintenance classification only (never final).
+    ex_fin = existing.get("finality")
+    in_fin = incoming.get("finality")
+    if ex_fin is not None:
+        if in_fin != ex_fin:
+            raise ValueError(
+                "derived-only NAV maintenance cannot alter or delete existing finality"
+            )
+    elif in_fin is not None:
+        if not isinstance(in_fin, Mapping) or str(in_fin.get("status") or "") != "maintenance":
+            raise ValueError(
+                "derived-only NAV maintenance can only assign maintenance finality to legacy unfinalized rows"
+            )
+
 
 @dataclass(frozen=True)
 class FieldState:
@@ -379,14 +480,18 @@ def recompute_derived_row(
     observed: FreshNavRow,
     working_navs: list[NAVHistory],
     run_id: str,
+    calendar: Any = None,
 ) -> tuple[NAVHistory, Any]:
     """Recompute one row through the canonical service using a fresh S6 dataset."""
 
-    dataset = context.portfolio.build_cash_flow_dataset(
-        account=context.account,
-        nav_date=observed.nav.date,
-        run_id=run_id,
-    )
+    dataset_kwargs: dict[str, Any] = {
+        "account": context.account,
+        "nav_date": observed.nav.date,
+        "run_id": run_id,
+    }
+    if calendar is not None:
+        dataset_kwargs["calendar"] = calendar
+    dataset = context.portfolio.build_cash_flow_dataset(**dataset_kwargs)
     valuation = valuation_from_observed(observed, account=context.account)
     calculated = context.portfolio.record_nav(
         context.account,

@@ -122,6 +122,7 @@ def create_app(
     auth: AuthStore,
     *,
     rate_limiter: LoginRateLimiter | None = None,
+    repository: WebRepository | None = None,
 ) -> FastAPI:
     """Create the Mino Web FastAPI application with strict network/auth/CSP boundaries."""
     application = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -493,7 +494,7 @@ def create_app(
         )
         return response
 
-    repository = WebRepository(settings)
+    repository = repository if repository is not None else WebRepository(settings)
 
     def read_business(request: Request, action: str, account: str | None = None, **params: Any) -> Response:
         try:

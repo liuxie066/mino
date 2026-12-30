@@ -674,11 +674,17 @@ class NavRecordService:
             nav_write_context is not None
             and getattr(nav_write_context, "writer", None) == "nav-repair"
         )
+        historical_dry_run_preview = bool(
+            dry_run
+            and not persist
+            and nav_write_context is not None
+            and getattr(nav_write_context, "write_reason", None) == "historical_gap_recovery"
+        )
         if nav_history_snapshot is not None:
-            if persist or not maintenance_write:
+            if persist or not (maintenance_write or historical_dry_run_preview):
                 raise ValueError(
                     "explicit NAV history snapshot is restricted to "
-                    "non-persisting nav-repair calculations"
+                    "non-persisting nav-repair or historical recovery preview calculations"
                 )
             if not isinstance(nav_history_snapshot, tuple):
                 raise TypeError("NAV history snapshot must be an immutable tuple")
@@ -741,9 +747,24 @@ class NavRecordService:
         valuation_quality = valuation_quality_evidence(canonical_valuation)
         if persist and not dry_run:
             self._assert_valuation_reliable_for_write(canonical_valuation)
+            prov = (
+                dict(nav_write_context.provenance or {})
+                if nav_write_context is not None
+                else {}
+            )
+            is_hist_replay = (
+                prov.get("mode") == "valuation_evidence_replay"
+                and prov.get("preparation") in {
+                    "historical_gap_recovery",
+                    "historical_receipt_recovery",
+                    "daily_pending_prior_gap",
+                    "futu_scheduled_capture",
+                }
+            )
             assert_official_nav_write_allowed(
                 account=account,
                 valuation_quality=valuation_quality,
+                historical_evidence_replay=is_hist_replay,
             )
 
         current_year = today.strftime("%Y")

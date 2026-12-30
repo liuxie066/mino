@@ -137,6 +137,9 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
             currency="CNY",
         )
     svc.update_account("archived_acc", status="archived", confirm=True)
+    with storage.connection_manager.write_transaction() as conn:
+        conn.execute("UPDATE holdings SET updated_at_utc = '2026-07-23T12:00:00+00:00'")
+        conn.execute("UPDATE holding_audit_log SET created_at_utc = '2026-07-23T12:00:00+00:00'")
 
     # OM V1 list_accounts MUST NOT include pure empty newly-registered accounts rows
     acc_service = AccountService(storage=storage, default_account="active_acc")
@@ -156,7 +159,11 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
             return date(2026, 7, 24)
 
         def explain(self, nav_date):
-            return {"business_day": True, "date": nav_date.isoformat()}
+            return {
+                "business_day": True,
+                "date": nav_date.isoformat(),
+                "markets": {"CN": True, "HK": True, "US": True},
+            }
 
     class _FakePortfolio:
         reporting_service = None
@@ -187,6 +194,7 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
         accounts=["active_acc", "disabled_acc", "archived_acc"],
         nav_date=date(2026, 7, 24),
         dry_run=True,
+        now_utc="2026-07-27T00:30:00Z",
     )
     assert res_skip["success"] is True
     statuses = {item["account"]: item["status"] for item in res_skip["items"]}
@@ -204,6 +212,7 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
         nav_date=date(2026, 7, 24),
         dry_run=True,
         include_disabled_accounts=True,
+        now_utc="2026-07-27T00:30:00Z",
     )
     assert res_opt_in["success"] is True
     assert set(ran_accounts) == {"disabled_acc", "archived_acc"}

@@ -142,3 +142,56 @@ Owner: portfolio operations. Destination: retain `valuation_as_of` and source
 provenance for review; a future exact-close product would need an authoritative
 historical source and a separate product decision before reintroducing a
 blocking gate.
+
+## Ordered Gap Detection, Morning Orchestration & Evidence-Driven Recovery
+
+To handle multi-day downtime or unrun schedules safely without Feishu dependencies:
+
+1. **Per-account run ledger & coverage audit**: `daily-nav-job` records each
+   account/date outcome into `mino_operation_state.sqlite3` (`nav_run_ledger`)
+   before optional notification dispatch, independent of `notifications.feishu.enabled`.
+   Coverage auditing (`src/domain/nav/coverage.py`, `NavCoverageAuditService`)
+   classifies each active lifecycle date into `final`, `lifecycle_anchor`,
+   `not_due`, `closed_market`, `missed`, `failed`, `non_final`,
+   `calendar_unknown`, and `pending_recovery_intent`, preserving account-level
+   isolation.
+2. **Prior-gap blocking with same-day evidence archival**: Before settling a new
+   day for an account, if an earlier unclosed gap exists, the job first captures
+   and persists the current day's valuation evidence artifact (`ValuationEvidenceStore`),
+   then marks the current day blocked (`blocked_by_prior_gap`) without blocking
+   other healthy accounts.
+3. **Two-phase scheduled morning orchestration**: `scripts/mino_scheduled_job.sh morning`
+   resolves `NAV_ACCOUNTS` and `FUTU_ACCOUNTS` independently, runs each configured
+   Futu sync with per-account isolation (a single Futu account sync failure is passed
+   via `MINO_FAILED_FUTU_ACCOUNTS` so only that account is blocked and recorded in
+   `nav_run_ledger`, while other healthy accounts proceed normally), and exports
+   `MINO_SCHEDULED_MORNING=1` for `mino admin job daily-job --accounts ...`
+   (direct CLI callers may also pass `--scheduled-morning --futu-sync-accounts ...`).
+   Phase 1 completes time-sensitive (`< 09:00` BJ) market-close checks and valuation
+   capture across all due accounts; Phase 2 runs historical gap recovery in bounded
+   batches (`nav.auto_recovery.max_days_per_batch`, default 30) only for accounts
+   whose per-account `auto_recovery` authorization is explicitly enabled (default off),
+   and then settles each eligible current day formally using Phase 1's sealed evidence.
+   When remaining gaps exceed one batch, authorized recovery continues automatically
+   across batches within the same run and across subsequent scheduled runs (including
+   resuming interrupted intents without double-settling today) without re-confirmation;
+   revoking authorization stops further batches cleanly while retaining already-recovered
+   records.
+4. **Evidence-driven historical recovery & write-ahead crash safety**:
+   - Historical holdings must come from complete attested evidence
+     (`HistoricalHoldingsEvidenceStore`: `dated_full_snapshot` or `window_change_declaration`
+     with per-trade funding settlement proof or verified cash-neutral proof, distinct
+     from external cash flows and duplicate-guarded), never current holdings or
+     prior-day NAV substitution.
+   - Historical closes resolve with priority: verified cache → Tencent `fqkline`
+     (offline/synthetic only unless explicit authorization is enabled) → OpenD
+     historical kline/option → Eastmoney fund NAV + on-demand historical FX →
+     independent Agent web-evidence supplement (`pricing.historical_agent_supplement`,
+     outbound allowlist strictly `{symbol, market, trade_date}`, adjudicated by
+     `src/domain/nav/quote_evidence.py` requiring official single-source or ≥2
+     independent non-syndicated agreeing sources).
+   - Multi-day interior recovery writes a write-ahead intent (`nav_recovery_intents`)
+     before mutating storage, atomically persists target NAV + snapshot + downstream
+     share/cumulative-return recalculations on SQLite, re-verifies target and each
+     downstream window's cash-flow and FX confirmation fingerprints before patching,
+     and never overwrites confirmed base facts, manual revisions, or holdings snapshots.

@@ -637,6 +637,7 @@ document.addEventListener('DOMContentLoaded', function () {
     history: [],
     historyAnchor: null,
     historyFallback: null,
+    historyGapExpanded: false,
     chartHoverIdx: null,
     expanded: false,
     historyAllCols: false,
@@ -1753,6 +1754,20 @@ document.addEventListener('DOMContentLoaded', function () {
     setView('holdings');
   });
   $('overview-go-cash').addEventListener('click', () => setView('cash'));
+  if ($('overview-go-history')) {
+    $('overview-go-history').addEventListener('click', guarded(async () => {
+      state.expanded = false;
+      state.historyAllCols = false;
+      if (!state.historyLoaded || !state.navCoverage) {
+        await loadHistory({ range: state.range, customStart: state.customStart, customEnd: state.customEnd, preserveDraft: true });
+      }
+      renderHistoryTable();
+      openModal($('history-dialog'), $('overview-go-history'), null, $('history-title'));
+      if (historyTableWrap) historyTableWrap.scrollLeft = 0;
+      const gapEl = $('history-gap-banner');
+      if (gapEl && !gapEl.hidden) gapEl.scrollIntoView({ block: 'nearest' });
+    }));
+  }
   if ($('open-settings-btn')) {
     $('open-settings-btn').addEventListener('click', () => {
       $('account-menu').hidden = true;
@@ -2300,6 +2315,56 @@ document.addEventListener('DOMContentLoaded', function () {
       cashBar.hidden = !(paused || unknownState);
     }
     syncCashBlockerAction();
+  }
+
+  function renderNavCoverageAlert(summary) {
+    const bar = $('overview-nav-coverage-alert');
+    const textEl = $('overview-nav-coverage-text');
+    if (!bar || !textEl) return;
+    if (!summary || !summary.show_alert) {
+      textEl.textContent = '';
+      bar.hidden = true;
+      return;
+    }
+    const status = String(summary.status || '');
+    const latest = summary.latest_final_date ? (' · 最近正式净值 ' + summary.latest_final_date) : '';
+    const issueCount = Number(summary.issue_count || 0);
+    let msg = '';
+    if (summary.initialization_state === 'initialization_required') {
+      msg = '当前账户已有持仓或出入金，尚未完成首次净值初始化';
+    } else if (Number(summary.pending_intent_count || 0) > 0) {
+      msg = '有未完成的历史净值恢复任务，后续正式净值已暂停' + latest;
+    } else if (status === 'calendar_unknown') {
+      msg = '交易日历暂未核实，共有 ' + Math.max(issueCount, 1) + NBSP + '个待核对日期' + latest;
+    } else if (status === 'blocked') {
+      msg = '历史净值存在 ' + Math.max(issueCount, 1) + NBSP + '个阻断或未完成日期，后续正式净值已暂停' + latest;
+    } else if (issueCount > 0) {
+      msg = '有 ' + issueCount + NBSP + '个交易日缺少正式净值记录' + latest;
+    } else if (summary.schedule_warning) {
+      const schedStatus = String(
+        summary.schedule_status
+        || (state.navCoverage && state.navCoverage.schedule_state && state.navCoverage.schedule_state.status)
+        || ''
+      );
+      const rawHeadline = String(summary.headline || '').trim();
+      if (schedStatus === 'unknown' || rawHeadline.includes('无法确认') || rawHeadline.includes('暂未核实')) {
+        msg = '每日净值定时任务状态/归属暂未核实，请检查调度状态' + latest;
+      } else {
+        msg = (rawHeadline || '每日净值定时任务未正常启用，请检查调度状态') + latest;
+      }
+    } else {
+      msg = String(summary.headline || '历史净值存在待处理异常') + latest;
+    }
+    textEl.textContent = msg;
+    bar.hidden = false;
+  }
+
+  function publishNavCoverageSummary(summary, reqGen, acctId) {
+    if (reqGen !== state.generation) return false;
+    if (acctId && acctId !== state.account) return false;
+    state.navCoverageSummary = summary || null;
+    renderNavCoverageAlert(state.navCoverageSummary);
+    return true;
   }
 
   function publishNavBlockers(blockers, readSeq, reqGen, opts = {}) {
@@ -3243,6 +3308,7 @@ document.addEventListener('DOMContentLoaded', function () {
     state.customEnd = target.range === 'custom' ? target.customEnd : '';
     state.series = data.series || [];
     state.history = data.table_rows || [];
+    state.navCoverage = data.nav_coverage || null;
     state.historyFallback = data.range_fallback_reason;
     state.historyAnchor = data.anchor || null;
     state.chartHoverIdx = null;
@@ -3294,14 +3360,119 @@ document.addEventListener('DOMContentLoaded', function () {
     const body = table.tBodies[0];
     body.replaceChildren();
     const gapBanner = $('history-gap-banner');
+    const cov = state.navCoverage;
+    const covIssues = (cov && Array.isArray(cov.issues)) ? cov.issues : [];
+    const sched = (cov && cov.schedule_state && typeof cov.schedule_state === 'object') ? cov.schedule_state : null;
+    const schedStatus = sched ? String(sched.status || '') : '';
+    const schedAnomaly = Boolean(
+      sched && (
+        schedStatus === 'registered_broken'
+        || schedStatus === 'legacy_conflict'
+        || schedStatus === 'failed'
+        || ((schedStatus === 'unconfigured' || schedStatus === 'unknown') && Boolean(sched.last_error))
+      )
+    );
+    const isInitRequired = Boolean(cov && cov.initialization_state === 'initialization_required');
+    const covAnomaly = Boolean(cov && (isInitRequired || cov.overall_status !== 'healthy' || covIssues.length > 0 || schedAnomaly));
     const latestGap = state.history.find(r => r.gap_meta && r.gap_meta.is_anomalous_gap && (r.gap_meta.gap_dates || []).length);
-    if (latestGap) {
+    if (covAnomaly) {
+      gapBanner.classList.add('is-structured');
+      const head = node('span', undefined, 'history-gap-head');
+      const titleWrap = node('span', undefined, 'history-gap-title-wrap');
+      const headingText = isInitRequired
+        ? '尚未完成首次净值初始化'
+        : cov.overall_status === 'blocked'
+          ? '存在阻断或待完成的历史净值日期'
+          : cov.overall_status === 'calendar_unknown'
+            ? '部分日期的交易日历暂未核实'
+            : covIssues.length > 0
+              ? ('有 ' + covIssues.length + NBSP + '个交易日缺少正式净值')
+              : schedAnomaly
+                ? (schedStatus === 'unknown' ? '每日定时净值任务归属或状态暂无法确认' : '每日定时净值任务存在异常')
+                : '净值覆盖状态需要关注';
+      titleWrap.append(icon('alert', { size: 16 }), node('span', headingText));
+      const latestText = cov.latest_final_date
+        ? ('最近正式净值 ' + cov.latest_final_date)
+        : '暂无正式净值';
+      head.append(titleWrap, node('span', latestText, 'history-gap-latest'));
+
+      const meta = node('div', undefined, 'history-gap-meta');
+      meta.append(node('span', cov.auto_recovery_enabled ? '自动补算已开启' : '自动补算未开启'));
+      if (sched) {
+        const schedDetails = (sched.details && typeof sched.details === 'object') ? sched.details : {};
+        const nextRun = schedDetails.next_run_at_bj || sched.next_run_at_bj || '';
+        const schedLabel = (schedStatus === 'enabled_healthy' || schedStatus === 'legacy_disabled_present')
+          ? ('定时任务运行中' + (nextRun ? (' · 下次执行 ' + String(nextRun).slice(0, 16).replace('T', ' ')) : ' · 下次执行时间未知'))
+          : schedAnomaly
+            ? (schedStatus === 'unknown' ? '定时任务状态未知（unknown）' : ('定时任务异常（' + (schedStatus || 'error') + '）'))
+            : sched.user_disabled
+              ? '定时任务已手动关闭'
+              : '定时任务未启用';
+        meta.append(node('span', schedLabel));
+      }
+
+      const nodes = [head, meta];
+      if (isInitRequired && covIssues.length === 0) {
+        const initNote = node('div', '当前账户已有持仓或资金流水但尚未生成首次正式净值，请先完成首次净值初始化。', 'history-gap-reason');
+        nodes.push(initNote);
+      }
+      if (schedAnomaly) {
+        const errDetail = sched && sched.last_error ? String(sched.last_error) : ('调度状态：' + schedStatus);
+        const schedNote = node('div', '定时任务异常详情：' + errDetail, 'history-gap-reason');
+        const schedHint = node('div', '建议：执行 mino admin schedule status --json 检查当前宿主调度状态并按提示修复。', 'history-gap-suggest');
+        nodes.push(schedNote, schedHint);
+      }
+      if (covIssues.length > 0) {
+        const maxInitial = 20;
+        const expanded = Boolean(state.historyGapExpanded) || covIssues.length <= maxInitial;
+        const visibleIssues = expanded ? covIssues : covIssues.slice(0, maxInitial);
+        const ul = node('ul', undefined, 'history-gap-list');
+        for (const iss of visibleIssues) {
+          const li = node('li', undefined, 'history-gap-item');
+          const rowHead = node('div', undefined, 'history-gap-item-head');
+          rowHead.append(
+            node('span', String(iss.date || ''), 'history-gap-date'),
+            node('span', String(iss.status_label || iss.status || ''), 'history-gap-tag')
+          );
+          li.append(rowHead);
+          if (iss.reason_label) {
+            li.append(node('div', String(iss.reason_label), 'history-gap-reason'));
+          }
+          if (iss.action_suggestion) {
+            li.append(node('div', String(iss.action_suggestion), 'history-gap-suggest'));
+          }
+          if (Array.isArray(iss.affected_downstream_dates) && iss.affected_downstream_dates.length > 0) {
+            li.append(node('div', '受影响后续日期：' + iss.affected_downstream_dates.join('、'), 'history-gap-downstream'));
+          }
+          ul.append(li);
+        }
+        nodes.push(ul);
+        if (covIssues.length > maxInitial) {
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'history-gap-expand-btn';
+          toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+          toggleBtn.textContent = expanded
+            ? ('收起（仅显示前 ' + maxInitial + ' 条）')
+            : ('展开全部 ' + covIssues.length + ' 条（已隐藏 ' + (covIssues.length - maxInitial) + ' 条）');
+          toggleBtn.addEventListener('click', () => {
+            state.historyGapExpanded = !state.historyGapExpanded;
+            renderHistoryTable();
+          });
+          nodes.push(toggleBtn);
+        }
+      }
+      gapBanner.replaceChildren(...nodes);
+      gapBanner.hidden = false;
+    } else if (!cov && latestGap) {
+      gapBanner.classList.remove('is-structured');
       gapBanner.replaceChildren(
         icon('alert', { size: 16 }),
         node('span', latestGap.gap_meta.gap_dates.join('、') + ' 缺失记录 · 当日是否休市尚未核实')
       );
       gapBanner.hidden = false;
     } else {
+      gapBanner.classList.remove('is-structured');
       gapBanner.hidden = true;
       gapBanner.replaceChildren();
     }
@@ -7449,6 +7620,7 @@ document.addEventListener('DOMContentLoaded', function () {
     renderKpis(data);
     renderRefresh(data.sync_status);
     publishNavBlockers(data.nav_blockers, navReadSeq, reqGen);
+    publishNavCoverageSummary(data.nav_coverage_summary, reqGen, (data.account || {}).account_id);
     renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
     renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);
     renderHeaderContext();
@@ -8105,6 +8277,10 @@ document.addEventListener('DOMContentLoaded', function () {
     state.manualHoldings = null;
     state.cashData = null;
     state.history = [];
+    state.navCoverage = null;
+    state.navCoverageSummary = null;
+    state.historyGapExpanded = false;
+    renderNavCoverageAlert(null);
     state.historyAnchor = null;
     state.series = [];
     state.chartHoverIdx = null;
@@ -8204,6 +8380,7 @@ document.addEventListener('DOMContentLoaded', function () {
         renderHeaderContext();
         renderQualityChrome();
         publishNavBlockers(data.nav_blockers, navReadSeq, generation);
+        publishNavCoverageSummary(data.nav_coverage_summary, generation, (data.account || {}).account_id);
         renderRefresh(data.sync_status);
         renderCategoryAllocation((data.allocation_breakdown || {}).by_category || []);
         renderTopHoldingsAllocation((data.allocation_breakdown || {}).top_holdings || []);

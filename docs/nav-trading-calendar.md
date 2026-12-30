@@ -141,8 +141,16 @@ diff. Review all task changes against the frozen design and isolated base.
 - Temporary exchange closures are absent from the chosen Futu calendar.
   Owner: product/operations; destination: a later market-state or exchange
   incident-source decision if the product must treat those closures as dates.
-- The production OpenD/SDK must be available for an automatic NAV. Existing
-  scheduled Futu sync already depends on OpenD; absence remains a visible
-  failed run, never a guessed calendar result.
+- The production OpenD/SDK must be available for an automatic NAV on OpenD-backed
+  accounts. Manual-only SQLite deployments without OpenD default to the built-in
+  static official CN/HK/US exchange calendar (`src/domain/nav/exchange_calendar.py`),
+  which currently covers verified official holiday schedules for **2024–2026**
+  (any date outside verified coverage returns `calendar_unknown` fail-closed and is
+  never guessed as closed).
+- Every NAV settlement and gap-coverage entrypoint also verifies actual market-close
+  cutoffs (`is_market_session_closed` / `evaluate_account_markets_closed`, including
+  US DST handling for America/New_York); an open market that has not yet closed
+  keeps the date `not_due` rather than allowing premature settlement or false gap
+  alerts.
 - No product decision remains open for this slice. Source delivery, release,
   and production upgrade require separate authorization.

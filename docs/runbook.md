@@ -482,6 +482,51 @@ documentation and checks.
 
 Repair duplicates before running the daily job.
 
+## NAV Coverage, Gap Recovery & Schedule Operations
+
+### Check coverage & schedule status (read-only, no Feishu required)
+
+```bash
+./mino admin job nav-coverage --account demo --json
+./mino admin schedule status --json
+./mino admin nav-recovery status --account demo --json
+```
+
+### Manage single-task daily NAV schedule
+
+First account creation automatically enables the daily NAV single-task schedule
+unless the user previously disabled it (`user_disabled=true`). To manage explicitly:
+
+```bash
+./mino admin schedule enable --json
+./mino admin schedule disable --json
+```
+
+### Manage per-account auto-recovery authorization (default off)
+
+```bash
+./mino admin nav-recovery enable --account demo --json
+./mino admin nav-recovery disable --account demo --json
+```
+
+### Submit historical holdings evidence & recover missing NAV days
+
+Always preview with dry-run before writing (`--apply --confirm` for holdings evidence submit, `--write --confirm` for gap recovery):
+
+```bash
+./mino admin job nav-holdings-evidence submit --account demo --file evidence.json --json
+./mino admin job nav-holdings-evidence submit --account demo --file evidence.json --apply --confirm --json
+
+./mino admin job nav-recover --account demo --json
+./mino admin job nav-recover --account demo --write --confirm --json
+```
+
+If an earlier recovery was interrupted mid-flight (`pending_recovery_intent`),
+inspect `mino admin job nav-coverage --account demo --json` to view the open
+intent ID and affected downstream dates, resolve any cash-flow/FX drift or
+duplicate conflict, and re-run `mino admin job nav-recover --account demo --write --confirm --json`
+to reconcile deterministically.
+
 ## Validation After Code Changes
 
 ```bash

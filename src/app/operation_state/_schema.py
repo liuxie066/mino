@@ -10,6 +10,11 @@ from src.storage.sqlite.schema import (
 )
 
 from ._holding_monitor_mixin import initialize_holding_monitor_schema
+from ._nav_coverage_mixin import (
+    NAV_COVERAGE_SCHEMA_VERSION,
+    NAV_COVERAGE_TABLES,
+    initialize_nav_coverage_schema,
+)
 
 SCHEMA_VERSION = "2"
 HOLDINGS_WORKFLOW_SCHEMA_VERSION = "1"
@@ -46,6 +51,11 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
                 "futu_deal_listener_schema_version",
                 FUTU_LISTENER_SCHEMA_VERSION,
                 "futu deal listener",
+            ),
+            (
+                "nav_coverage_schema_version",
+                NAV_COVERAGE_SCHEMA_VERSION,
+                "nav coverage",
             ),
         ):
             feature_row = conn.execute(
@@ -312,6 +322,7 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
     """)
     conn.execute("INSERT OR REPLACE INTO operation_meta VALUES('futu_deal_listener_schema_version',?)", (FUTU_LISTENER_SCHEMA_VERSION,))
     initialize_holding_monitor_schema(conn)
+    initialize_nav_coverage_schema(conn)
 
 
 @lru_cache(maxsize=1)
@@ -324,23 +335,64 @@ def _expected_operation_schema() -> dict[str, Any]:
         ref_conn.close()
 
 
+@lru_cache(maxsize=4)
+def _expected_operation_schema_variant(*, drop_listener: bool, drop_nav_coverage: bool) -> dict[str, Any]:
+    conn = sqlite3.connect(":memory:")
+    try:
+        initialize_schema(conn)
+        if drop_nav_coverage:
+            for table in NAV_COVERAGE_TABLES:
+                conn.execute(f"DROP TABLE {table}")
+        if drop_listener:
+            conn.execute("DROP TABLE futu_deal_listener")
+            conn.execute("DROP TABLE futu_deal_seen")
+            conn.execute("ALTER TABLE futu_refresh_inbox DROP COLUMN listener_json")
+            conn.execute("ALTER TABLE futu_refresh_inbox DROP COLUMN source")
+        return snapshot_sqlite_schema(conn)
+    finally:
+        conn.close()
+
+
 def verify_operation_state_schema_readonly(
     conn: sqlite3.Connection,
     label: str = "mino_operation_state.sqlite3",
-    *, allow_pre_listener: bool = False,
+    *,
+    allow_pre_listener: bool = False,
+    allow_pre_nav_coverage: bool = False,
 ) -> dict[str, str]:
     """Verify tables, column affinities/constraints/defaults, indexes, unique constraints, and version metadata read-only."""
-    expected = _expected_operation_schema()
     actual = snapshot_sqlite_schema(conn)
-    listener_version = conn.execute("SELECT value FROM operation_meta WHERE key='futu_deal_listener_schema_version'").fetchone()
+    listener_version = conn.execute(
+        "SELECT value FROM operation_meta WHERE key='futu_deal_listener_schema_version'"
+    ).fetchone()
+    nav_cov_version = conn.execute(
+        "SELECT value FROM operation_meta WHERE key='nav_coverage_schema_version'"
+    ).fetchone()
+    allow_legacy_cov = bool(allow_pre_nav_coverage or allow_pre_listener)
+
+    drop_listener = False
     if allow_pre_listener and listener_version is None:
-        # Never interpret an incompletely migrated/new schema as a legacy backup.
-        if ({'futu_deal_listener', 'futu_deal_seen'} & set(actual['tables'])
-                or {'source', 'listener_json'} & set(actual['tables'].get('futu_refresh_inbox', ()))):
-            raise RuntimeError(f'{label} incomplete listener schema metadata')
-        expected = _expected_pre_listener_schema()
+        if (
+            {"futu_deal_listener", "futu_deal_seen"} & set(actual["tables"])
+            or {"source", "listener_json"} & set(actual["tables"].get("futu_refresh_inbox", ()))
+        ):
+            raise RuntimeError(f"{label} incomplete listener schema metadata")
+        drop_listener = True
     elif not listener_version or listener_version[0] != FUTU_LISTENER_SCHEMA_VERSION:
-        raise RuntimeError(f'{label} listener schema_version mismatch')
+        raise RuntimeError(f"{label} listener schema_version mismatch")
+
+    drop_nav_cov = False
+    if allow_legacy_cov and nav_cov_version is None:
+        if set(NAV_COVERAGE_TABLES) & set(actual["tables"]):
+            raise RuntimeError(f"{label} incomplete nav_coverage schema metadata")
+        drop_nav_cov = True
+    elif not nav_cov_version or nav_cov_version[0] != NAV_COVERAGE_SCHEMA_VERSION:
+        raise RuntimeError(f"{label} nav_coverage schema_version mismatch")
+
+    expected = _expected_operation_schema_variant(
+        drop_listener=drop_listener,
+        drop_nav_coverage=drop_nav_cov,
+    )
     verify_sqlite_schema_matches(actual, expected, label=label)
 
     meta_rows = {
@@ -357,16 +409,6 @@ def verify_operation_state_schema_readonly(
     return meta_rows
 
 
-
 @lru_cache(maxsize=1)
 def _expected_pre_listener_schema():
-    conn = sqlite3.connect(':memory:')
-    try:
-        initialize_schema(conn)
-        conn.execute('DROP TABLE futu_deal_listener')
-        conn.execute('DROP TABLE futu_deal_seen')
-        conn.execute('ALTER TABLE futu_refresh_inbox DROP COLUMN listener_json')
-        conn.execute('ALTER TABLE futu_refresh_inbox DROP COLUMN source')
-        return snapshot_sqlite_schema(conn)
-    finally:
-        conn.close()
+    return _expected_operation_schema_variant(drop_listener=True, drop_nav_coverage=True)

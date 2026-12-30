@@ -90,7 +90,7 @@ def test_default_and_explicit_daily_selection_exclude_archived_account():
 
 
 @pytest.mark.parametrize("account", ["alpha", "beta"])
-def test_either_futu_sync_failure_blocks_whole_scheduled_group(tmp_path, account):
+def test_either_futu_sync_failure_isolates_failed_account_and_runs_daily_job(tmp_path, account):
     result, calls, _ = _run(
         tmp_path,
         "morning",
@@ -101,8 +101,9 @@ def test_either_futu_sync_failure_blocks_whole_scheduled_group(tmp_path, account
         },
     )
     assert result.returncode == 1
-    assert len(calls) == 2
-    assert "daily-job" not in "".join(calls)
+    assert len(calls) == 3
+    assert any("admin job daily-job --accounts alpha,beta" in c for c in calls)
+    assert f"Futu holdings sync failed for account {account}; continuing isolated NAV accounts" in result.stderr
 
 
 def test_daily_cli_rejects_out_of_scope_account_as_json_before_service_access(monkeypatch, capsys):

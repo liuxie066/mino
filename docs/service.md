@@ -643,3 +643,15 @@ CLI/API writes fail closed rather than silently creating a separate operation da
 既有独占刷新 worker 可显式启用观察或 active 模式，默认 off 保留旧部署。
 配置、单源交接、持久恢复、静默和通知语义见[成交监听](futu-deal-listener.md)。
 只读状态挂在 Mino Web sync_status，不改变 OM、Lynx 或质量契约。
+
+## 净值覆盖核对、历史补算与调度接口（Loopback-Only）
+
+以下本地回环接口与 CLI 入口均排除在 OM V1 和 Lynx V1 公开 OpenAPI 契约之外
+（`include_in_schema=False`），不改变任何公开契约：
+
+- `GET /api/v1/nav/coverage`：只读核对单账户或多账户历史净值覆盖状态（含最近成功日、缺日明细、原因、建议、受影响后续日期、自动补算授权与调度状态），无飞书依赖，不触发写入。
+- `GET /api/v1/schedule/status`：只读探查当前宿主调度状态（6 态：`enabled_healthy`、`legacy_disabled_present`、`user_disabled`、`unconfigured`、`registered_broken`、`legacy_conflict`）、时区、下次预计执行时间与离线限制说明。
+- `POST /api/v1/nav/holdings-evidence`：提交历史持仓证据（`dated_full_snapshot` 或 `window_change_declaration`）；默认 `dry_run=true`，正式写入须 `dry_run=false, confirm=true`。
+- `POST /api/v1/nav/recover`：按序执行历史缺日补算；默认 `dry_run=true`，正式写入须 `dry_run=false, confirm=true`。
+- 对应 CLI：`mino admin job nav-coverage`、`mino admin job nav-holdings-evidence submit|list|inspect`、`mino admin job nav-recover`、`mino admin nav-recovery status|enable|disable`、`mino admin schedule status|enable|disable`。
+- Mino Web 只读查询在 `GET /api/accounts/{account}/overview` 暴露轻摘要 `nav_coverage_summary`（健康时 `show_alert=false`，界面零占位），在 `GET /api/accounts/{account}/nav-history` 暴露完整 `nav_coverage`（点击总览轻提示直达历史净值抽屉缺口摘要）；读取全程使用离线静态官方交易日历与实时策略/调度覆盖，零写库、零飞书、零 OpenD。

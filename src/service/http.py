@@ -87,6 +87,10 @@ class DailyNavJobRequest(BaseModel):
     include_disabled_accounts: Optional[bool] = None
     run_id: Optional[str] = None
     valuation_ref: Optional[str] = None
+    scheduled_morning: Optional[bool] = None
+    futu_sync_accounts: Optional[Any] = None
+    pre_failed_futu_accounts: Optional[Any] = None
+    now_utc: Optional[str] = None
 
 
 class ValuationEvidenceRequest(BaseModel):
@@ -942,7 +946,103 @@ def create_app(
     @app.post("/daily-nav-job", tags=["nav"])
     def daily_nav_job_query(request: Request, payload: DailyNavJobRequest):
         kwargs = _payload_dict(payload)
-        return _service(request).daily_nav_job(**kwargs)
+        if not bool(kwargs.get("dry_run", True)) and (
+            kwargs.get("now_utc") is not None or kwargs.get("run_date") is not None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="external clock override (now_utc/run_date) is not permitted on write requests",
+            )
+        result = _service(request).daily_nav_job(**kwargs)
+        if isinstance(result, dict) and isinstance(result.get("items"), list):
+            cleaned_items = []
+            for item in result["items"]:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("snapshot"), dict)
+                    and "normalized_valuation" in item["snapshot"]
+                ):
+                    cleaned_items.append({
+                        **item,
+                        "snapshot": {
+                            k: v for k, v in item["snapshot"].items() if k != "normalized_valuation"
+                        },
+                    })
+                else:
+                    cleaned_items.append(item)
+            result = {**result, "items": cleaned_items}
+        return result
+
+    @app.get("/api/v1/nav/coverage", tags=["nav"], include_in_schema=False)
+    def nav_coverage_query(
+        request: Request,
+        account: Optional[str] = Query(default=None),
+        accounts: Optional[str] = Query(default=None),
+        run_date: Optional[str] = Query(default=None),
+        now_utc: Optional[str] = Query(default=None),
+    ):
+        return _service(request).get_nav_coverage(
+            account=account,
+            accounts=accounts,
+            run_date=run_date,
+            now_utc=now_utc,
+        )
+
+    @app.get("/api/v1/schedule/status", tags=["nav"], include_in_schema=False)
+    def schedule_status_query(request: Request):
+        return _service(request).get_schedule_status(persist_state=False)
+
+    def _parse_strict_json_bool(payload: dict[str, Any], key: str, *, default: bool) -> bool:
+        if key not in payload or payload[key] is None:
+            return default
+        raw = payload[key]
+        if isinstance(raw, bool):
+            return raw
+        raise HTTPException(
+            status_code=422,
+            detail=f"{key} must be a JSON boolean (true or false), got {type(raw).__name__}",
+        )
+
+    @app.post("/api/v1/nav/holdings-evidence", tags=["nav"], include_in_schema=False)
+    def nav_holdings_evidence_submit(request: Request, payload: dict[str, Any] = Body(...)):
+        account = str(payload.get("account") or "").strip()
+        evidence = payload.get("evidence") if isinstance(payload.get("evidence"), dict) else payload
+        dry_run = _parse_strict_json_bool(payload, "dry_run", default=True)
+        confirm = _parse_strict_json_bool(payload, "confirm", default=False)
+        return _service(request).submit_historical_holdings_evidence(
+            account=account or str(evidence.get("account") or ""),
+            payload=evidence,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+
+    @app.post("/api/v1/nav/recover", tags=["nav"], include_in_schema=False)
+    def nav_recover_query(request: Request, payload: dict[str, Any] = Body(...)):
+        account = str(payload.get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account is required")
+        dry_run = _parse_strict_json_bool(payload, "dry_run", default=True)
+        confirm = _parse_strict_json_bool(payload, "confirm", default=False)
+        automatic = _parse_strict_json_bool(payload, "automatic", default=False)
+        allow_agent_supplement = _parse_strict_json_bool(payload, "allow_agent_supplement", default=True)
+        if not dry_run and (
+            payload.get("now_utc") is not None or payload.get("run_date") is not None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="external clock override (now_utc/run_date) is not permitted on write requests",
+            )
+        return _service(request).recover_nav_gaps(
+            account=account,
+            dry_run=dry_run,
+            confirm=confirm,
+            automatic=automatic,
+            target_dates=payload.get("target_dates"),
+            max_days_per_batch=payload.get("max_days_per_batch"),
+            allow_agent_supplement=allow_agent_supplement,
+            run_date=payload.get("run_date"),
+            now_utc=payload.get("now_utc"),
+        )
 
 
     @app.get("/report/{report_type}", tags=["reports"])

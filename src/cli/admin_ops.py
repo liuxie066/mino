@@ -1611,6 +1611,10 @@ def cmd_daily_job(args):
         return result
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("daily-job write requires --confirm. Re-run without --write for dry-run.")
+    if not bool(args.dry_run) and (
+        getattr(args, "now_utc", None) is not None or getattr(args, "run_date", None) is not None
+    ):
+        raise SystemExit("daily-job write refuses external clock override (--now-utc/--run-date).")
 
     def job_kwargs():
         kwargs = {
@@ -1632,6 +1636,15 @@ def cmd_daily_job(args):
             kwargs["include_disabled_accounts"] = True
         if getattr(args, "sync_futu_dry_run", None) is not None:
             kwargs["sync_futu_dry_run"] = bool(args.sync_futu_dry_run)
+        if bool(getattr(args, "scheduled_morning", False)) or os.environ.get("MINO_SCHEDULED_MORNING") == "1":
+            kwargs["scheduled_morning"] = True
+        if getattr(args, "futu_sync_accounts", None):
+            kwargs["futu_sync_accounts"] = getattr(args, "futu_sync_accounts")
+        env_failed_futu = os.environ.get("MINO_FAILED_FUTU_ACCOUNTS", "").strip()
+        if env_failed_futu:
+            kwargs["pre_failed_futu_accounts"] = [a.strip() for a in env_failed_futu.split(",") if a.strip()]
+        if getattr(args, "now_utc", None):
+            kwargs["now_utc"] = getattr(args, "now_utc")
         return {key: value for key, value in kwargs.items() if value is not None}
 
     def via_service(client):
@@ -1667,6 +1680,131 @@ def cmd_nav_duplicates(args):
         bypass_on_local_storage_override=True,
     )
     _dump(res, args.json)
+    return res
+
+
+def cmd_nav_coverage(args):
+    def direct():
+        from src.service.application import PortfolioService
+
+        return PortfolioService().get_nav_coverage(
+            account=getattr(args, "account", None),
+            accounts=getattr(args, "accounts", None),
+            run_date=getattr(args, "run_date", None),
+            now_utc=getattr(args, "now_utc", None),
+        )
+
+    res = _call_backend(args, direct)
+    _dump(res, bool(getattr(args, "json", False)))
+    return res
+
+
+def cmd_nav_holdings_evidence(args):
+    action = getattr(args, "evidence_cmd", None)
+    account = getattr(args, "account", None)
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        svc = PortfolioService()
+        if action == "list":
+            return svc.list_historical_holdings_evidence(account=account)
+        if action == "inspect":
+            return svc.inspect_historical_holdings_evidence(
+                account=account,
+                digest=str(getattr(args, "digest", "")),
+            )
+        if action == "submit":
+            file_path = Path(str(getattr(args, "file", ""))).expanduser()
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+            apply_mode = bool(getattr(args, "apply", False))
+            confirm = bool(getattr(args, "confirm", False))
+            return svc.submit_historical_holdings_evidence(
+                account=account,
+                payload=payload,
+                dry_run=not apply_mode,
+                confirm=confirm,
+            )
+        return {"success": False, "error": f"unknown action: {action}"}
+
+    res = _call_backend(args, direct)
+    _dump(res, bool(getattr(args, "json", False)))
+    return res
+
+
+def cmd_nav_recover(args):
+    dry_run = bool(getattr(args, "dry_run", True))
+    confirm = bool(getattr(args, "confirm", False))
+    if not dry_run and not confirm:
+        raise SystemExit("nav-recover write requires --confirm. Re-run without --write for dry-run.")
+    if not dry_run and (
+        getattr(args, "now_utc", None) is not None or getattr(args, "run_date", None) is not None
+    ):
+        raise SystemExit("nav-recover write refuses external clock override (--now-utc/--run-date).")
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        raw_dates = getattr(args, "date", None)
+        target_dates = [raw_dates] if isinstance(raw_dates, str) else list(raw_dates or [])
+        return PortfolioService().recover_nav_gaps(
+            account=str(args.account),
+            dry_run=dry_run,
+            confirm=confirm,
+            automatic=bool(getattr(args, "automatic", False)),
+            target_dates=target_dates or None,
+            max_days_per_batch=getattr(args, "max_days_per_batch", None),
+            allow_agent_supplement=not bool(getattr(args, "no_agent_supplement", False)),
+            run_date=getattr(args, "run_date", None),
+            now_utc=getattr(args, "now_utc", None),
+        )
+
+    res = _call_backend(args, direct)
+    _dump(res, bool(getattr(args, "json", False)))
+    return res
+
+
+def cmd_nav_recovery_policy(args):
+    action = getattr(args, "recovery_policy_cmd", "status")
+    account = str(args.account)
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        svc = PortfolioService()
+        if action == "status":
+            return svc.get_account_recovery_policy(account=account)
+        if action in {"enable", "disable"}:
+            return svc.set_account_recovery_policy(
+                account=account,
+                enabled=(action == "enable"),
+                actor="mino_cli",
+                reason=getattr(args, "reason", None),
+            )
+        return {"success": False, "error": f"unknown nav-recovery action: {action}"}
+
+    res = _call_backend(args, direct)
+    _dump(res, bool(getattr(args, "json", False)))
+    return res
+
+
+def cmd_schedule(args):
+    action = getattr(args, "schedule_cmd", "status")
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        svc = PortfolioService()
+        if action == "status":
+            return svc.get_schedule_status(persist_state=False)
+        if action == "enable":
+            return svc.enable_daily_nav_schedule()
+        if action == "disable":
+            return svc.disable_daily_nav_schedule()
+        return {"success": False, "error": f"unknown schedule action: {action}"}
+
+    res = _call_backend(args, direct)
+    _dump(res, bool(getattr(args, "json", False)))
     return res
 
 

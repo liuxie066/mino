@@ -1690,7 +1690,7 @@ def test_daily_nav_job_passes_replay_ref_with_replay_finality():
     result = DailyNavJobService(
         storage=Storage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=Runner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
         valuation_evidence_store=EvidenceStore(),
@@ -1975,10 +1975,10 @@ def test_daily_nav_job_preserves_account_runner_partial_status():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
-    ).run(nav_date="2026-05-22", account="alice")
+    ).run(nav_date="2026-05-22", account="alice", now_utc="2026-05-25T00:30:00Z")
 
     assert result["success"] is False
     assert result["status"] == "partial"
@@ -2044,10 +2044,10 @@ def test_daily_nav_job_discovers_invalid_raw_row_instead_of_skipping_account():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=BlockingPreflight(),
-    ).run(nav_date="2026-05-22")
+    ).run(nav_date="2026-05-22", now_utc="2026-05-25T00:30:00Z")
 
     assert calls == ["alice"]
     assert result["success"] is False
@@ -2093,7 +2093,7 @@ def test_daily_nav_job_preserves_exact_global_holdings_preflight_at_task_scope()
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=GlobalPreflight(),
     ).run(
@@ -2101,6 +2101,7 @@ def test_daily_nav_job_preserves_exact_global_holdings_preflight_at_task_scope()
         account="alice",
         dry_run=False,
         confirm=True,
+        now_utc="2026-05-25T00:30:00Z",
     )
 
     assert result["success"] is True
@@ -2162,10 +2163,10 @@ def test_daily_nav_job_raw_discovery_ignores_valid_zero_but_keeps_missing_quanti
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
-    ).run(nav_date="2026-05-22")
+    ).run(nav_date="2026-05-22", now_utc="2026-05-25T00:30:00Z")
 
     assert result["success"] is True
     assert calls == ["missing"]
@@ -2195,10 +2196,10 @@ def test_daily_nav_job_performs_no_separate_cash_flow_reconcile_scan():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
-    ).run(nav_date="2026-05-22", account="alice", dry_run=False, confirm=True)
+    ).run(nav_date="2026-05-22", account="alice", dry_run=False, confirm=True, now_utc="2026-05-25T00:30:00Z")
 
     assert result["success"] is True
     assert calls == [("runner", "alice", False)]
@@ -2227,7 +2228,7 @@ def test_daily_nav_job_converts_account_dataset_failure_and_continues_accounts()
     result = DailyNavJobService(
         storage=Storage(),
         portfolio=SimpleNamespace(reporting_service=object(), compensation=None),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=Runner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
     ).run(
@@ -2235,6 +2236,7 @@ def test_daily_nav_job_converts_account_dataset_failure_and_continues_accounts()
         accounts="alice,bob",
         dry_run=True,
         run_id="run-cash-flow-error",
+        now_utc="2026-05-22T00:30:00Z",
     )
 
     assert result["success"] is False
@@ -2277,7 +2279,7 @@ def test_daily_nav_job_runs_each_account_through_account_runner():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
     ).run(
@@ -2288,6 +2290,7 @@ def test_daily_nav_job_runs_each_account_through_account_runner():
         confirm=True,
         overwrite_existing=True,
         run_id="run-job-1",
+        now_utc="2026-05-25T00:30:00Z",
     )
 
     assert result["success"] is True
@@ -2347,7 +2350,7 @@ def test_daily_nav_job_shares_quotes_incrementally_across_accounts():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
     ).run(
@@ -2355,6 +2358,7 @@ def test_daily_nav_job_shares_quotes_incrementally_across_accounts():
         accounts=["lx", "sy"],
         dry_run=False,
         confirm=True,
+        now_utc="2026-05-25T00:30:00Z",
     )
 
     assert result["success"] is True
@@ -2405,10 +2409,10 @@ def test_daily_nav_job_keeps_unique_quote_failure_isolated_to_later_account():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
-    ).run(nav_date="2026-05-22", accounts=["lx", "sy"])
+    ).run(nav_date="2026-05-22", accounts=["lx", "sy"], now_utc="2026-05-25T00:30:00Z")
 
     assert result["status"] == "partial"
     assert result["items"][0]["success"] is True
@@ -2441,7 +2445,7 @@ def test_daily_nav_job_defaults_futu_sync_write_mode_to_job_mode():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
     ).run(
@@ -2451,6 +2455,7 @@ def test_daily_nav_job_defaults_futu_sync_write_mode_to_job_mode():
         confirm=True,
         sync_futu_cash_mmf=True,
         run_id="run-job-1",
+        now_utc="2026-05-25T00:30:00Z",
     )
 
     assert result["success"] is True
@@ -2482,7 +2487,7 @@ def test_daily_nav_job_never_writes_futu_sync_during_dry_run():
     result = DailyNavJobService(
         storage=FakeStorage(),
         portfolio=SimpleNamespace(reporting_service=object()),
-        calendar=BusinessCalendarService(),
+        calendar=BusinessCalendarService.from_static_exchange_calendar(),
         account_runner_factory=FakeRunner,
         holdings_preflight=_PassingGlobalHoldingsPreflight(),
     ).run(
@@ -2491,6 +2496,7 @@ def test_daily_nav_job_never_writes_futu_sync_during_dry_run():
         dry_run=True,
         sync_futu_cash_mmf=True,
         sync_futu_dry_run=False,
+        now_utc="2026-05-25T00:30:00Z",
     )
 
     assert result["success"] is True

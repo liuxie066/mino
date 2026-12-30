@@ -1192,11 +1192,56 @@ class NavHistoryRepository:
                 allowed_fields=self.NAV_DERIVED_PATCH_FIELDS,
             )
 
+    def _read_existing_details_for_record(self, record_id: str) -> tuple[Optional[Dict[str, Any]], bool]:
+        """Return ``(existing_details, baseline_verified)`` via the real FeishuClient contract; fail closed on all errors."""
+        try:
+            records = self._list_nav_records(None, ['details'])
+        except Exception as exc:
+            raise RuntimeError(
+                f"failed to read baseline NAV details for {record_id}: {exc}"
+            ) from exc
+        if not isinstance(records, (list, tuple)):
+            raise RuntimeError(
+                f"invalid baseline NAV list_records response for {record_id}: "
+                f"expected list, got {type(records).__name__}"
+            )
+        for rec in records:
+            if not isinstance(rec, dict):
+                raise RuntimeError(
+                    f"invalid baseline NAV record entry for {record_id}: expected dict"
+                )
+            if str(rec.get("record_id") or "") == str(record_id):
+                fields_obj = rec.get("fields")
+                if fields_obj is None:
+                    raise ValueError(f"missing baseline NAV fields payload for {record_id}")
+                if not isinstance(fields_obj, dict):
+                    raise ValueError(f"invalid baseline NAV fields payload for {record_id}")
+                raw_details = fields_obj.get("details")
+                if raw_details in (None, ""):
+                    return {}, True
+                if isinstance(raw_details, dict):
+                    return dict(raw_details), True
+                if not isinstance(raw_details, str):
+                    raise ValueError(f"invalid baseline NAV details type for {record_id}")
+                try:
+                    parsed = json.loads(raw_details)
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(
+                        f"corrupt baseline NAV details JSON for {record_id}"
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        f"baseline NAV details JSON must be an object for {record_id}"
+                    )
+                return dict(parsed), True
+        raise ValueError(f"baseline NAV record not found for maintenance patch: {record_id}")
+
     def patch_nav_maintenance_fields(
         self,
         record_id: str,
         field_states: Dict[str, Dict[str, Any]],
         dry_run: bool = False,
+        existing_details: Optional[Dict[str, Any]] = None,
     ):
         """Apply one derived/details-only maintenance patch.
 
@@ -1205,6 +1250,9 @@ class NavHistoryRepository:
         are sent as a clear operation because Feishu has no separate update
         instruction for physical key removal.
         """
+        from src.maintenance.nav_history_repair.common import (
+            validate_protected_evidence_preservation,
+        )
 
         illegal = sorted(set(field_states) - self.NAV_MAINTENANCE_PATCH_FIELDS)
         if illegal:
@@ -1220,29 +1268,20 @@ class NavHistoryRepository:
                 raise ValueError(f"invalid nav maintenance field state: {field}={state}")
             if state == 'value' and 'value' not in envelope:
                 raise ValueError(f"nav maintenance value state has no value: {field}")
-            value = envelope.get('value') if state == 'value' else None
-            if field == 'details' and isinstance(value, dict):
-                evidence_version = str(value.get('evidence_version') or '').strip().lower()
-                snapshot_evidence = value.get('snapshot_evidence')
-                snapshot_version = (
-                    str((snapshot_evidence or {}).get('version') or '').strip().lower()
-                    if isinstance(snapshot_evidence, dict)
-                    else ''
-                )
-                snapshot_status = (
-                    str((snapshot_evidence or {}).get('status') or '').strip().lower()
-                    if isinstance(snapshot_evidence, dict)
-                    else ''
-                )
-                if evidence_version in {'2', 'v2'} or (
-                    snapshot_version in {'2', 'v2'} and snapshot_status == 'complete'
-                ):
-                    raise ValueError(
-                        'derived-only NAV maintenance cannot claim snapshot v2 complete'
-                    )
-            fields[field] = value
+            fields[field] = envelope.get('value') if state == 'value' else None
 
         with process_lock(nav_history_lock_key()):
+            if "details" in fields:
+                if existing_details is not None:
+                    baseline_details = existing_details
+                    require_known = True
+                else:
+                    baseline_details, require_known = self._read_existing_details_for_record(record_id)
+                validate_protected_evidence_preservation(
+                    baseline_details,
+                    fields["details"],
+                    require_known_baseline=require_known,
+                )
             return self._patch_nav_fields(
                 record_id,
                 fields,

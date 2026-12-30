@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from src.asset_utils import normalize_code
+from src.pricing.classifier import is_etf
 from src.domain.snapshot_contracts import (
     NormalizedValuationRow,
     NormalizedValuationSnapshot,
@@ -174,12 +175,49 @@ class ValuationService:
             except Exception as exc:
                 price_errors.append(f"期权收盘价获取失败: {exc}")
 
-        price_lookup = dict(prices)
+        typed_price_lookup: dict[tuple[str, str], Any] = {}
+        price_lookup: dict[str, Any] = {}
+        _typed_prefixes = ("exchange_security", "otc_fund", "option")
         for code, payload in list(prices.items()):
-            if code:
-                upper = str(code).strip().upper()
+            if not code:
+                continue
+            code_str = str(code).strip()
+            matched_prefix = None
+            for pref in _typed_prefixes:
+                if code_str.startswith(f"{pref}:"):
+                    matched_prefix = pref
+                    break
+            if matched_prefix is not None:
+                raw_sym = code_str[len(matched_prefix) + 1 :]
+                upper_sym = raw_sym.upper()
+                typed_price_lookup[(matched_prefix, raw_sym)] = payload
+                typed_price_lookup.setdefault((matched_prefix, upper_sym), payload)
+                typed_price_lookup.setdefault((matched_prefix, normalize_code(upper_sym)), payload)
+            else:
+                price_lookup[code] = payload
+                upper = code_str.upper()
                 price_lookup.setdefault(upper, payload)
                 price_lookup.setdefault(normalize_code(upper), payload)
+
+        fund_asset_types = {AssetType.OTC_FUND}
+        for _fname in ("FUND", "CN_FUND"):
+            if hasattr(AssetType, _fname):
+                fund_asset_types.add(getattr(AssetType, _fname))
+
+        def _holding_instrument_bucket(h: Any) -> str | None:
+            if h.asset_type == AssetType.OPTION:
+                return "option"
+            h_code = str(h.asset_id or "").strip()
+            if h.asset_type in {
+                AssetType.A_STOCK,
+                AssetType.HK_STOCK,
+                AssetType.US_STOCK,
+                AssetType.EXCHANGE_FUND,
+            } or is_etf(normalize_code(h_code)):
+                return "exchange_security"
+            if h.asset_type in fund_asset_types:
+                return "otc_fund"
+            return None
 
         normalized_rows: list[NormalizedValuationRow] = []
         excluded_zero_keys: list[str] = []
@@ -205,16 +243,44 @@ class ValuationService:
                     )
                 )
                 continue
-            price = (
-                price_lookup.get(holding.asset_id)
-                or price_lookup.get(holding_code.upper())
-                or price_lookup.get(normalize_code(holding_code))
-                or {}
-            )
+            inst_bucket = _holding_instrument_bucket(holding)
+            price = None
+            if inst_bucket is not None:
+                price = (
+                    typed_price_lookup.get((inst_bucket, holding.asset_id))
+                    or typed_price_lookup.get((inst_bucket, holding_code.upper()))
+                    or typed_price_lookup.get((inst_bucket, normalize_code(holding_code)))
+                )
             if holding.asset_type == AssetType.OPTION:
-                price = prices.get(holding.asset_id) or {}
-                if self._price_field(price, "source") != "futu_opend_option_close":
+                if price is None:
+                    price = prices.get(holding.asset_id) or {}
+                opt_source = self._price_field(price, "source")
+                if opt_source == "historical_verified_option_close":
+                    has_verified_sources = bool(self._price_field(price, "sources")) and bool(
+                        self._price_field(price, "consensus_reason")
+                    )
+                    if not has_verified_sources:
+                        price = {}
+                elif opt_source != "futu_opend_option_close":
                     price = {}
+            elif price is None:
+                price = (
+                    price_lookup.get(holding.asset_id)
+                    or price_lookup.get(holding_code.upper())
+                    or price_lookup.get(normalize_code(holding_code))
+                    or {}
+                )
+                if price and inst_bucket is not None:
+                    raw_p_inst = self._price_field(price, "instrument_type", "")
+                    raw_p_mkt = self._price_field(price, "market_type", "")
+                    p_inst = raw_p_inst.strip().lower() if isinstance(raw_p_inst, str) else ""
+                    p_mkt = raw_p_mkt.strip().lower() if isinstance(raw_p_mkt, str) else ""
+                    if p_inst and p_inst != inst_bucket:
+                        price = {}
+                    elif inst_bucket == "exchange_security" and p_mkt == "fund":
+                        price = {}
+                    elif inst_bucket == "otc_fund" and p_mkt == "historical_exchange":
+                        price = {}
             normalized_type = normalize_holding_type(holding)
             raw_type = holding.asset_type.value if holding.asset_type else None
             currency = str(holding.currency or self._price_field(price, "currency", "CNY")).upper()

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence
 
 from src.app.account_service import AccountService, normalize_accounts
 from src.app.business_calendar_service import (
@@ -38,14 +38,39 @@ class DailyNavJobService:
         valuation_evidence_store: Any = None,
         option_close_now_utc: Any = None,
         option_close_fetcher: Any = None,
+        operation_state_store: Any = None,
+        gap_recovery_service: Any = None,
+        futu_sync_runner: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
+        now_utc_factory: Optional[Callable[[], datetime]] = None,
     ):
         self.storage = storage
         self.portfolio = portfolio
         self.option_close_now_utc = option_close_now_utc
         self.option_close_fetcher = option_close_fetcher
+        self.operation_state_store = operation_state_store
+        self.gap_recovery_service = gap_recovery_service
+        self.futu_sync_runner = futu_sync_runner
+        self.now_utc_factory = now_utc_factory
         self.default_account = default_account
         self.read_service_factory = read_service_factory
-        self.calendar = calendar or BusinessCalendarService.from_config()
+        if calendar is not None:
+            self.calendar = calendar
+        else:
+            from src import config as _cfg
+
+            raw_cal = str(_cfg.get("nav.calendar_source") or "").strip().lower()
+            futu_profiles = dict(_cfg.get("futu.profiles") or {})
+            if (
+                raw_cal in {"static", "exchange_static", "static_exchange_calendar"}
+                or (
+                    not raw_cal
+                    and getattr(storage, "backend_name", None) == "sqlite"
+                    and not futu_profiles
+                )
+            ):
+                self.calendar = BusinessCalendarService.from_static_exchange_calendar()
+            else:
+                self.calendar = BusinessCalendarService.from_config()
         self.account_runner_factory = account_runner_factory
         self._holdings_preflight_instance = holdings_preflight
         self._valuation_evidence_store_instance = valuation_evidence_store
@@ -384,6 +409,15 @@ class DailyNavJobService:
         include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
+        scheduled_morning: bool = False,
+        futu_sync_accounts: Any = None,
+        pre_failed_futu_accounts: Any = None,
+        now_utc: Optional[Any] = None,
+        now_utc_factory: Optional[Callable[[], datetime]] = None,
+        futu_sync_runner: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
+        operation_state_store: Any = None,
+        gap_recovery_service: Any = None,
+        enforce_target_mode_gate: bool = True,
     ) -> Dict[str, Any]:
         from src.run_id import new_run_id
 
@@ -401,6 +435,7 @@ class DailyNavJobService:
                 resolved_run_id=resolved_run_id,
                 job_calendar=job_calendar,
                 nav_date=nav_date,
+                run_date=run_date,
                 accounts=accounts,
                 account=account,
                 price_timeout=price_timeout,
@@ -413,6 +448,15 @@ class DailyNavJobService:
                 force_non_business_day=force_non_business_day,
                 include_disabled_accounts=include_disabled_accounts,
                 valuation_ref=valuation_ref,
+                scheduled_morning=scheduled_morning,
+                futu_sync_accounts=futu_sync_accounts,
+                pre_failed_futu_accounts=pre_failed_futu_accounts,
+                now_utc=now_utc,
+                now_utc_factory=now_utc_factory or self.now_utc_factory,
+                futu_sync_runner=futu_sync_runner or self.futu_sync_runner,
+                operation_state_store=operation_state_store or self.operation_state_store,
+                gap_recovery_service=gap_recovery_service or self.gap_recovery_service,
+                enforce_target_mode_gate=enforce_target_mode_gate,
             )
         except Exception as exc:
             if not hasattr(exc, "resolved_nav_date"):
@@ -422,6 +466,170 @@ class DailyNavJobService:
                     pass
             raise
 
+    def _capture_phase1_valuation(
+        self,
+        *,
+        target_account: str,
+        resolved_nav_date: date,
+        resolved_run_id: str,
+        job_calendar: Any,
+        price_timeout: int,
+        dry_run: bool,
+        confirm: bool,
+        run_quote_pool: RunQuotePool,
+        now_utc: datetime,
+    ) -> Dict[str, Any]:
+        """Seal immutable valuation evidence inside the <09:00 window (Phase 1) before any cross-batch recovery."""
+        item_run_id = f"{resolved_run_id}:{target_account}:phase1"
+        preflight_res = self._holdings_preflight().prepare_account(
+            account=target_account,
+            dry_run=dry_run,
+            confirm=confirm,
+            trigger={
+                "mode": "daily_nav_phase1_capture",
+                "nav_date": resolved_nav_date.isoformat(),
+                "run_id": item_run_id,
+            },
+        )
+        if not preflight_res.get("success"):
+            return {
+                "success": False,
+                "status": preflight_res.get("status") or "holdings_preflight_failed",
+                "account": target_account,
+                "date": resolved_nav_date.isoformat(),
+                "error": preflight_res.get("error") or "holdings preflight failed",
+                "holdings_preflight": preflight_res,
+            }
+        validated = preflight_res["validated_snapshot"]
+        val_holdings = validated.to_valuation_holdings()
+
+        # Finding 21: Enforce real FutuSyncEvidenceStore.require_nav_capture & bind its FX/receipt
+        # on the actual valued holdings before sealing Phase 1 evidence!
+        from src import config as _cfg
+        from src.app.futu_sync_evidence import FutuSyncEvidenceStore
+
+        futu_profiles = dict(_cfg.get("futu.profiles") or {})
+        has_futu_holdings = target_account in futu_profiles or any(
+            str(getattr(h, "broker", "") or "").strip() == "富途"
+            for h in val_holdings
+        )
+        futu_cash_evidence: Optional[Dict[str, Any]] = None
+        if has_futu_holdings:
+            try:
+                futu_cash_evidence = FutuSyncEvidenceStore().require_nav_capture(
+                    target_account,
+                    resolved_nav_date,
+                    val_holdings,
+                    calendar=job_calendar,
+                    now_utc=now_utc,
+                )
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "status": "futu_capture_evidence_invalid",
+                    "reason_code": "futu_capture_evidence_invalid",
+                    "account": target_account,
+                    "date": resolved_nav_date.isoformat(),
+                    "error": str(exc) or exc.__class__.__name__,
+                }
+
+        read_svc = self._read_service(target_account)
+        holdings_prov = validated.provenance()
+        snapshot_kwargs: Dict[str, Any] = {
+            "price_timeout_seconds": price_timeout,
+            "calendar": job_calendar,
+            "run_quote_pool": run_quote_pool,
+            "holdings": val_holdings,
+            "holdings_provenance": holdings_prov,
+            "holdings_warnings": list(validated.warnings),
+            "option_nav_date": resolved_nav_date,
+        }
+        bound_futu_fx_rates: Optional[Dict[str, Any]] = None
+        if futu_cash_evidence is not None:
+            fx_block = futu_cash_evidence.get("fx")
+            rates_map = fx_block.get("rates") if isinstance(fx_block, Mapping) else None
+            if not isinstance(rates_map, Mapping) or not rates_map:
+                return {
+                    "success": False,
+                    "status": "futu_capture_fx_missing",
+                    "reason_code": "futu_capture_fx_missing",
+                    "account": target_account,
+                    "date": resolved_nav_date.isoformat(),
+                    "error": "Futu capture evidence is missing verified fx.rates; refusing Phase 1 capture",
+                }
+            bound_futu_fx_rates = dict(rates_map)
+            snapshot_kwargs["valuation_fx"] = bound_futu_fx_rates
+            snapshot_kwargs["holdings_provenance"] = {
+                **holdings_prov,
+                "futu_capture": futu_cash_evidence,
+            }
+        if self.option_close_now_utc is not None:
+            snapshot_kwargs["option_close_now_utc"] = self.option_close_now_utc
+        if self.option_close_fetcher is not None:
+            snapshot_kwargs["option_close_fetcher"] = self.option_close_fetcher
+        snapshot = read_svc.build_snapshot(**snapshot_kwargs)
+        valuation = snapshot["valuation"]
+        normalized = getattr(valuation, "_normalized_valuation", None)
+        if normalized is None:
+            return {
+                "success": False,
+                "status": "failed",
+                "account": target_account,
+                "date": resolved_nav_date.isoformat(),
+                "error": "Phase 1 capture did not produce an official NormalizedValuationSnapshot",
+            }
+        dataset = self.portfolio.build_cash_flow_dataset(
+            account=target_account,
+            nav_date=resolved_nav_date,
+            run_id=item_run_id,
+            calendar=job_calendar,
+        )
+        if not dataset.complete:
+            return {
+                "success": False,
+                "status": "cash_flow_dataset_blocked",
+                "account": target_account,
+                "date": resolved_nav_date.isoformat(),
+                "error": "Phase 1 cash-flow dataset is blocked",
+            }
+        snapshot_time = now_utc.isoformat()
+        store = self._valuation_evidence_store()
+        target_period_ev: Dict[str, Any] = {
+            "phase1_captured_at_utc": snapshot_time,
+            "fx_confirmation_fingerprint": dataset.fx_confirmation_fingerprint,
+        }
+        if futu_cash_evidence is not None:
+            target_period_ev["futu_capture_snapshot_id"] = futu_cash_evidence.get("snapshot_id")
+            target_period_ev["futu_observed_at_utc"] = futu_cash_evidence.get("observed_at_utc")
+            target_period_ev["futu_capture"] = futu_cash_evidence
+            if bound_futu_fx_rates is not None:
+                target_period_ev["futu_fx_rates"] = bound_futu_fx_rates
+        prepared = store.prepare(
+            account=target_account,
+            nav_date=resolved_nav_date,
+            source_run_id=item_run_id,
+            snapshot_time=snapshot_time,
+            holdings_digest=validated.normalized_holdings_digest,
+            cash_flow_financial_fingerprint=dataset.financial_fingerprint,
+            cash_flow_fx_confirmation_fingerprint=dataset.fx_confirmation_fingerprint,
+            source_effect_store_revision=dataset.effect_store_revision,
+            normalized_valuation=normalized,
+            preparation="daily_pending_prior_gap",
+            captured_at=snapshot_time,
+            target_period_evidence=target_period_ev,
+        )
+        saved_ref = prepared["valuation_ref"]
+        if not dry_run and confirm:
+            store.save(prepared)
+        return {
+            "success": True,
+            "status": "captured_pending_prior_gap",
+            "account": target_account,
+            "date": resolved_nav_date.isoformat(),
+            "valuation_ref": saved_ref,
+            "artifact_digest": prepared["artifact_digest"],
+        }
+
     def _run_with_resolved_date(
         self,
         *,
@@ -429,6 +637,7 @@ class DailyNavJobService:
         resolved_run_id: str,
         job_calendar: Any,
         nav_date: Optional[Any],
+        run_date: Optional[Any],
         accounts: Any,
         account: Optional[str],
         price_timeout: int,
@@ -441,6 +650,15 @@ class DailyNavJobService:
         force_non_business_day: bool,
         include_disabled_accounts: bool,
         valuation_ref: Optional[str],
+        scheduled_morning: bool = False,
+        futu_sync_accounts: Any = None,
+        pre_failed_futu_accounts: Any = None,
+        now_utc: Optional[Any] = None,
+        now_utc_factory: Optional[Callable[[], datetime]] = None,
+        futu_sync_runner: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
+        operation_state_store: Any = None,
+        gap_recovery_service: Any = None,
+        enforce_target_mode_gate: bool = True,
     ) -> Dict[str, Any]:
         calendar_info = job_calendar.explain(resolved_nav_date)
 
@@ -581,6 +799,73 @@ class DailyNavJobService:
             else (False if sync_futu_dry_run is None else sync_futu_dry_run)
         )
         global_preflight = None
+        futu_sync_results: Dict[str, Dict[str, Any]] = {}
+        sync_only_failures: Dict[str, Dict[str, Any]] = {}
+        if isinstance(pre_failed_futu_accounts, Mapping):
+            pre_failed_reasons = {
+                str(k).strip(): str(v or "Futu holdings sync failed in scheduled morning pre-step")
+                for k, v in pre_failed_futu_accounts.items()
+                if str(k).strip()
+            }
+            failed_sync_accounts: set[str] = set(pre_failed_reasons.keys())
+        else:
+            pre_failed_reasons = {}
+            failed_sync_accounts = set(normalize_accounts(pre_failed_futu_accounts) or ())
+        for pre_failed in sorted(failed_sync_accounts):
+            err_text = pre_failed_reasons.get(
+                pre_failed, "Futu holdings sync failed in scheduled morning pre-step"
+            )
+            futu_sync_results[pre_failed] = {
+                "success": False,
+                "status": "futu_sync_failed",
+                "account": pre_failed,
+                "error": err_text,
+            }
+            if operation_state_store is not None and not dry_run:
+                operation_state_store.record_nav_run_ledger_entry(
+                    run_id=f"{resolved_run_id}:{pre_failed}:futu-sync",
+                    account=pre_failed,
+                    nav_date=resolved_nav_date.isoformat(),
+                    trigger_source="scheduled_morning" if scheduled_morning else "daily_nav_job",
+                    status="futu_sync_failed",
+                    error_code="futu_sync_failed",
+                    error_message=err_text,
+                )
+
+        if scheduled_morning:
+            sync_scope = normalize_accounts(futu_sync_accounts) or []
+            # Phase 1a: Sync all independent FUTU_ACCOUNTS (incl. sync-only accounts not in NAV_ACCOUNTS).
+            for sync_acct in sync_scope:
+                if callable(futu_sync_runner):
+                    try:
+                        s_res = dict(futu_sync_runner(sync_acct, dry_run) or {})
+                    except Exception as exc:
+                        s_res = {
+                            "success": False,
+                            "status": "futu_sync_failed",
+                            "account": sync_acct,
+                            "error": str(exc) or exc.__class__.__name__,
+                        }
+                else:
+                    s_res = {
+                        "success": True,
+                        "status": "skipped_no_sync_runner",
+                        "account": sync_acct,
+                    }
+                futu_sync_results[sync_acct] = s_res
+                if s_res.get("success") is False:
+                    failed_sync_accounts.add(sync_acct)
+                    if operation_state_store is not None and not dry_run:
+                        operation_state_store.record_nav_run_ledger_entry(
+                            run_id=f"{resolved_run_id}:{sync_acct}:futu-sync",
+                            account=sync_acct,
+                            nav_date=resolved_nav_date.isoformat(),
+                            trigger_source="scheduled_morning",
+                            status="futu_sync_failed",
+                            error_code=str(s_res.get("error_code") or "futu_sync_failed"),
+                            error_message=str(s_res.get("error") or "Futu sync failed"),
+                        )
+
         if ready_accounts:
             global_trigger = {
                 "mode": "daily_nav_global_preflight",
@@ -609,23 +894,607 @@ class DailyNavJobService:
                         "account": target_account,
                         "date": resolved_nav_date.isoformat(),
                     }
-            else:
+            elif scheduled_morning:
+                from datetime import timezone as _tz
+                from zoneinfo import ZoneInfo
+                from src import config as _cfg
+                from src.app.futu_sync_evidence import FutuSyncEvidenceStore
+                from src.app.historical_nav_evidence_builder import (
+                    NonFutuMutationAuditError,
+                    _ensure_utc,
+                    classify_nav_target_mode,
+                    extract_latest_non_futu_mutation_utc,
+                )
+
+                _bj_tz = ZoneInfo("Asia/Shanghai")
+
+                def _clock_now() -> datetime:
+                    if callable(now_utc_factory):
+                        return _ensure_utc(now_utc_factory())
+                    if now_utc is not None:
+                        return _ensure_utc(now_utc)
+                    return datetime.now(_tz.utc)
+
+                def _contiguous_prior_recoverable(active_issues: Sequence[Mapping[str, Any]]) -> list[date]:
+                    """Finding 04: Return ONLY contiguous missed/failed dates strictly BEFORE any non_final/calendar_unknown/intent blocker."""
+                    out: list[date] = []
+                    for iss in active_issues:
+                        d_str = str(iss.get("date") or "")
+                        if d_str >= resolved_nav_date.isoformat():
+                            break
+                        if iss.get("status") in {"missed", "failed"}:
+                            out.append(date.fromisoformat(d_str))
+                        else:
+                            break
+                    return out
+
+                is_explicit_date = nav_date is not None and str(nav_date) != "auto"
+                futu_profiles = dict(_cfg.get("futu.profiles") or {})
+
+                # Phase 1b: Time-sensitive (<09:00) market-close check & valuation capture across ALL ready NAV accounts.
+                # Per-account exception boundary guarantees one broken account never aborts other accounts (Finding 08).
+                phase1_captures: Dict[str, Dict[str, Any]] = {}
+                phase1_modes: Dict[str, Dict[str, Any]] = {}
                 for target_account in ready_accounts:
-                    items_by_account[target_account] = self._run_account(
-                        target_account=target_account,
-                        resolved_nav_date=resolved_nav_date,
-                        dry_run=dry_run,
-                        confirm=confirm,
-                        overwrite_existing=overwrite_existing,
-                        price_timeout=price_timeout,
-                        use_bulk_persist=use_bulk_persist,
-                        sync_futu_cash_mmf=sync_futu_cash_mmf,
-                        resolved_sync_futu_dry_run=resolved_sync_futu_dry_run,
-                        resolved_run_id=resolved_run_id,
-                        run_quote_pool=run_quote_pool,
-                        valuation_ref=valuation_ref,
-                        job_calendar=job_calendar,
+                    if target_account in failed_sync_accounts:
+                        s_info = futu_sync_results.get(target_account) or {}
+                        items_by_account[target_account] = {
+                            "success": False,
+                            "status": "futu_sync_failed",
+                            "account": target_account,
+                            "date": resolved_nav_date.isoformat(),
+                            "error": str(s_info.get("error") or "Futu holdings sync failed"),
+                            "futu_sync": s_info,
+                        }
+                        continue
+                    try:
+                        p1_now = _clock_now()
+                        acct_holdings = (
+                            self.storage.get_holdings(account=target_account, include_empty=False) or []
+                            if callable(getattr(self.storage, "get_holdings", None))
+                            else []
+                        )
+                        acct_meta = None
+                        accounts_repo = getattr(self.storage, "accounts", None)
+                        if accounts_repo is not None and callable(getattr(accounts_repo, "get_account", None)):
+                            acct_meta = accounts_repo.get_account(target_account)
+                        latest_mut = None
+                        audit_err = None
+                        try:
+                            latest_mut = extract_latest_non_futu_mutation_utc(self.storage, target_account)
+                        except NonFutuMutationAuditError as exc:
+                            audit_err = str(exc)
+
+                        futu_checker = None
+                        if target_account in futu_profiles or any(
+                            str(getattr(h, "broker", "") or "").strip() == "富途" for h in acct_holdings
+                        ):
+                            def _make_futu_checker(acct=target_account, holds=acct_holdings, now_dt=p1_now):
+                                return lambda: FutuSyncEvidenceStore().require_nav_capture(
+                                    acct,
+                                    resolved_nav_date,
+                                    holds,
+                                    calendar=job_calendar,
+                                    now_utc=now_dt,
+                                )
+
+                            futu_checker = _make_futu_checker()
+
+                        mode_info = classify_nav_target_mode(
+                            nav_date=resolved_nav_date,
+                            run_now_utc=p1_now,
+                            account=target_account,
+                            account_holdings=acct_holdings,
+                            account_meta=acct_meta,
+                            latest_non_futu_mutation_bj=latest_mut,
+                            non_futu_mutation_audit_error=audit_err,
+                            calendar=job_calendar,
+                            is_explicit_date=is_explicit_date,
+                            futu_profiles=futu_profiles,
+                            futu_sync_failed=(target_account in failed_sync_accounts),
+                            futu_capture_checker=futu_checker,
+                        )
+                        phase1_modes[target_account] = mode_info
+                        if mode_info["mode"] in {"not_due_market_open", "calendar_unknown"}:
+                            items_by_account[target_account] = {
+                                "success": mode_info["mode"] == "not_due_market_open",
+                                "status": mode_info["mode"],
+                                "account": target_account,
+                                "date": resolved_nav_date.isoformat(),
+                                "reason": mode_info["reason"],
+                                "target_mode": mode_info,
+                            }
+                            continue
+                        if mode_info["mode"] == "routine_current_capture":
+                            cap = self._capture_phase1_valuation(
+                                target_account=target_account,
+                                resolved_nav_date=resolved_nav_date,
+                                resolved_run_id=resolved_run_id,
+                                job_calendar=job_calendar,
+                                price_timeout=price_timeout,
+                                dry_run=dry_run,
+                                confirm=confirm,
+                                run_quote_pool=run_quote_pool,
+                                now_utc=p1_now,
+                            )
+                            phase1_captures[target_account] = cap
+                            if cap.get("success") and operation_state_store is not None and not dry_run and confirm:
+                                operation_state_store.record_nav_run_ledger_entry(
+                                    run_id=f"{resolved_run_id}:{target_account}:phase1",
+                                    account=target_account,
+                                    nav_date=resolved_nav_date.isoformat(),
+                                    trigger_source="scheduled_morning",
+                                    status="captured_pending_prior_gap",
+                                    valuation_ref=cap.get("valuation_ref"),
+                                )
+                    except Exception as exc:
+                        items_by_account[target_account] = {
+                            "success": False,
+                            "status": "phase1_account_error",
+                            "reason_code": "phase1_account_error",
+                            "account": target_account,
+                            "date": resolved_nav_date.isoformat(),
+                            "error": str(exc) or exc.__class__.__name__,
+                        }
+
+                # Phase 2: Per-account isolated chronological recovery & formal settlement (can run past 09:00!).
+                for target_account in ready_accounts:
+                    if target_account in items_by_account:
+                        continue
+                    try:
+                        p2_now = _clock_now()
+                        p2_run_date = _coerce_date(run_date) if run_date is not None else p2_now.astimezone(_bj_tz).date()
+                        cap = phase1_captures.get(target_account)
+                        mode_info = phase1_modes.get(target_account) or {}
+                        recovery_result = None
+                        prior_block_date = None
+
+                        from src.app.nav_coverage_audit_service import NavCoverageAuditService
+
+                        cov_auditor = (
+                            gap_recovery_service.coverage_service
+                            if gap_recovery_service is not None
+                            else NavCoverageAuditService(
+                                storage=self.storage,
+                                operation_state_store=operation_state_store,
+                                calendar=job_calendar,
+                            )
+                        )
+                        cov_before = cov_auditor.audit_account_readonly(
+                            target_account,
+                            run_date=p2_run_date,
+                            now_utc=p2_now,
+                            calendar=job_calendar,
+                        )
+                        active_before = list(cov_before.get("active_segment_issues") if "active_segment_issues" in cov_before else (cov_before.get("issues") or ()))
+                        prior_issues = [
+                            iss for iss in active_before
+                            if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                        ]
+                        has_open_intent = any(
+                            iss.get("status") == "pending_recovery_intent"
+                            for iss in prior_issues
+                        ) or bool(
+                            operation_state_store is not None
+                            and operation_state_store.list_open_nav_recovery_intents(target_account)
+                        )
+                        if prior_issues or has_open_intent:
+                            if gap_recovery_service is not None:
+                                prior_missed = _contiguous_prior_recoverable(prior_issues)
+                                if has_open_intent or prior_missed:
+                                    recovery_result = gap_recovery_service.recover_account(
+                                        account=target_account,
+                                        run_id=f"{resolved_run_id}:{target_account}:recovery",
+                                        run_date=p2_run_date,
+                                        now_utc=p2_now,
+                                        calendar=job_calendar,
+                                        dry_run=dry_run,
+                                        confirm=confirm,
+                                        automatic=True,
+                                        target_dates=None if has_open_intent else prior_missed,
+                                        before_date=resolved_nav_date,
+                                    )
+                                cov_after = cov_auditor.audit_account_readonly(
+                                    target_account,
+                                    run_date=p2_run_date,
+                                    now_utc=p2_now,
+                                    calendar=job_calendar,
+                                )
+                                active_after = list(cov_after.get("active_segment_issues") if "active_segment_issues" in cov_after else (cov_after.get("issues") or ()))
+                                remaining_prior = [
+                                    iss for iss in active_after
+                                    if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                                ]
+                            else:
+                                remaining_prior = prior_issues
+                            if remaining_prior:
+                                prior_block_date = str(remaining_prior[0]["date"])
+                            elif has_open_intent and gap_recovery_service is None:
+                                prior_block_date = resolved_nav_date.isoformat()
+
+                        if prior_block_date is not None:
+                            archived_ref = (cap or {}).get("valuation_ref") if (cap and cap.get("success")) else None
+                            items_by_account[target_account] = {
+                                "success": False,
+                                "status": "blocked_by_prior_gap",
+                                "account": target_account,
+                                "date": resolved_nav_date.isoformat(),
+                                "upstream_gap_date": prior_block_date,
+                                "valuation_ref": archived_ref,
+                                **({"capture_status": cap.get("status"), "capture_error": cap.get("error")} if (cap and not cap.get("success")) else {}),
+                                "error": (
+                                    f"存在未解决的前序缺口 {prior_block_date}，当日正式结算已阻断（已保留采集证据）"
+                                    if archived_ref
+                                    else f"存在未解决的前序缺口 {prior_block_date}，当日正式结算已阻断"
+                                ),
+                                "recovery": recovery_result,
+                            }
+                            if operation_state_store is not None and not dry_run:
+                                operation_state_store.record_nav_run_ledger_entry(
+                                    run_id=f"{resolved_run_id}:{target_account}",
+                                    account=target_account,
+                                    nav_date=resolved_nav_date.isoformat(),
+                                    trigger_source="scheduled_morning",
+                                    status="blocked_by_prior_gap",
+                                    error_code="blocked_by_prior_gap",
+                                    error_message=f"blocked by prior gap {prior_block_date}",
+                                    valuation_ref=archived_ref,
+                                    upstream_gap_date=prior_block_date,
+                                )
+                            continue
+
+                        if cap is not None and not cap.get("success"):
+                            items_by_account[target_account] = cap
+                            continue
+
+                        # Defense-in-depth: re-read resolved_nav_date after prior recovery/intent resume
+                        # so today is NEVER settled twice!
+                        if not overwrite_existing and not dry_run:
+                            live_today = self.storage.get_nav_on_date(target_account, resolved_nav_date)
+                            if live_today is not None:
+                                live_fin = evaluate_nav_finality(
+                                    dict(live_today.details or {}),
+                                    target_date=resolved_nav_date,
+                                )
+                                if live_fin.eligible:
+                                    items_by_account[target_account] = {
+                                        "success": True,
+                                        "status": "skipped_existing_nav",
+                                        "account": target_account,
+                                        "date": resolved_nav_date.isoformat(),
+                                        "record_id": live_today.record_id,
+                                        "nav": live_today.nav,
+                                        **({"prior_recovery": recovery_result} if recovery_result is not None else {}),
+                                    }
+                                    continue
+
+                        if mode_info.get("mode") == "historical_evidence_required":
+                            if gap_recovery_service is not None:
+                                hist_res = gap_recovery_service.recover_account(
+                                    account=target_account,
+                                    run_id=f"{resolved_run_id}:{target_account}:historical",
+                                    run_date=p2_run_date,
+                                    now_utc=p2_now,
+                                    calendar=job_calendar,
+                                    dry_run=dry_run,
+                                    confirm=confirm,
+                                    automatic=True,
+                                    target_dates=[resolved_nav_date],
+                                )
+                                items_by_account[target_account] = {
+                                    **hist_res,
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "target_mode": mode_info,
+                                }
+                            else:
+                                items_by_account[target_account] = {
+                                    "success": False,
+                                    "status": "historical_evidence_required",
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "reason": mode_info.get("reason"),
+                                    "error": f"当日需历史证据路径（{mode_info.get('reason')}），拒绝例行实时采集",
+                                    "target_mode": mode_info,
+                                }
+                            continue
+
+                        # Settle formally reusing Phase 1 sealed valuation_ref (safe even past 09:00!).
+                        settled = self._run_account(
+                            target_account=target_account,
+                            resolved_nav_date=resolved_nav_date,
+                            dry_run=dry_run,
+                            confirm=confirm,
+                            overwrite_existing=overwrite_existing,
+                            price_timeout=price_timeout,
+                            use_bulk_persist=use_bulk_persist,
+                            sync_futu_cash_mmf=False,
+                            resolved_sync_futu_dry_run=True,
+                            resolved_run_id=resolved_run_id,
+                            run_quote_pool=run_quote_pool,
+                            valuation_ref=(cap or {}).get("valuation_ref") if (not dry_run and confirm) else None,
+                            job_calendar=job_calendar,
+                        )
+                        if recovery_result is not None:
+                            settled["prior_recovery"] = recovery_result
+                        items_by_account[target_account] = settled
+                    except Exception as exc:
+                        items_by_account[target_account] = {
+                            "success": False,
+                            "status": "phase2_account_error",
+                            "reason_code": "phase2_account_error",
+                            "account": target_account,
+                            "date": resolved_nav_date.isoformat(),
+                            "error": str(exc) or exc.__class__.__name__,
+                        }
+            else:
+                from datetime import timezone as _tz
+                from zoneinfo import ZoneInfo
+                from src import config as _cfg
+                from src.app.historical_nav_evidence_builder import (
+                    NonFutuMutationAuditError,
+                    _ensure_utc,
+                    classify_nav_target_mode,
+                    extract_latest_non_futu_mutation_utc,
+                )
+                from src.app.nav_coverage_audit_service import NavCoverageAuditService
+
+                _bj_tz = ZoneInfo("Asia/Shanghai")
+                is_explicit_date = nav_date is not None and str(nav_date) != "auto"
+                if callable(now_utc_factory):
+                    eff_now = _ensure_utc(now_utc_factory())
+                elif self.option_close_now_utc is not None:
+                    eff_now = _ensure_utc(self.option_close_now_utc)
+                elif now_utc is not None:
+                    eff_now = _ensure_utc(now_utc)
+                elif run_date is not None and (dry_run or not is_explicit_date):
+                    # HTTP & CLI write endpoints already reject external run_date/now_utc (422 / SystemExit).
+                    # Only dry_run previews or internal Python auto-date callers with an injected run_date may anchor to it.
+                    rd = _coerce_date(run_date)
+                    eff_now = datetime(rd.year, rd.month, rd.day, 8, 30, tzinfo=_bj_tz).astimezone(_tz.utc)
+                else:
+                    eff_now = datetime.now(_tz.utc)
+                eff_run_date = (
+                    _coerce_date(run_date)
+                    if (run_date is not None and (dry_run or not is_explicit_date))
+                    else eff_now.astimezone(_bj_tz).date()
+                )
+                futu_profiles = dict(_cfg.get("futu.profiles") or {})
+
+                cov_svc = None
+                if gap_recovery_service is not None:
+                    cov_svc = gap_recovery_service.coverage_service
+                elif operation_state_store is not None:
+                    cov_svc = NavCoverageAuditService(
+                        storage=self.storage,
+                        operation_state_store=operation_state_store,
+                        calendar=job_calendar,
                     )
+
+                for target_account in ready_accounts:
+                    if target_account in failed_sync_accounts:
+                        s_info = futu_sync_results.get(target_account) or {}
+                        items_by_account[target_account] = {
+                            "success": False,
+                            "status": "futu_sync_failed",
+                            "account": target_account,
+                            "date": resolved_nav_date.isoformat(),
+                            "error": str(s_info.get("error") or "Futu holdings sync failed"),
+                            "futu_sync": s_info,
+                        }
+                        continue
+                    try:
+                        acct_holdings = (
+                            self.storage.get_holdings(account=target_account, include_empty=False) or []
+                            if callable(getattr(self.storage, "get_holdings", None))
+                            else []
+                        )
+                        acct_meta = None
+                        accounts_repo = getattr(self.storage, "accounts", None)
+                        if accounts_repo is not None and callable(getattr(accounts_repo, "get_account", None)):
+                            acct_meta = accounts_repo.get_account(target_account)
+
+                        # 1. Active-segment prior-gap check (applies even when overwrite_existing=True; fail-closed on read error!)
+                        if cov_svc is not None:
+                            try:
+                                cov_now = cov_svc.audit_account_readonly(
+                                    target_account,
+                                    run_date=eff_run_date,
+                                    now_utc=eff_now,
+                                    calendar=job_calendar,
+                                )
+                            except Exception as cov_exc:
+                                items_by_account[target_account] = {
+                                    "success": False,
+                                    "status": "prior_gap_audit_failed",
+                                    "reason_code": "prior_gap_audit_failed",
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "error": f"前序缺口核对读取失败（fail-closed）: {cov_exc}",
+                                }
+                                continue
+                            active_issues = list(
+                                cov_now.get("active_segment_issues")
+                                if "active_segment_issues" in cov_now
+                                else (cov_now.get("issues") or ())
+                            )
+                            prior_issues = [
+                                iss for iss in active_issues
+                                if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                            ]
+                            if prior_issues:
+                                upstream_gap = str(prior_issues[0]["date"])
+                                items_by_account[target_account] = {
+                                    "success": False,
+                                    "status": "blocked_by_prior_gap",
+                                    "reason_code": "blocked_by_prior_gap",
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "upstream_gap_date": upstream_gap,
+                                    "error": f"存在未解决的前序缺口 {upstream_gap}，禁止跨过缺口直接结算 {resolved_nav_date.isoformat()}",
+                                }
+                                continue
+
+                        # 2. Target-mode & market-close gate (never bypassed by overwrite_existing!)
+                        if enforce_target_mode_gate:
+                            latest_mut = None
+                            audit_err = None
+                            try:
+                                latest_mut = extract_latest_non_futu_mutation_utc(self.storage, target_account)
+                            except NonFutuMutationAuditError as exc:
+                                audit_err = str(exc)
+                            mode_info = classify_nav_target_mode(
+                                nav_date=resolved_nav_date,
+                                run_now_utc=eff_now,
+                                account=target_account,
+                                account_holdings=acct_holdings,
+                                account_meta=acct_meta,
+                                latest_non_futu_mutation_bj=latest_mut,
+                                non_futu_mutation_audit_error=audit_err,
+                                calendar=job_calendar,
+                                is_explicit_date=is_explicit_date,
+                                futu_profiles=futu_profiles,
+                                futu_sync_failed=(target_account in failed_sync_accounts),
+                            )
+                            if mode_info["mode"] in {"not_due_market_open", "calendar_unknown"}:
+                                items_by_account[target_account] = {
+                                    "success": mode_info["mode"] == "not_due_market_open",
+                                    "status": mode_info["mode"],
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "reason": mode_info["reason"],
+                                    "target_mode": mode_info,
+                                }
+                                continue
+                            if (
+                                valuation_ref is None
+                                and mode_info["mode"] == "historical_evidence_required"
+                            ):
+                                items_by_account[target_account] = {
+                                    "success": False,
+                                    "status": "historical_evidence_required",
+                                    "reason_code": mode_info.get("reason") or "historical_evidence_required",
+                                    "account": target_account,
+                                    "date": resolved_nav_date.isoformat(),
+                                    "reason": mode_info["reason"],
+                                    "error": f"目标日需历史证据路径（{mode_info['reason']}），禁止实时持仓/行情代填",
+                                    "target_mode": mode_info,
+                                }
+                                continue
+
+                        items_by_account[target_account] = self._run_account(
+                            target_account=target_account,
+                            resolved_nav_date=resolved_nav_date,
+                            dry_run=dry_run,
+                            confirm=confirm,
+                            overwrite_existing=overwrite_existing,
+                            price_timeout=price_timeout,
+                            use_bulk_persist=use_bulk_persist,
+                            sync_futu_cash_mmf=sync_futu_cash_mmf,
+                            resolved_sync_futu_dry_run=resolved_sync_futu_dry_run,
+                            resolved_run_id=resolved_run_id,
+                            run_quote_pool=run_quote_pool,
+                            valuation_ref=valuation_ref,
+                            job_calendar=job_calendar,
+                        )
+                    except Exception as exc:
+                        items_by_account[target_account] = {
+                            "success": False,
+                            "status": "account_run_error",
+                            "reason_code": "account_run_error",
+                            "account": target_account,
+                            "date": resolved_nav_date.isoformat(),
+                            "error": str(exc) or exc.__class__.__name__,
+                        }
+
+        # Finding 08: Even when target date already has a final record (skipped_existing_nav),
+        # STILL audit prior active-segment gaps (and trigger Phase 2 recovery in scheduled_morning if authorized!).
+        if gap_recovery_service is not None or operation_state_store is not None:
+            from datetime import timezone as _tz
+            from zoneinfo import ZoneInfo
+            from src.app.historical_nav_evidence_builder import _ensure_utc
+            from src.app.nav_coverage_audit_service import NavCoverageAuditService
+
+            _bj_tz = ZoneInfo("Asia/Shanghai")
+            audit_now = (
+                _ensure_utc(now_utc_factory())
+                if callable(now_utc_factory)
+                else (_ensure_utc(now_utc) if now_utc is not None else datetime.now(_tz.utc))
+            )
+            audit_run_date = _coerce_date(run_date) if run_date is not None else audit_now.astimezone(_bj_tz).date()
+            audit_svc = (
+                gap_recovery_service.coverage_service
+                if gap_recovery_service is not None
+                else NavCoverageAuditService(
+                    storage=self.storage,
+                    operation_state_store=operation_state_store,
+                    calendar=job_calendar,
+                )
+            )
+            for target_account in target_accounts:
+                item = items_by_account.get(target_account)
+                if not isinstance(item, dict) or item.get("status") != "skipped_existing_nav":
+                    continue
+                try:
+                    cov_skip = audit_svc.audit_account_readonly(
+                        target_account,
+                        run_date=audit_run_date,
+                        now_utc=audit_now,
+                        calendar=job_calendar,
+                    )
+                    active_skip = list(
+                        cov_skip.get("active_segment_issues")
+                        if "active_segment_issues" in cov_skip
+                        else (cov_skip.get("issues") or ())
+                    )
+                    prior_skip = [
+                        iss for iss in active_skip
+                        if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                    ]
+                    has_open_skip_intent = any(
+                        iss.get("status") == "pending_recovery_intent"
+                        for iss in prior_skip
+                    ) or bool(
+                        operation_state_store is not None
+                        and operation_state_store.list_open_nav_recovery_intents(target_account)
+                    )
+                    if prior_skip or has_open_skip_intent:
+                        if prior_skip:
+                            item["prior_gaps_detected"] = [str(i["date"]) for i in prior_skip]
+                            item["upstream_gap_date"] = str(prior_skip[0]["date"])
+                        if scheduled_morning and gap_recovery_service is not None:
+                            contiguous = []
+                            for iss in prior_skip:
+                                if iss.get("status") in {"missed", "failed"}:
+                                    contiguous.append(date.fromisoformat(str(iss["date"])))
+                                else:
+                                    break
+                            if has_open_skip_intent or contiguous:
+                                item["prior_recovery"] = gap_recovery_service.recover_account(
+                                    account=target_account,
+                                    run_id=f"{resolved_run_id}:{target_account}:prior-recovery",
+                                    run_date=audit_run_date,
+                                    now_utc=audit_now,
+                                    calendar=job_calendar,
+                                    dry_run=dry_run,
+                                    confirm=confirm,
+                                    automatic=True,
+                                    target_dates=None if has_open_skip_intent else contiguous,
+                                )
+                except Exception as skip_exc:
+                    item["prior_recovery_error"] = str(skip_exc) or skip_exc.__class__.__name__
+                    item["prior_recovery"] = {
+                        "success": False,
+                        "status": "prior_recovery_failed",
+                        "error": str(skip_exc) or skip_exc.__class__.__name__,
+                    }
+
+        if scheduled_morning:
+            sync_only_failures = {
+                acct: res
+                for acct, res in futu_sync_results.items()
+                if acct not in items_by_account and res.get("success") is False
+            }
 
         items = [items_by_account[target_account] for target_account in target_accounts]
 
@@ -638,14 +1507,31 @@ class DailyNavJobService:
             "holdings_confirmation_required",
             "holdings_evidence_unavailable",
             "holdings_preflight_failed",
+            "blocked_by_prior_gap",
+            "prior_gap_audit_failed",
+            "historical_evidence_required",
+            "calendar_unknown",
+            "cash_flow_dataset_blocked",
+            "futu_sync_failed",
+            "futu_capture_fx_missing",
         }
-        has_blocker = any(str(item.get("status")) in blocking_statuses or item.get("success") is False for item in items)
+        has_sync_only_failure = bool(sync_only_failures)
+        has_blocker = has_sync_only_failure or any(
+            str(item.get("status")) in blocking_statuses
+            or item.get("success") is False
+            or (
+                isinstance(item.get("prior_recovery"), dict)
+                and item["prior_recovery"].get("success") is False
+            )
+            or bool(item.get("prior_recovery_error"))
+            for item in items
+        )
         if not has_blocker:
             status = "completed"
-        elif len(items) == 1 and items[0].get("status") in {"partial", "recovery_required"}:
+        elif len(items) == 1 and items[0].get("status") in {"partial", "recovery_required", "blocked_by_prior_gap"}:
             status = str(items[0]["status"])
         else:
-            status = "failed" if len(items) == 1 else "partial"
+            status = "failed" if len(items) == 1 and not has_sync_only_failure else "partial"
 
         payload = {
             "success": not has_blocker,
@@ -664,6 +1550,11 @@ class DailyNavJobService:
             "pricing_summary": run_quote_pool.summary(),
             "global_holdings_preflight": global_preflight,
         }
+        if scheduled_morning:
+            payload["scheduled_morning"] = True
+            payload["futu_sync_results"] = futu_sync_results
+            if has_sync_only_failure:
+                payload["sync_only_failures"] = sync_only_failures
         if excluded_accounts:
             payload["excluded_accounts"] = excluded_accounts
         return payload

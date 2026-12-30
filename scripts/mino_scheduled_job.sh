@@ -111,6 +111,7 @@ if [[ "$MODE" == "morning-resume" ]]; then
     echo "nav.accounts is not explicitly configured; morning-resume aborted without writes" >&2
     exit 1
   fi
+  export MINO_SCHEDULED_MORNING=1
   exec "$MINO_BIN" admin job daily-job --accounts "$NAV_ACCOUNTS" --write --confirm --json --no-service
 fi
 
@@ -119,18 +120,35 @@ if [[ "$MODE" == "morning" ]]; then
     echo "nav.accounts is not explicitly configured; morning job aborted before Futu sync or NAV writes" >&2
     exit 1
   fi
+  failed_futu=""
   if [[ -n "$FUTU_ACCOUNTS" ]]; then
-    sync_failed=0
     IFS=',' read -r -a futu_list <<< "$FUTU_ACCOUNTS"
     for acct in "${futu_list[@]}"; do
-      "$MINO_BIN" admin audit futu sync --account "$acct" --write --confirm --json --no-service || sync_failed=1
+      if ! "$MINO_BIN" admin audit futu sync --account "$acct" --write --confirm --json --no-service; then
+        echo "Futu holdings sync failed for account $acct; continuing isolated NAV accounts" >&2
+        if [[ -z "$failed_futu" ]]; then
+          failed_futu="$acct"
+        else
+          failed_futu="${failed_futu},${acct}"
+        fi
+      fi
     done
-    if [[ "$sync_failed" -ne 0 ]]; then
-      echo "Futu holdings sync failed; NAV job was not started" >&2
-      exit 1
-    fi
   fi
-  exec "$MINO_BIN" admin job daily-job --accounts "$NAV_ACCOUNTS" --write --confirm --json --no-service
+  export MINO_SCHEDULED_MORNING=1
+  if [[ -n "$failed_futu" ]]; then
+    export MINO_FAILED_FUTU_ACCOUNTS="$failed_futu"
+  else
+    unset MINO_FAILED_FUTU_ACCOUNTS || true
+  fi
+  nav_rc=0
+  "$MINO_BIN" admin job daily-job --accounts "$NAV_ACCOUNTS" --write --confirm --json --no-service || nav_rc=$?
+  if [[ "$nav_rc" -ne 0 ]]; then
+    exit "$nav_rc"
+  fi
+  if [[ -n "$failed_futu" ]]; then
+    exit 1
+  fi
+  exit 0
 fi
 
 if [[ "$MODE" == "evening" ]]; then

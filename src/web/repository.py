@@ -91,7 +91,92 @@ def group_category(row):
     return 'cash_and_mmf' if kind in ('cash', 'mmf') else kind
 
 
-def gap(previous, current, *, calendar_verified_hint=False):
+def _compute_next_schedule_run_bj(
+    now_utc: datetime,
+    *,
+    hour: int,
+    minute: int,
+    iso_weekdays: tuple[int, ...],
+    tz_name: str = 'Asia/Shanghai',
+) -> str | None:
+    """Pure stdlib computation of the next Beijing-time scheduled run strictly after now_utc."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        sched_tz = ZoneInfo(str(tz_name or 'Asia/Shanghai'))
+    except Exception:
+        return None
+    now_local = now_utc.astimezone(sched_tz)
+    valid_days = {int(d) for d in iso_weekdays if 1 <= int(d) <= 7}
+    if not valid_days:
+        return None
+    for offset in range(0, 15):
+        cand_date = now_local.date() + timedelta(days=offset)
+        if cand_date.isoweekday() not in valid_days:
+            continue
+        cand_dt = datetime(cand_date.year, cand_date.month, cand_date.day, int(hour), int(minute), 0, tzinfo=sched_tz)
+        if cand_dt > now_local:
+            return cand_dt.astimezone(BEIJING).isoformat()
+    return None
+
+
+def _refresh_schedule_state_projection(schedule_state, *, now_utc: datetime):
+    """Refresh expired next_run_at_bj ONLY from persisted verified schedule rules; otherwise report unknown (None)."""
+    if not isinstance(schedule_state, dict):
+        return schedule_state
+    sc = dict(schedule_state)
+    details = dict(sc.get('details') or {}) if isinstance(sc.get('details'), dict) else {}
+    sc['details'] = details
+    status = str(sc.get('status') or '')
+    if status in ('enabled_healthy', 'legacy_disabled_present') and not sc.get('user_disabled'):
+        raw_next = details.get('next_run_at_bj') or sc.get('next_run_at_bj')
+        now_bj = now_utc.astimezone(BEIJING)
+        needs_refresh = True
+        if isinstance(raw_next, str) and raw_next.strip():
+            try:
+                parsed_next = datetime.fromisoformat(raw_next.strip().replace('Z', '+00:00'))
+                if parsed_next.tzinfo is None:
+                    parsed_next = parsed_next.replace(tzinfo=BEIJING)
+                if parsed_next.astimezone(BEIJING) > now_bj:
+                    needs_refresh = False
+                    sc['next_run_at_bj'] = raw_next.strip()
+                    details['next_run_at_bj'] = raw_next.strip()
+            except ValueError:
+                needs_refresh = True
+        if needs_refresh:
+            rule_verified = details.get('rule_verified') is not False
+            raw_hour = details.get('hour')
+            raw_minute = details.get('minute')
+            raw_wd = details.get('iso_weekdays')
+            has_verified_rule = (
+                rule_verified
+                and isinstance(raw_hour, int) and not isinstance(raw_hour, bool)
+                and isinstance(raw_minute, int) and not isinstance(raw_minute, bool)
+                and isinstance(raw_wd, (list, tuple)) and len(raw_wd) > 0
+            )
+            if has_verified_rule:
+                iso_wd = tuple(int(w) for w in raw_wd)
+                tz_name = str(details.get('timezone') or 'Asia/Shanghai')
+                fresh_next = _compute_next_schedule_run_bj(
+                    now_utc,
+                    hour=raw_hour,
+                    minute=raw_minute,
+                    iso_weekdays=iso_wd,
+                    tz_name=tz_name,
+                )
+                sc['next_run_at_bj'] = fresh_next
+                details['next_run_at_bj'] = fresh_next
+                if fresh_next is None:
+                    sc['next_run_unknown'] = True
+            else:
+                # Never fabricate default Mon..Sat 08:10 when real schedule rule is absent or unverified!
+                sc['next_run_at_bj'] = None
+                details['next_run_at_bj'] = None
+                sc['next_run_unknown'] = True
+    return sc
+
+
+def gap(previous, current, *, calendar_verified_hint=False, calendar=None):
     missing = []
     if previous:
         day = date.fromisoformat(previous) + timedelta(days=1)
@@ -109,13 +194,274 @@ def gap(previous, current, *, calendar_verified_hint=False):
     if calendar_verified_hint:
         return {'gap_type': 'holiday_bridge', 'is_anomalous_gap': False, 'gap_dates': [],
                 'holiday_dates': missing, 'calendar_verified': True, 'previous_nav_date': previous}
+    if calendar is not None:
+        confirmed_holidays = []
+        remaining_missing = []
+        for day_str in missing:
+            day_obj = date.fromisoformat(day_str)
+            if callable(getattr(calendar, "explain", None)):
+                explained = calendar.explain(day_obj) or {}
+                is_bday = explained.get("business_day")
+                if is_bday is None:
+                    is_bday = explained.get("is_business_day")
+            elif callable(getattr(calendar, "is_business_day", None)):
+                is_bday = calendar.is_business_day(day_obj)
+            else:
+                is_bday = None
+            if is_bday is False:
+                confirmed_holidays.append(day_str)
+            else:
+                remaining_missing.append(day_str)
+        if not remaining_missing:
+            return {'gap_type': 'holiday_bridge', 'is_anomalous_gap': False, 'gap_dates': [],
+                    'holiday_dates': confirmed_holidays, 'calendar_verified': True, 'previous_nav_date': previous}
+        missing = remaining_missing
     return {'gap_type': 'weekday_gap', 'is_anomalous_gap': True, 'gap_dates': missing,
             'calendar_verified': False, 'previous_nav_date': previous}
 
 
 class WebRepository:
-    def __init__(self, settings):
+    def __init__(self, settings, *, now_utc_factory=None, run_date_factory=None):
         self.settings = settings
+        self.now_utc_factory = now_utc_factory
+        self.run_date_factory = run_date_factory
+
+    def _read_nav_coverage_op_state_readonly(self, account):
+        """Pure stdlib read-only loader for nav coverage operation_state tables (corrupt-DB tolerant)."""
+        from pathlib import Path
+
+        empty = {
+            'ledger_entries': [],
+            'ledger_latest_id': 0,
+            'open_intents': [],
+            'recovery_policy': None,
+            'schedule_state': None,
+            'cached_snapshot': None,
+        }
+        op_path = self.settings.operation_state_db_path
+        if op_path is None or not Path(op_path).is_file():
+            return empty
+        try:
+            with readonly(op_path) as oc:
+                tables = {
+                    row[0]
+                    for row in oc.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                result = dict(empty)
+                if 'nav_run_ledger' in tables:
+                    max_row = oc.execute(
+                        'SELECT COALESCE(MAX(ledger_id), 0) FROM nav_run_ledger WHERE account=?',
+                        (account,),
+                    ).fetchone()
+                    result['ledger_latest_id'] = int(max_row[0] or 0) if max_row else 0
+                    rows = objects(
+                        oc,
+                        'SELECT ledger_id, account, nav_date, run_id, trigger_source, status, error_code, error_message, '
+                        'valuation_ref, upstream_gap_date, recorded_at_utc '
+                        'FROM nav_run_ledger WHERE account=? ORDER BY ledger_id DESC LIMIT 400',
+                        (account,),
+                    )
+                    result['ledger_entries'] = rows
+                if 'nav_recovery_intents' in tables:
+                    result['open_intents'] = objects(
+                        oc,
+                        "SELECT intent_id, account, gap_date, state, plan_digest, valuation_ref, "
+                        "error_code, error_message, updated_at_utc "
+                        "FROM nav_recovery_intents WHERE account=? AND state IN ('planned','applying','conflict_blocked','failed') "
+                        "ORDER BY gap_date ASC",
+                        (account,),
+                    )
+                if 'nav_account_recovery_policy' in tables:
+                    pol_rows = objects(
+                        oc,
+                        'SELECT account, auto_recovery_enabled, explicit_override, updated_at_utc, updated_by, reason '
+                        'FROM nav_account_recovery_policy WHERE account=?',
+                        (account,),
+                    )
+                    if pol_rows:
+                        pol = dict(pol_rows[0])
+                        pol['auto_recovery_enabled'] = bool(pol.get('auto_recovery_enabled'))
+                        pol['explicit_override'] = bool(pol.get('explicit_override'))
+                        result['recovery_policy'] = pol
+                if 'nav_schedule_state' in tables:
+                    sched_rows = objects(
+                        oc,
+                        'SELECT status, user_disabled, user_disabled_at_utc, backend, unit_id, '
+                        'last_error, last_verified_at_utc, details_json '
+                        'FROM nav_schedule_state WHERE singleton_id=1 LIMIT 1',
+                    )
+                    if sched_rows:
+                        sc = dict(sched_rows[0])
+                        sc['user_disabled'] = bool(sc.get('user_disabled'))
+                        sc['details'] = detail_json(sc.get('details_json')) or {}
+                        result['schedule_state'] = sc
+                if 'nav_coverage_snapshots' in tables:
+                    snap_rows = objects(
+                        oc,
+                        'SELECT account, as_of_date, nav_write_seq, ledger_latest_id, open_intent_count, '
+                        'latest_final_date, overall_status, payload_json, updated_at_utc '
+                        'FROM nav_coverage_snapshots WHERE account=?',
+                        (account,),
+                    )
+                    if snap_rows:
+                        sp = dict(snap_rows[0])
+                        sp['payload'] = detail_json(sp.get('payload_json')) or {}
+                        result['cached_snapshot'] = sp
+                return result
+        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, AttributeError):
+            return empty
+
+    def _nav_coverage(self, c, account, *, records=None, meta=None):
+        """Pure read-only, freshness-checked per-account NAV coverage audit (zero heavy imports, zero writes, zero Feishu)."""
+        from datetime import timezone as _tz
+        import hashlib
+        from src.domain.nav.coverage import (
+            evaluate_account_nav_coverage,
+            summarize_nav_coverage_for_overview,
+        )
+        from src.domain.nav.exchange_calendar import (
+            StaticExchangeCalendar,
+            markets_for_holdings,
+        )
+
+        now_utc = self.now_utc_factory() if callable(self.now_utc_factory) else datetime.now(_tz.utc)
+        run_date = (
+            self.run_date_factory()
+            if callable(self.run_date_factory)
+            else now_utc.astimezone(BEIJING).date()
+        )
+        nav_records = records if records is not None else self._navs(c, account)
+        acct_meta = meta if meta is not None else self._meta(c, account)
+        nav_rows = []
+        for r in nav_records:
+            raw_details = r.get('details')
+            safe_details = dict(raw_details) if isinstance(raw_details, dict) else {}
+            nav_rows.append({
+                'date': str(r['date'])[:10],
+                'record_id': r.get('record_id'),
+                'nav': r.get('nav'),
+                'details': safe_details,
+            })
+
+        holding_rows = objects(
+            c,
+            'SELECT asset_id, asset_type, currency, quantity FROM holdings WHERE account=?',
+            (account,),
+        )
+        held_objs = []
+        has_positive_holdings = False
+        for hr in holding_rows:
+            qty = holding_decimal(hr.get('quantity'))
+            if qty is not None and qty > 0:
+                has_positive_holdings = True
+            if qty is None or qty == 0:
+                continue
+            held_objs.append(
+                type(
+                    '_H',
+                    (),
+                    {
+                        'asset_id': hr.get('asset_id'),
+                        'asset_type': str(hr.get('asset_type') or 'other').lower(),
+                        'currency': hr.get('currency'),
+                        'quantity': float(qty),
+                    },
+                )()
+            )
+        has_funding = has_positive_holdings
+        if not has_funding:
+            cf_cnt = c.execute(
+                'SELECT 1 FROM cash_flow WHERE account=? LIMIT 1',
+                (account,),
+            ).fetchone()
+            has_funding = cf_cnt is not None
+        held_markets = markets_for_holdings(held_objs)
+
+        sig_items = []
+        for r in nav_rows:
+            det = r['details']
+            fin = det.get('finality') if isinstance(det, dict) else None
+            fin_status = str(fin.get('status') or '') if isinstance(fin, dict) else ''
+            snap_status = str(det.get('snapshot_status') or '') if isinstance(det, dict) else ''
+            sig_items.append((
+                r['date'],
+                str(r.get('record_id') or ''),
+                str(r.get('nav') or ''),
+                fin_status,
+                snap_status,
+            ))
+        canonical_sig = json.dumps(
+            sorted(sig_items),
+            ensure_ascii=False,
+            separators=(',', ':'),
+        )
+        nav_sig = hashlib.sha256(canonical_sig.encode('utf-8')).hexdigest()[:24]
+        try:
+            seq_row = c.execute("SELECT value FROM db_meta WHERE key = 'write_seq'").fetchone()
+            if seq_row is not None:
+                nav_sig = f"seq:{seq_row[0]}:{nav_sig}"
+        except sqlite3.Error:
+            pass
+
+        op_state = self._read_nav_coverage_op_state_readonly(account)
+        policy_row = op_state.get('recovery_policy')
+        if policy_row is not None and policy_row.get('explicit_override'):
+            auto_enabled = bool(policy_row.get('auto_recovery_enabled', False))
+        else:
+            auto_enabled = account in set(getattr(self.settings, 'nav_auto_recovery_accounts', ()) or ())
+
+        account_status = str(acct_meta.get('status') or 'active')
+        nav_enabled = bool(acct_meta.get('nav_enabled', True))
+        expected_init_state = (
+            'initialized'
+            if nav_rows
+            else (
+                'initialization_required'
+                if (has_funding and account_status == 'active' and nav_enabled)
+                else 'uninitialized_empty'
+            )
+        )
+
+        live_schedule_state = _refresh_schedule_state_projection(
+            op_state['schedule_state'],
+            now_utc=now_utc,
+        )
+
+        cached = op_state.get('cached_snapshot')
+        cached_payload = (cached.get('payload') or {}) if isinstance(cached, dict) else {}
+        cached_counts = cached_payload.get('counts') if isinstance(cached_payload, dict) else {}
+        if (
+            isinstance(cached, dict)
+            and cached.get('as_of_date') == run_date.isoformat()
+            and cached.get('nav_write_seq') == nav_sig
+            and int(cached.get('ledger_latest_id') or 0) == int(op_state['ledger_latest_id'])
+            and int(cached.get('open_intent_count') or 0) == len(op_state['open_intents'])
+            and isinstance(cached_payload, dict)
+            and cached_payload.get('initialization_state') == expected_init_state
+            and int((cached_counts or {}).get('not_due', 0)) <= 1
+        ):
+            payload = dict(cached_payload)
+            payload['auto_recovery_enabled'] = bool(auto_enabled)
+            payload['schedule_state'] = live_schedule_state
+        else:
+            # Pure zero-I/O static official exchange calendar in read-only Web (zero heavy imports / zero OpenD!)
+            op_calendar = StaticExchangeCalendar()
+            payload = evaluate_account_nav_coverage(
+                account=account,
+                nav_rows=nav_rows,
+                run_date=run_date,
+                now_utc=now_utc,
+                calendar=op_calendar,
+                held_markets=held_markets,
+                account_status=account_status,
+                nav_enabled=nav_enabled,
+                has_positive_holdings_or_funding=has_funding,
+                ledger_entries=op_state['ledger_entries'],
+                open_intents=op_state['open_intents'],
+                auto_recovery_enabled=auto_enabled,
+                schedule_state=live_schedule_state,
+            )
+        return payload, summarize_nav_coverage_for_overview(payload)
 
     def read(self, action, account=None, **params):
         if account is not None and account not in self.settings.visible_accounts:
@@ -255,6 +601,9 @@ class WebRepository:
                 'default_account': self.settings.default_account, 'accounts': items}
 
     def _navs(self, c, account):
+        from src.domain.nav.exchange_calendar import StaticExchangeCalendar
+
+        static_cal = StaticExchangeCalendar()
         records = objects(c, 'SELECT * FROM nav_history WHERE account=? ORDER BY date ASC', (account,))
         previous = None
         previous_record = None
@@ -268,7 +617,7 @@ class WebRepository:
                 or details.get('trading_calendar_verified') is True
                 or (isinstance(gap_cal, dict) and gap_cal.get('all_intermediate_closed') is True)
             )
-            record['gap_meta'] = gap(previous, record['date'], calendar_verified_hint=cal_hint)
+            record['gap_meta'] = gap(previous, record['date'], calendar_verified_hint=cal_hint, calendar=static_cal)
             record['metric_null_reasons'] = {}
             for field in NAV_FIELDS:
                 record[field] = number(record.get(field))
@@ -665,13 +1014,15 @@ class WebRepository:
                 if projected[key] is None:
                     reasons[key] = reason('VALUATION_BREAKDOWN_UNAVAILABLE')
         post = self._post_update(c, account, self._reference(latest, False))
+        _, nav_coverage_summary = self._nav_coverage(c, account, records=records, meta=meta)
         return {'success': True, 'composite_nav_supported': False, 'account': meta,
                 'snapshot_context': context | {'holdings_as_of': self._snapshots(c, account)['latest_as_of']}, 'sync_status': sync, 'latest_nav': projected,
                 'gap_meta': latest['gap_meta'] if latest else None,
                 'metric_null_reasons': latest['metric_null_reasons'] if latest else {},
                 'allocation_breakdown': allocation, 'post_snapshot_holdings_update': post,
                 'holdings_changed_after_snapshot': post['detected'], 'quality_summary': self._quality_summary(c, account),
-                'nav_blockers': self._nav_blockers(c, account)}
+                'nav_blockers': self._nav_blockers(c, account),
+                'nav_coverage_summary': nav_coverage_summary}
 
     def _nav_history(self, c, account, range='ytd', include_full_table=True, start_date=None, end_date=None):
         records = self._navs(c, account)
@@ -698,12 +1049,14 @@ class WebRepository:
             series.append({k: r[k] for k in ('date', 'nav', 'total_value', 'pnl', 'cash_flow', 'daily_nav_change')} | r['gap_meta'] | {
                 'period_return_pct': number((dec(r['nav'])/dec(anchor['nav'])-1)*100, 4) if anchor and dec(r['nav']) is not None and (len(selected) > 1 or r['date'] > anchor['date']) else None})
         fields = ['date', *NAV_FIELDS, 'daily_nav_change', 'finality_status', 'has_holdings_snapshot', 'gap_meta', 'metric_null_reasons']
+        nav_coverage, _ = self._nav_coverage(c, account, records=records)
         return {'success': True, 'composite_nav_supported': False, 'account': account,
                 'start_date': start_date, 'end_date': end_date,
                 'requested_range': range, 'effective_range': 'all' if fallback else range,
                 'range_fallback_reason': 'MISSING_PRIOR_YEAR_ANCHOR' if fallback else None,
                 'anchor': {'date': anchor['date'], 'nav': anchor['nav']} if anchor else None, 'series': series,
-                'table_rows': [{k: r[k] for k in fields} for r in reversed(records)] if include_full_table else None}
+                'table_rows': [{k: r[k] for k in fields} for r in reversed(records)] if include_full_table else None,
+                'nav_coverage': nav_coverage}
 
     def _cash_flows(self, c, account, year=None, flow_type=None):
         rows = objects(c, 'SELECT * FROM cash_flow WHERE account=?', (account,))

@@ -18,6 +18,7 @@ CALENDAR_FAILURE_REASONS = frozenset({
     "opend_out_of_window_date",
     "opend_query_exception",
     "opend_close_failed",
+    "calendar_out_of_coverage",
 })
 
 _RATE_LIMIT_MARKERS = (
@@ -171,11 +172,17 @@ class BusinessCalendarService:
         market_days: Optional[Callable[[date], dict[str, Optional[bool]]]] = None,
         market_days_window: Optional[Callable[..., Any]] = None,
         window_days: int = DEFAULT_WINDOW_DAYS,
+        calendar_source: Optional[str] = None,
     ):
         self.holidays = _parse_date_set(holidays)
         self._market_days = market_days
         self._market_days_window = market_days_window
         self._window_days = max(0, int(window_days))
+        self.calendar_source = calendar_source or (
+            "futu_opend"
+            if (market_days is not None or market_days_window is not None)
+            else "offline_holidays"
+        )
         self._market_cache: dict[str, dict[date, bool]] = {
             market: {} for market in self.MARKETS
         }
@@ -183,11 +190,40 @@ class BusinessCalendarService:
         self._rate_limited_markets: dict[str, str] = {}
 
     @classmethod
+    def from_static_exchange_calendar(cls) -> "BusinessCalendarService":
+        """Create a verified offline CN/HK/US calendar bounded to known official years."""
+        from src.domain.nav.exchange_calendar import StaticExchangeCalendarProvider
+
+        provider = StaticExchangeCalendarProvider()
+        return cls(
+            market_days_window=provider.query_window,
+            calendar_source="static_exchange_calendar",
+        )
+
+    @classmethod
     def from_config(cls) -> "BusinessCalendarService":
         current_fn = getattr(cls._futu_market_days, "__func__", cls._futu_market_days)
-        if current_fn is _DEFAULT_FUTU_MARKET_DAYS_FUNC:
-            return cls(market_days_window=cls._futu_market_days_window)
-        return cls(market_days=cls._futu_market_days)
+        if current_fn is not _DEFAULT_FUTU_MARKET_DAYS_FUNC:
+            return cls(market_days=cls._futu_market_days, calendar_source="futu_opend")
+
+        raw_source = str(config.get("nav.calendar_source") or "").strip().lower()
+        if raw_source in {"static", "exchange_static", "static_exchange_calendar"}:
+            return cls.from_static_exchange_calendar()
+        if raw_source in {"futu", "opend", "futu_opend"}:
+            return cls(
+                market_days_window=cls._futu_market_days_window,
+                calendar_source="futu_opend",
+            )
+        futu_profiles = dict(config.get("futu.profiles") or {})
+        opend_enabled = config.get("futu.opend.enabled", True)
+        if not futu_profiles and (
+            raw_source == "auto" or opend_enabled is False
+        ):
+            return cls.from_static_exchange_calendar()
+        return cls(
+            market_days_window=cls._futu_market_days_window,
+            calendar_source="futu_opend",
+        )
 
     def new_operation_scope(self) -> "BusinessCalendarService":
         """Create a fresh isolated instance for a single operation without mutating self."""
@@ -196,6 +232,7 @@ class BusinessCalendarService:
             market_days=self._market_days,
             market_days_window=self._market_days_window,
             window_days=self._window_days,
+            calendar_source=self.calendar_source,
         )
 
     def clear_cache(self) -> None:
@@ -415,11 +452,15 @@ class BusinessCalendarService:
             "reason": "calendar_unavailable",
         }
 
+    @property
+    def is_verified(self) -> bool:
+        return self._market_days_window is not None or self._market_days is not None
+
     def explain(self, value: Any) -> dict:
         d = _parse_date(value)
         if d.weekday() >= 5:
             return {"business_day": False, "reason": "weekend", "date": d.isoformat()}
-        if self._market_days_window is not None or self._market_days is not None:
+        if self.is_verified:
             markets, market_errors = self._resolve_markets(d)
             if any(markets.get(market) is True for market in self.MARKETS):
                 payload: dict[str, Any] = {

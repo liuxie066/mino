@@ -11,6 +11,7 @@ from ._operation_receipt_mixin import OperationReceiptMixin
 from ._futu_refresh_mixin import FutuRefreshMixin
 from ._futu_listener_mixin import FutuListenerMixin
 from ._holding_monitor_mixin import HoldingMonitorMixin
+from ._nav_coverage_mixin import NavCoverageMixin
 
 
 class OperationStateStore(
@@ -26,6 +27,7 @@ class OperationStateStore(
     FutuListenerMixin,
     MmfTransitMixin,
     HoldingMonitorMixin,
+    NavCoverageMixin,
 ):
     """SQLite state independent from Feishu facts and cash-flow effect cutover."""
 

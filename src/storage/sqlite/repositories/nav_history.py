@@ -762,12 +762,34 @@ class SqliteNavHistoryRepository:
                     allowed_fields=NAV_DERIVED_PATCH_FIELDS,
                 )
 
+    def _read_existing_details(self, conn: sqlite3.Connection, record_id: str) -> Optional[dict[str, Any]]:
+        row = conn.execute(
+            "SELECT details_json FROM nav_history WHERE record_id = ?",
+            (str(record_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        raw = row["details_json"]
+        if raw in (None, ""):
+            return {}
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"corrupt baseline NAV details_json for {record_id}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"baseline NAV details_json must be a JSON object for {record_id}")
+        return dict(parsed)
+
     def patch_nav_maintenance_fields(
         self,
         record_id: str,
         field_states: Mapping[str, Any],
         dry_run: bool = False,
     ) -> Dict[str, Any]:
+        from src.maintenance.nav_history_repair.common import (
+            validate_protected_evidence_preservation,
+        )
+
         illegal = sorted(set(field_states) - NAV_MAINTENANCE_PATCH_FIELDS)
         if illegal:
             raise ValueError(f"nav maintenance patch contains non-derived fields: {illegal}")
@@ -780,34 +802,31 @@ class SqliteNavHistoryRepository:
                 raise ValueError(f"invalid nav maintenance field state: {field}={state}")
             if state == "value" and "value" not in envelope:
                 raise ValueError(f"nav maintenance value state has no value: {field}")
-            value = envelope.get("value") if state == "value" else None
-            if field == "details" and isinstance(value, dict):
-                evidence_version = str(value.get("evidence_version") or "").strip().lower()
-                snapshot_evidence = value.get("snapshot_evidence")
-                snapshot_version = (
-                    str((snapshot_evidence or {}).get("version") or "").strip().lower()
-                    if isinstance(snapshot_evidence, dict)
-                    else ""
-                )
-                snapshot_status = (
-                    str((snapshot_evidence or {}).get("status") or "").strip().lower()
-                    if isinstance(snapshot_evidence, dict)
-                    else ""
-                )
-                if evidence_version in {"2", "v2"} or (
-                    snapshot_version in {"2", "v2"} and snapshot_status == "complete"
-                ):
-                    raise ValueError(
-                        "derived-only NAV maintenance cannot claim snapshot v2 complete"
-                    )
-            fields[field] = value
+            fields[field] = envelope.get("value") if state == "value" else None
+
         if dry_run:
+            if "details" in fields:
+                with self._conn_manager.read_connection() as conn:
+                    existing_details = self._read_existing_details(conn, record_id)
+                validate_protected_evidence_preservation(
+                    existing_details,
+                    fields["details"],
+                    require_known_baseline=True,
+                )
             return {"record_id": record_id, "fields": fields}
+
         with process_lock(
             nav_history_lock_key(),
             data_dir=self._conn_manager.quiesce_data_dir,
         ):
             with self._conn_manager.write_transaction() as conn:
+                if "details" in fields:
+                    existing_details = self._read_existing_details(conn, record_id)
+                    validate_protected_evidence_preservation(
+                        existing_details,
+                        fields["details"],
+                        require_known_baseline=True,
+                    )
                 return self._patch_nav_fields_in_tx(
                     conn,
                     record_id,

@@ -77,6 +77,7 @@ def assert_official_nav_write_allowed(
     valuation_quality: Mapping[str, Any],
     receipt_store: FutuSyncEvidenceStore | None = None,
     now: datetime | None = None,
+    historical_evidence_replay: bool = False,
 ) -> None:
     """Fail closed at the authoritative NAV write boundary after onboarding.
 
@@ -84,8 +85,24 @@ def assert_official_nav_write_allowed(
     current market-value NAV. The gate consumes the current valuation evidence
     and the latest durable OpenD-to-repository reconciliation receipt; it never
     asks the Quality Hub to make a business write decision.
+
+    For verified historical evidence replay (``historical_evidence_replay=True``),
+    the gate verifies the historical valuation's own price and FX quality
+    without blocking on today's live Futu receipt freshness.
     """
     if not config.get_bool("quality.onboarded", False):
+        return
+
+    if historical_evidence_replay:
+        blocked = [
+            dataset_id
+            for dataset_id, key in (("pm.prices", "prices"), ("pm.fx", "fx"))
+            if (valuation_quality.get(key) or {}).get("status") != "trusted"
+        ]
+        if blocked:
+            raise ValueError(
+                "NAV 写入拒绝：历史证据质量门禁未通过: " + ", ".join(blocked)
+            )
         return
 
     mapping_states = resolve_account_mappings([*config.get_quality_accounts(), account])
