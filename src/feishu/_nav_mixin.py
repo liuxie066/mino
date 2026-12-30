@@ -9,7 +9,7 @@ from .repositories.nav_history_repository import NavHistoryRepository
 class NavMixin:
     """Expose the historical FeishuStorage nav_history API via a repository."""
 
-    NAV_INDEX_PROJECTION_FIELDS = NavHistoryRepository.NAV_INDEX_PROJECTION_FIELDS
+    NAV_CANONICAL_PROJECTION_FIELDS = NavHistoryRepository.NAV_CANONICAL_PROJECTION_FIELDS
     NAV_DERIVED_PATCH_FIELDS = NavHistoryRepository.NAV_DERIVED_PATCH_FIELDS
 
     @property

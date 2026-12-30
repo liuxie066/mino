@@ -18,7 +18,7 @@ from src.app.cash_flow_effect_store import CashFlowEffectStore, KNOWN_STATES
 from src.app.cash_flow_fx_confirmation import evaluate_cash_flow_fx_confirmation
 from src.app.manual_holding_service import ManualHoldingError
 from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.broker_policy import BrokerPolicyError
 from src.domain.cash_flow_contracts import (
     CASH_FLOW_MONEY_QUANT,

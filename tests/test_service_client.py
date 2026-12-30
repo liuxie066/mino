@@ -54,7 +54,7 @@ def test_service_client_builds_local_request_urls():
     assert nav_accounts["accounts"] == ["alice"]
     assert duplicates["accounts"] == ["alice"]
     assert calls == [
-        ("http://127.0.0.1:8765/accounts?include_default=False", 1.25),
+        ("http://127.0.0.1:8765/api/v1/accounts?include_default=False", 1.25),
         ("http://127.0.0.1:8765/accounts/nav?include_default=True", 1.25),
         ("http://127.0.0.1:8765/nav/duplicates?account=alice", 1.25),
     ]
@@ -83,12 +83,12 @@ def test_service_client_uses_query_routes_for_account_values():
 
     encoded_account = "alice%2Fbob+%26+co"
     assert calls == [
-        (f"http://127.0.0.1:8765/holdings?account={encoded_account}&include_cash=False&group_by_market=True&include_price=True", 1.0),
-        (f"http://127.0.0.1:8765/cash?account={encoded_account}", 1.0),
-        (f"http://127.0.0.1:8765/nav?account={encoded_account}&days=14", 1.0),
-        (f"http://127.0.0.1:8765/analysis/capital-facts?account={encoded_account}&period=mtd&as_of_month=2026-06", 1.0),
-        (f"http://127.0.0.1:8765/distribution?account={encoded_account}&by_asset=False&include_value=True", 1.0),
-        (f"http://127.0.0.1:8765/report/full?account={encoded_account}&price_timeout=9", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/holdings?account={encoded_account}&include_cash=False&group_by_market=True&include_price=True", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/cash?account={encoded_account}", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/nav?account={encoded_account}&days=14", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/analysis/capital-facts?account={encoded_account}&period=mtd&as_of_month=2026-06", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/distribution?account={encoded_account}&by_asset=False&include_value=True", 1.0),
+        (f"http://127.0.0.1:8765/api/v1/report/full?account={encoded_account}&price_timeout=9", 1.0),
         (f"http://127.0.0.1:8765/report/monthly%2Fspecial?account={encoded_account}&price_timeout=11", 1.0),
     ]
 
@@ -257,7 +257,7 @@ def test_service_client_normalizes_accounts_list_query_value():
         client_module.urlopen = old_urlopen
 
     assert calls == [
-        ("http://127.0.0.1:8765/accounts/overview?accounts=alice%2Cbob&price_timeout=7&include_details=True", 1.0)
+        ("http://127.0.0.1:8765/api/v1/accounts/overview?accounts=alice%2Cbob&price_timeout=7&include_details=True", 1.0)
     ]
 
 
@@ -300,7 +300,7 @@ def test_service_client_marks_post_transport_failure_outcome_unknown():
 def test_service_client_raises_response_error_on_http_error():
     def fake_urlopen(_request, **_kwargs):
         raise HTTPError(
-            url="http://127.0.0.1:8765/accounts",
+            url="http://127.0.0.1:8765/api/v1/accounts",
             code=500,
             msg="error",
             hdrs={},
@@ -394,7 +394,7 @@ def test_service_client_posts_futu_holdings_sync_payload():
 
     assert result["success"] is True
     assert calls == [(
-        "http://127.0.0.1:8765/futu/holdings/sync",
+        "http://127.0.0.1:8765/api/v1/futu/holdings/sync",
         "POST",
         {
             "account": "lx",

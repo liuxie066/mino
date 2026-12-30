@@ -329,8 +329,8 @@ NAV/校验读取不触发补全。币种按有来源的离线代码目录校验�
 python scripts/service.py start
 python scripts/service.py status
 curl http://127.0.0.1:8765/health
-curl 'http://127.0.0.1:8765/accounts/overview?accounts=acct-a,acct-b'
-curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
+curl 'http://127.0.0.1:8765/api/v1/accounts/overview?accounts=acct-a,acct-b'
+curl -X POST http://127.0.0.1:8765/api/v1/analysis/valuation-evidence \
   -H 'Content-Type: application/json' \
   -d '{"accounts":["demo"],"supplemental_codes":["NVDA"]}'
 ```
@@ -348,8 +348,8 @@ curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
 
 两者在关闭启动终端后继续运行，主机重启后手动启动，默认不注册系统服务；运行日志默认位于 `~/.mino/logs/`，网站认证与状态默认位于 `~/.mino/web/`。`python scripts/service.py {start,status,stop,restart}` 复用同一后台控制器管理本机 API。Linux 受管 systemd 部署通过独立入口 `sudo ./.venv/bin/python scripts/install_linux.py --apply --enable-api-service` 显式启用 `mino-api.service`；安装器只生成 loopback unit，不会自动启用。
 
-HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`。单进程 `scripts/serve.py` 强制禁用代理头改写（`proxy_headers=False`），`/api/v1/*`（含 `/api/v1/agent/*`）、legacy 别名、`/health`、`/quality/status`、`/nav/record`、`/daily-nav-job`、`/report/*` 与 `/internal/*` 均严格限定 loopback（非 loopback 固定返回 `403 LOOPBACK_ONLY_ROUTE`）。启用 `service.lynx_api.enabled: true` 并配置非通配私网/Tailscale `service.lynx_api.bind_host` 后，同一进程额外绑定第二个私网套接字，仅暴露 `/api/lynx/v1/*`，并强制校验 `service.lynx_api.allowed_cidrs` 与 Bearer Token（经 systemd encrypted credential `mino-lynx-api-token` 或 macOS Keychain 交付）。
-`/analysis/valuation-evidence` 虽使用 POST 承载有界查询体，但不写持仓、NAV 或其他 portfolio 事实；它为同机 options-monitor 返回多账户非期权持仓、补充标的报价和显式 FX 证据。所有账户共享一个绝对 `price_timeout` deadline 和同一批去重行情/FX 快照；截止时返回 `success=true/status=partial` 及已完成证据，不会继续启动后续行情请求。
+HTTP 服务默认只绑定 `127.0.0.1` / `localhost` / `::1`。单进程 `scripts/serve.py` 强制禁用代理头改写（`proxy_headers=False`），`/api/v1/*`（含 `/api/v1/agent/*`）、`/health`、`/quality/status`、`/nav/record`、`/daily-nav-job`、`/report/*` 与 `/internal/*` 均严格限定 loopback（非 loopback 固定返回 `403 LOOPBACK_ONLY_ROUTE`）。启用 `service.lynx_api.enabled: true` 并配置非通配私网/Tailscale `service.lynx_api.bind_host` 后，同一进程额外绑定第二个私网套接字，仅暴露 `/api/lynx/v1/*`，并强制校验 `service.lynx_api.allowed_cidrs` 与 Bearer Token（经 systemd encrypted credential `mino-lynx-api-token` 或 macOS Keychain 交付）。
+`/api/v1/analysis/valuation-evidence` 虽使用 POST 承载有界查询体，但不写持仓、NAV 或其他 portfolio 事实；它为同机 options-monitor 返回多账户非期权持仓、补充标的报价和显式 FX 证据。所有账户共享一个绝对 `price_timeout` deadline 和同一批去重行情/FX 快照；截止时返回 `success=true/status=partial` 及已完成证据，不会继续启动后续行情请求。
 `holdings_scope=non_futu` 只返回非富途 Holdings 估值，并附完整原始 broker 清单供 OM 预检；报价与汇率可读取本地缓存或请求数据源，但不清理过期报价，也不写缓存或持仓索引。默认 `all` 保持原有调用口径和行情缓存刷新行为。
 
 ## 日报与发布

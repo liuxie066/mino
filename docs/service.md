@@ -40,8 +40,8 @@ The read-only capital facts endpoint exposes deterministic MTD/YTD inputs for
 same-host consumers such as options-monitor:
 
 ```bash
-curl 'http://127.0.0.1:8765/analysis/capital-facts?account=demo&period=mtd&as_of_month=2026-06'
-curl 'http://127.0.0.1:8765/analysis/capital-facts?account=demo&period=ytd&as_of_month=2026-06'
+curl 'http://127.0.0.1:8765/api/v1/analysis/capital-facts?account=demo&period=mtd&as_of_month=2026-06'
+curl 'http://127.0.0.1:8765/api/v1/analysis/capital-facts?account=demo&period=ytd&as_of_month=2026-06'
 ```
 
 `as_of_month` is required. MTD uses the last NAV in the previous calendar month
@@ -64,7 +64,7 @@ The primary listener (`127.0.0.1:8765`) is unauthenticated and loopback-only.
 `scripts/serve.py` enforces `proxy_headers=False` and `forwarded_allow_ips=[]`,
 so `X-Forwarded-For`, `X-Real-IP`, `Forwarded`, and `FORWARDED_ALLOW_IPS` can
 never spoof client IPs. Every non-Lynx route (`/api/v1/*` including
-`/api/v1/agent/*`, legacy aliases, `/health`, `/quality/status`, `/nav/record`,
+`/api/v1/agent/*`, `/health`, `/quality/status`, `/nav/record`,
 `/daily-nav-job`, `/report/*`, and `/internal/*`) unconditionally rejects
 non-loopback sockets or non-loopback TCP peers with `403 LOOPBACK_ONLY_ROUTE`,
 regardless of legacy `--allow-remote` / `PORTFOLIO_SERVICE_ALLOW_REMOTE`.
@@ -112,8 +112,8 @@ The Lynx contract is versioned separately from OM V1:
 - OpenAPI artifact: `contracts/lynx-api/v1.openapi.json` (verified by
   `python -m scripts.export_lynx_openapi --check`).
 - OM V1 contract (`contracts/om-api/v1.openapi.json`, verified by
-  `python -m scripts.export_om_openapi --check`) remains unchanged across all
-  13 `/api/v1/*` routes with zero added fields.
+  `python -m scripts.export_om_openapi --check`) covers the 11 active
+  `/api/v1/*` routes with zero Lynx-specific fields.
 - Response headers: `X-PM-Lynx-API-Version: portfolio.lynx.v1` and
   `Cache-Control: no-store`.
 - Authentication: CIDR allowlist check (`403 REMOTE_CIDR_DENIED`) followed by
@@ -190,8 +190,8 @@ Loopback-only internal coordination endpoints used by
 
 - `GET /internal/backup-quiesce/status`
 - `POST /internal/backup-quiesce/acquire` (bounded TTL lease; pauses new
-  `FutuRefreshWorker` claims and rejects new HTTP writes / durable refresh
-  admissions with `503 SERVICE_BACKUP_QUIESCING`)
+  `FutuRefreshWorker` claims and rejects new HTTP writes with
+  `503 SERVICE_BACKUP_QUIESCING`)
 - `POST /internal/backup-quiesce/release`
 
 While the online quiesce lease is active, `backup_consistent_recovery` acquires
@@ -202,16 +202,16 @@ taking same-point SQLite online backups and evidence copies.
 
 - `GET /health`
 - `GET /incidents?since=<cursor>&limit=100&include_resolved=false` (loopback-only, `Cache-Control: no-store`, strictly read-only & redacted incremental background fault feed under `mino.incidents.v1`; zero writes and excluded from OM/Lynx OpenAPI contracts; each incident carries SemVer-validated `app_version`, recursively redacted `error_reason` (`null` when unavailable/fully redacted), lifecycle `state` (`"active"` | `"resolved"`), stable `fingerprint`, and canonical `mino ...` `suggested_readback_cmd`; Linux launcher & systemd units export `MINO_DEFAULT_DATA_DIR` with precedence `MINO_DATA_DIR` > YAML `data.dir` > `MINO_DEFAULT_DATA_DIR` > `~/.mino/data`, so default launcher paths never trigger `feishu`→`sqlite` backend switching; `include_resolved` defaults to `false` so baseline pagination stays strictly active-only without mixing historical resolved items; `resolved` transitions are emitted only for sources that persist recovery history (`futu_refresh_inbox`, `nav_receipt_outbox`, `operation_receipt_outbox` `-recovered` rows when notifications are enabled, `holding_event_inbox`/`cash_flow_event_inbox`, `cash_flow_scan_runs`, `compensation_tasks.jsonl`), while point-in-time snapshot sources (`futu_sync_receipts`, `quality/status.v1.json`, `holding_reconciliation_cases`, `holding_change_monitor`, `cash_flow_effects`, and unnotified `futu_deal_listener`) are active-only; `v1` `(ts, fp)` cursor advances strictly on `(occurred_at, fingerprint) > (cursor_ts, cursor_fp)` — retries/root-cause/version changes re-emit only when `occurred_at` strictly advances, not on same-microsecond in-place mutations — and consumers deduplicate idempotently on `(fingerprint, state, app_version, error_reason)`; `nav_receipt_outbox` records `daily-nav-job` outcomes only when Feishu notifications are enabled)
-- `GET /accounts?include_default=true`
-- `GET /accounts/overview?accounts=alice,bob&price_timeout=30`
-- `GET /holdings?account=alice&include_cash=true&include_price=false`
-- `GET /cash?account=alice`
-- `GET /nav?account=alice&days=30`
-- `GET /distribution?account=alice`
-- `GET /distribution?accounts=acct-a,acct-b&group_cash=true` merges rows with the same asset code and collapses cash/MMF into one `现金及等价物` row; `group_cash=true` implies asset-level distribution.
-- `GET /report/full?account=alice&price_timeout=30`
+- `GET /api/v1/accounts?include_default=true`
+- `GET /api/v1/accounts/overview?accounts=alice,bob&price_timeout=30`
+- `GET /api/v1/holdings?account=alice&include_cash=true&include_price=false`
+- `GET /api/v1/cash?account=alice`
+- `GET /api/v1/nav?account=alice&days=30`
+- `GET /api/v1/distribution?account=alice`
+- `GET /api/v1/distribution?accounts=acct-a,acct-b&group_cash=true` merges rows with the same asset code and collapses cash/MMF into one `现金及等价物` row; `group_cash=true` implies asset-level distribution.
+- `GET /api/v1/report/full?account=alice&price_timeout=30`
 - `GET /report/{daily|monthly|yearly}?account=alice&price_timeout=30`
-- `POST /analysis/valuation-evidence` is a bounded query body for one multi-account valuation snapshot. It accepts `accounts`, optional `supplemental_codes`, `price_timeout`, and `holdings_scope`; returns holdings plus native/CNY quote and explicit FX provenance as `portfolio.valuation_evidence.v1`.
+- `POST /api/v1/analysis/valuation-evidence` is a bounded query body for one multi-account valuation snapshot. It accepts `accounts`, optional `supplemental_codes`, `price_timeout`, and `holdings_scope`; returns holdings plus native/CNY quote and explicit FX provenance as `portfolio.valuation_evidence.v1`.
 
 The valuation-evidence endpoint uses POST only to avoid an unbounded query
 string when many supplemental underlyings are requested. It does not write
@@ -240,16 +240,14 @@ supplemental codes, reads account-scoped Feishu rows, and does not write or
 clean local quote, FX, or holdings-index caches:
 
 ```bash
-curl -X POST http://127.0.0.1:8765/analysis/valuation-evidence \
+curl -X POST http://127.0.0.1:8765/api/v1/analysis/valuation-evidence \
   -H 'Content-Type: application/json' \
   -d '{"accounts":["acct-a","acct-b"],"holdings_scope":"non_futu","price_timeout":30}'
 ```
 
 ## Write Endpoints
 
-- `POST /futu/holdings/sync`
-- `POST /api/v1/futu/holdings/durable-refresh-requests`
-- `POST /api/v1/futu/holdings/refresh-requests` (legacy)
+- `POST /api/v1/futu/holdings/sync`
 - `POST /nav/record`
 - `POST /report/daily-bundle`
 - `POST /daily-nav-job`
@@ -259,31 +257,14 @@ Writes are dry-run by default. A real write requires `dry_run=false` and
 CLI does not automatically replay it through the direct backend. Inspect state before retrying;
 use `--no-service` only when intentionally bypassing the service.
 
-The durable refresh endpoint is reserved for OM's post-trade handoff. It accepts
-only an explicit lowercase `account` with a configured Futu profile and an opaque
-`request_id`; profile validation performs no provider I/O. SQLite admission in
-`OperationStateStore` commits before 202. The `(account, request_id)` key absorbs
-concurrent duplicates and completed requests without starting another sync.
-Input/profile errors return 400/422; admission storage failure returns 503.
-
-The HTTP lifespan runs one serial worker under a process lock bound to the
-operation DB directory. Pending and interrupted running requests recover without
-another POST. Each iteration recovers residual running state only while owning
-that lock and after the previous synchronous sync has ended. A fresh broker and
-Feishu full sync runs through `refresh_futu_holdings`, with no user receipt;
-only `success=True` is completed. False results/exceptions stay pending with
-1/5/15/60-minute bounded backoff. Settlement/reset storage failures are caught,
-retried with stop-aware polling, and recovered in the same live worker.
-Graceful shutdown stops new claims and waits for the actual sync to end before
-releasing ownership. Another HTTP process waits for ownership without overlap.
-
-A 202 proves durable admission, not sync completion or exactly-once external
-writes. If sync succeeds but local settlement fails, recovery may repeat a fresh
-full sync; it never replays saved deltas. The legacy `refresh-requests` endpoint
-retains its non-durable background-task behavior and must not receive replayable
-handoffs. Deploy the receiver first under separate deployment authorization;
-OM keeps requests pending on an older receiver's 404 with no legacy fallback.
-Historical OM attempted-only records remain uncertain and are not replayed.
+The HTTP lifespan runs one serial `FutuRefreshWorker` under a process lock bound
+to the operation DB directory to drain durable Futu refresh tasks admitted by
+`FutuDealListener` and `mino sync run` (`manual_cli`). Pending and interrupted
+running requests recover automatically on restart, run fresh full syncs through
+`refresh_futu_holdings`, retry failures with bounded 1/5/15/60-minute backoff,
+and stop cleanly on shutdown without releasing ownership mid-sync. The retired
+OM HTTP refresh-request endpoints (`refresh-requests` and
+`durable-refresh-requests`) have been removed.
 
 ## Futu Holdings Sync
 
@@ -416,7 +397,7 @@ Request:
 ```
 
 The bundle is one service call instead of a client-side chain of
-`/nav/record`, `/report/daily`, and `/nav`. It must reuse one priced snapshot
+`/nav/record`, `/report/daily`, and `/api/v1/nav`. It must reuse one priced snapshot
 for NAV recording, report payload, and recent NAV output.
 The HTTP bundle omits the internal `snapshot.normalized_valuation` object,
 which carries an in-process write capability. The direct Python service retains

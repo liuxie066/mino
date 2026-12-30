@@ -85,7 +85,7 @@ def test_nav_calculator_build_and_validate_nav_record(pending, option):
         cagr=0.0,
     )
 
-    NavCalculator.validate_nav_record(
+    NavCalculator.assert_nav_invariants(
         nav_record=nav,
         last_nav=NAVHistory(date=date(2025, 3, 13), account="a", total_value=1000.0, nav=1.0, shares=1000.0),
         prev_month_end_nav=NAVHistory(date=date(2025, 2, 28), account="a", total_value=1000.0, nav=1.0),
@@ -115,7 +115,7 @@ def test_nav_calculator_validate_rejects_inconsistent_total():
     )
 
     with pytest.raises(ValueError, match="total_value 不等于 stock_value \\+ cash_value"):
-        NavCalculator.validate_nav_record(nav_record=nav)
+        NavCalculator.assert_nav_invariants(nav_record=nav)
 
 
 def test_nav_valuation_projection_has_one_non_cash_definition():

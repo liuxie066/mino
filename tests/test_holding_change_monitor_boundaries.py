@@ -7,7 +7,7 @@ import pytest
 
 from src.app.holding_change_monitor_service import HoldingChangeMonitorService, MonitorSettings
 from src.app.holding_change_receipt import receipts, message
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.feishu_client import FeishuClient
 from src.app import operation_state
 from tests.test_holding_change_monitor import raw, Storage

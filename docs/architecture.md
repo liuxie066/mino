@@ -176,19 +176,19 @@ existing date. Formal NAV consumes the verified morning holdings capture.
   MMF balance and broker positions. Cash Flow confirms external transfers
   separately for NAV share accounting.
 - `PortfolioService` serializes each account's complete full Futu sync from
-  broker observation through evidence persistence. Its durable OM refresh endpoint
-  commits `(account, request_id)` admission to `OperationStateStore` before 202.
-  `FutuRefreshWorker` owns a DB-root lifetime process lock, serial fresh-state
-  sync, restart recovery and bounded retry. New verified quantity changes enqueue
-  compact Agent receipts atomically with inbox completion in the existing operation
-  outbox. Unchanged/cost/MMF-only refreshes stay silent. Settlement DB failure
-  retries the frozen result in the same worker without repeating the sync;
-  shutdown joins that sync before releasing ownership. Completed duplicates are
-  absorbing. The legacy refresh endpoint remains non-durable. Acceptance is
-  neither synchronization proof nor an exactly-once external-write guarantee.
-  Process death (or shutdown during a DB outage) after external writes but before
-  settlement retains the existing cross-system gap: restart performs a fresh sync,
-  without reconstructing or backfilling an uncommitted old change receipt.
+  broker observation through evidence persistence and commits durable
+  `(account, request_id)` refresh admissions (for `FutuDealListener` and
+  `manual_cli`) to `OperationStateStore`. `FutuRefreshWorker` owns a DB-root
+  lifetime process lock, serial fresh-state sync, restart recovery and bounded
+  retry. New verified non-listener quantity changes enqueue compact Agent
+  receipts atomically with inbox completion in the existing operation outbox;
+  unchanged/cost/MMF-only refreshes stay silent. Settlement DB failure retries
+  the frozen result in the same worker without repeating the sync; shutdown
+  joins that sync before releasing ownership. Completed duplicates are
+  absorbing. Process death (or shutdown during a DB outage) after external
+  writes but before settlement retains the existing cross-system gap: restart
+  performs a fresh sync, without reconstructing or backfilling an uncommitted
+  old change receipt.
 - `CashFlowEffectService` owns durable CASH discovery, preview/confirmation,
   compensation, and the NAV gate.
 - `FutuSyncReceiptService` owns the best-effort Feishu receipt after a real Futu write; delivery failure is reported separately from sync success.

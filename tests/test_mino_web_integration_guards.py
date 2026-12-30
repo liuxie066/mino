@@ -8,7 +8,7 @@ import pytest
 from src import config
 from src.app.cash_flow_api_service import CashFlowApiService
 from src.app.operation_state._base import LegacyMigrationRequiredError
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.storage.sqlite.connection import SqliteConnectionManager
 from src.web.write_client import mapped_error
 from tests.test_mino_cli_domains import _init_offline_env

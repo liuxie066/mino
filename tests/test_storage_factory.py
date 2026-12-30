@@ -32,7 +32,7 @@ from src.app.holdings_reconciliation_service import HoldingsReconciliationServic
 from src.app.nav_history_receipt_service import NavHistoryReceiptService
 from src.app.nav_receipt_outbox_service import NavReceiptOutboxService
 from src.app.operation_receipt_outbox_service import OperationReceiptOutboxService
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_contracts import ManualCashFlowFacts, RawCashFlowRecord
 from src.domain.holdings import RawHoldingRecord
 from src.feishu_client import FeishuClient

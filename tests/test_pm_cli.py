@@ -196,7 +196,7 @@ def test_mino_combined_event_mutations_require_confirmation_before_backend():
 def test_mino_holdings_event_status_is_local_only_and_does_not_claim_remote_health():
     from src import config as config_module
     import src.app.holdings_event_service as event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     import src.feishu.holdings_event_adapter as adapter_module
 
     class Target:
@@ -263,7 +263,7 @@ def test_mino_holdings_event_status_is_local_only_and_does_not_claim_remote_heal
 def test_mino_holdings_event_status_separates_identity_from_target_failure():
     from src import config as config_module
     import src.app.holdings_event_service as event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     import src.feishu.holdings_event_adapter as adapter_module
 
     class Target:
@@ -320,7 +320,7 @@ def test_mino_combined_event_status_is_local_only_and_reports_both_inboxes():
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     import src.feishu.bitable_event_adapter as adapter_module
 
     class HoldingsTarget:
@@ -411,7 +411,7 @@ def test_mino_combined_event_status_reports_redacted_bitable_credential_issue():
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     from src.configuration.feishu_credentials import FeishuCredentialConfigError
 
     class Target:
@@ -487,7 +487,7 @@ def test_mino_combined_event_target_collision_is_reported_and_refuses_mutations(
     from src import config as config_module
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holdings_event_service as holdings_event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     import src.feishu.bitable_event_adapter as adapter_module
 
     class CollidingTarget:
@@ -554,7 +554,7 @@ def test_mino_combined_listener_fans_out_and_joins_both_workers():
     import src.app.cash_flow_event_service as cash_event_module
     import src.app.holding_event_inbox_service as holdings_inbox_module
     import src.app.holdings_event_service as holdings_event_module
-    import src.app.operation_state_store as store_module
+    import src.app.operation_state as store_module
     import src.feishu.bitable_event_adapter as adapter_module
 
     calls = []
@@ -1987,7 +1987,7 @@ def test_mino_cash_flow_duplicates_is_fresh_read_only_audit():
 
 
 def test_mino_manual_fx_date_mismatch_records_zero_confirmation():
-    import src.app.operation_state_store as state_module
+    import src.app.operation_state as state_module
     import src.feishu_storage as storage_module
 
     confirmation_calls = []
@@ -2044,7 +2044,7 @@ def test_mino_manual_fx_date_mismatch_records_zero_confirmation():
 
 
 def test_mino_placeholder_fx_source_records_zero_confirmation():
-    import src.app.operation_state_store as state_module
+    import src.app.operation_state as state_module
     import src.feishu_storage as storage_module
 
     confirmation_calls = []
@@ -2088,7 +2088,7 @@ def test_mino_placeholder_fx_source_records_zero_confirmation():
 
 
 def test_mino_manual_fx_confirmation_binds_observed_generated_fingerprint():
-    import src.app.operation_state_store as state_module
+    import src.app.operation_state as state_module
     import src.feishu_storage as storage_module
 
     confirmation_calls = []

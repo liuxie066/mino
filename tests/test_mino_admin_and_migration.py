@@ -15,7 +15,7 @@ import pytest
 
 from src.app.cash_flow_effect_store import CashFlowEffectStore
 from src.app.operation_state._base import LegacyMigrationRequiredError
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.cli.main import main as cli_main
 from src.domain.snapshot_contracts import snapshot_dedup_key
 from src.models import NAVHistory

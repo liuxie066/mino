@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import ExitStack
 import getpass
 import hashlib
-from inspect import Parameter, signature
 from ._json import canonical_json as _canonical_json
 import socket
 from typing import Any, Dict, Iterable, Optional
@@ -20,7 +19,6 @@ from src.process_lock import (
 
 from .holding_case_contract import (
     PRECONDITION_EXACT,
-    PRECONDITION_LEGACY_MIGRATABLE,
     build_case_precondition,
     classify_precondition_transition,
     confirmation_scope,
@@ -43,7 +41,7 @@ from .holdings_validation import (
     _decimal,
     record_digest,
 )
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 
 
 CASE_CONTRACT_VERSION = "holdings-case.v1"
@@ -504,17 +502,11 @@ class HoldingsWorkflowService:
         return OperationStateStore.get_holding_cases_read_only(case_keys)
 
     def _read_complete_holdings(self, *, account: Optional[str] = None) -> list[Any]:
-        """Use strict repository pagination while supporting legacy local adapters."""
-        reader = self.storage.get_raw_holdings
-        parameters = signature(reader).parameters.values()
-        strict = any(
-            item.name == "require_complete" or item.kind == Parameter.VAR_KEYWORD
-            for item in parameters
-        )
-        kwargs = {"account": account} if account is not None else {}
-        if strict:
-            kwargs["require_complete"] = True
-        return list(reader(**kwargs))
+        """Read complete holding rows using strict repository pagination."""
+        kwargs: Dict[str, Any] = {"require_complete": True}
+        if account is not None:
+            kwargs["account"] = account
+        return list(self.storage.get_raw_holdings(**kwargs))
 
     def plan_duplicate_observation(
         self,
@@ -1566,8 +1558,7 @@ class HoldingsWorkflowService:
 
     @staticmethod
     def _require_same_scope(stored: Dict[str, Any], current: Dict[str, Any]) -> None:
-        transition = classify_precondition_transition(stored, current)
-        if transition not in {PRECONDITION_EXACT, PRECONDITION_LEGACY_MIGRATABLE}:
+        if classify_precondition_transition(stored, current) != PRECONDITION_EXACT:
             raise ValueError("holding confirmation scope changed; reconcile again")
 
     @staticmethod
@@ -1580,10 +1571,7 @@ class HoldingsWorkflowService:
     ) -> bool:
         if stored.get("state") != "resolved_keep" or HoldingsWorkflowService._invalid_currency_case(current):
             return False
-        transition = classify_precondition_transition(stored, current)
-        if transition == PRECONDITION_LEGACY_MIGRATABLE:
-            return True
-        if transition != PRECONDITION_EXACT:
+        if classify_precondition_transition(stored, current) != PRECONDITION_EXACT:
             return False
         resolution = dict(stored.get("resolution") or {})
         return resolution.get("confirmation_scope") == confirmation_scope(current)

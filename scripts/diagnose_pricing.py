@@ -60,7 +60,6 @@ def main() -> None:
         codes,
         name_map=name_map,
         force_refresh=args.force_refresh,
-        use_concurrent=True,
         skip_us=args.skip_us,
         use_cache_only=False,
     )

@@ -1734,7 +1734,7 @@ def test_portfolio_service_daily_nav_job_sends_one_receipt(monkeypatch, tmp_path
             return {"success": True, "status": "sent"}
 
     import src.app as app_module
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     monkeypatch.setattr(app_module, "DailyNavJobService", FakeDailyNavJobService)
     result = PortfolioService(
@@ -1781,7 +1781,7 @@ def test_portfolio_service_nav_receipt_failure_does_not_change_job_success(
             return {"success": False, "status": "failed", "error": "send failed"}
 
     import src.app as app_module
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     monkeypatch.setattr(app_module, "DailyNavJobService", FakeDailyNavJobService)
     result = PortfolioService(
@@ -1814,7 +1814,7 @@ def test_portfolio_service_converts_job_exception_and_sends_failure_receipt(
             return {"success": True, "status": "sent", "message_id": "msg_fail"}
 
     import src.app as app_module
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     monkeypatch.setattr(app_module, "DailyNavJobService", FailingDailyNavJobService)
     result = PortfolioService(
@@ -1857,7 +1857,7 @@ def test_portfolio_service_does_not_resend_when_outbox_mark_is_unknown(
             sent.append(dict(payload))
             return {"success": True, "status": "sent", "message_id": "msg_once"}
 
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     class MarkFailingStore(OperationStateStore):
         def mark_nav_receipt(self, *_args, **_kwargs):

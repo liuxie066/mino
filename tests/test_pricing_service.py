@@ -219,7 +219,7 @@ def test_batch_planner_fetch_non_us_uses_provider_batch():
     payload = {"code": "000001", "price": 10.5, "currency": "CNY", "cny_price": 10.5, "source": "tencent_batch"}
 
     with patch("src.pricing.batch.fetch_tencent_quotes_batch", return_value=({"000001": payload}, [])) as mocked:
-        result = BatchPricePlanner(fetcher).fetch_non_us(["000001"], {"000001": "平安银行"}, _nested=True)
+        result = BatchPricePlanner(fetcher).fetch_non_us(["000001"], {"000001": "平安银行"})
 
     assert result == {"000001": payload}
     mocked.assert_called_once()

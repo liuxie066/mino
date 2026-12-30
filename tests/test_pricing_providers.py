@@ -167,9 +167,7 @@ def test_us_batch_provider_falls_back_to_stale_cache():
     result = fetch_us_batch(
         fetcher,
         ["AAPL"],
-        name_map={},
         expired_cache={"AAPL": {"code": "AAPL", "source": "old_cache", "is_from_cache": True}},
-        _nested=True,
     )
 
     assert result["AAPL"]["source"] == "cache_fallback"
@@ -183,7 +181,7 @@ def test_sina_us_single_and_batch_share_normalized_payload():
 
     single = USStockProvider(fetcher).fetch_sina("AAPL")
     with patch("src.pricing.providers.us_batch._config.get", return_value=None):
-        batch = fetch_us_batch(fetcher, ["AAPL"], name_map={}, expired_cache={}, _nested=True)["AAPL"]
+        batch = fetch_us_batch(fetcher, ["AAPL"], expired_cache={})["AAPL"]
 
     expected = {
         "code": "AAPL",
@@ -293,7 +291,7 @@ def test_us_batch_uses_one_sina_request_and_skips_finnhub_when_complete(monkeypa
         lambda self, code, key, **kw: finnhub_calls.append(code),
     )
 
-    result = fetch_us_batch(fetcher, ["FUTU", "BABA"], name_map={}, expired_cache={}, _nested=True)
+    result = fetch_us_batch(fetcher, ["FUTU", "BABA"], expired_cache={})
 
     assert len(requests) == 1
     assert "gb_futu,gb_baba" in requests[0]
@@ -325,7 +323,7 @@ def test_us_batch_finnhub_failure_circuits_remaining_missing_symbols(
     monkeypatch.setattr("src.pricing.providers.us_batch._config.get", lambda key, default=None: "key")
     monkeypatch.setattr(USStockProvider, "fetch_finnhub", fail_finnhub)
 
-    result = fetch_us_batch(fetcher, codes, name_map={}, expired_cache={}, _nested=True)
+    result = fetch_us_batch(fetcher, codes, expired_cache={})
     output = caplog.text
 
     assert len(requests) == 1
@@ -350,9 +348,7 @@ def test_us_batch_deadline_exhausted_returns_expired_cache(monkeypatch):
     result = fetch_us_batch(
         fetcher,
         ["FUTU", "BABA"],
-        name_map={},
         expired_cache={"BABA": {"code": "BABA", "source": "old", "is_from_cache": True}},
-        _nested=True,
         deadline=_time.monotonic() - 1,
     )
     assert result["BABA"]["source"] == "cache_fallback"
@@ -384,7 +380,7 @@ def test_us_batch_caps_all_finnhub_supplementation_to_one_subdeadline(monkeypatc
 
     started = _time.monotonic()
     deadline = _time.monotonic() + 25
-    result = fetch_us_batch(fetcher, ["FUTU", "BABA"], name_map={}, expired_cache={}, _nested=True, deadline=deadline)
+    result = fetch_us_batch(fetcher, ["FUTU", "BABA"], expired_cache={}, deadline=deadline)
 
     assert len(finnhub_deadlines) == 1
     assert started < finnhub_deadlines[0] <= started + 4.1
@@ -411,9 +407,7 @@ def test_us_batch_skips_finnhub_when_global_deadline_is_spent(monkeypatch):
     result = fetch_us_batch(
         fetcher,
         ["FUTU", "BABA"],
-        name_map={},
         expired_cache={},
-        _nested=True,
         deadline=_time.monotonic() - 1,
     )
     assert calls["n"] == 0

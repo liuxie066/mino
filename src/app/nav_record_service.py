@@ -1040,7 +1040,6 @@ class NavRecordService:
                 "CLOSED NAV persistence requires SnapshotWriteAuthority"
             )
         compatibility_valuation = normalized_valuation.to_portfolio_valuation()
-        normalized_valuation.assert_compatible(compatibility_valuation)
         valuation_projection = NavCalculator.project_valuation(
             compatibility_valuation,
             normalized_valuation=normalized_valuation,

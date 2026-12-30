@@ -1654,11 +1654,19 @@ class NormalizedValuationSnapshot:
 
     @staticmethod
     def _compatibility_payload(valuation: Any) -> dict[str, Any]:
+        def num(obj: Any, attr: str, field_name: Optional[str] = None) -> Optional[str]:
+            value = getattr(obj, attr, None)
+            return (
+                canonical_decimal(finite_decimal(value, field=field_name or attr))
+                if value is not None
+                else None
+            )
+
         holdings = []
         for holding in list(getattr(valuation, "holdings", None) or []):
+            multiplier = getattr(holding, "contract_multiplier", None)
             holdings.append({
-                **({"contract_multiplier": holding.contract_multiplier}
-                   if getattr(holding, "contract_multiplier", None) else {}),
+                **({"contract_multiplier": multiplier} if multiplier else {}),
                 "record_id": getattr(holding, "record_id", None),
                 "account": str(getattr(holding, "account", "") or ""),
                 "asset_id": str(getattr(holding, "asset_id", "") or ""),
@@ -1668,60 +1676,15 @@ class NormalizedValuationSnapshot:
                 "quantity": canonical_decimal(
                     finite_decimal(getattr(holding, "quantity", None), field="quantity")
                 ),
-                "avg_cost": (
-                    canonical_decimal(
-                        finite_decimal(
-                            getattr(holding, "avg_cost", None),
-                            field="avg_cost",
-                        )
-                    )
-                    if getattr(holding, "avg_cost", None) is not None
-                    else None
-                ),
+                "avg_cost": num(holding, "avg_cost"),
                 "currency": str(getattr(holding, "currency", "") or ""),
                 "asset_class": _enum_value(getattr(holding, "asset_class", None)),
                 "industry": _enum_value(getattr(holding, "industry", None)),
                 "tags": [str(item) for item in (getattr(holding, "tag", None) or [])],
-                "price": (
-                    canonical_decimal(
-                        finite_decimal(
-                            getattr(holding, "current_price", None),
-                            field="price",
-                        )
-                    )
-                    if getattr(holding, "current_price", None) is not None
-                    else None
-                ),
-                "cny_price": (
-                    canonical_decimal(
-                        finite_decimal(
-                            getattr(holding, "cny_price", None),
-                            field="cny_price",
-                        )
-                    )
-                    if getattr(holding, "cny_price", None) is not None
-                    else None
-                ),
-                "market_value_cny": (
-                    canonical_decimal(
-                        finite_decimal(
-                            getattr(holding, "market_value_cny", None),
-                            field="market_value_cny",
-                        )
-                    )
-                    if getattr(holding, "market_value_cny", None) is not None
-                    else None
-                ),
-                "weight": (
-                    canonical_decimal(
-                        finite_decimal(
-                            getattr(holding, "weight", None),
-                            field="weight",
-                        )
-                    )
-                    if getattr(holding, "weight", None) is not None
-                    else None
-                ),
+                "price": num(holding, "current_price", "price"),
+                "cny_price": num(holding, "cny_price"),
+                "market_value_cny": num(holding, "market_value_cny"),
+                "weight": num(holding, "weight"),
             })
         holdings.sort(
             key=lambda row: (
@@ -1732,36 +1695,24 @@ class NormalizedValuationSnapshot:
             )
         )
 
-        def number(name: str) -> Optional[str]:
-            value = getattr(valuation, name, None)
-            return (
-                canonical_decimal(finite_decimal(value, field=name))
-                if value is not None
-                else None
-            )
-
         return {
             "account": str(getattr(valuation, "account", "") or ""),
-            "total_value_cny": number("total_value_cny"),
-            "cash_value_cny": number("cash_value_cny"),
-            "stock_value_cny": number("stock_value_cny"),
-            "fund_value_cny": number("fund_value_cny"),
-            **({"pending_asset_value_cny": number("pending_asset_value_cny")}
-               if getattr(valuation, "pending_asset_value_cny", 0) else {}),
-            **({"option_value_cny": number("option_value_cny")}
-               if getattr(valuation, "option_value_cny", 0) else {}),
-            "cn_asset_value": number("cn_asset_value"),
-            "us_asset_value": number("us_asset_value"),
-            "hk_asset_value": number("hk_asset_value"),
-            "shares": number("shares"),
-            "nav": number("nav"),
+            **{
+                field: num(valuation, field)
+                for field in (
+                    "total_value_cny", "cash_value_cny", "stock_value_cny",
+                    "fund_value_cny", "cn_asset_value", "us_asset_value",
+                    "hk_asset_value", "shares", "nav",
+                )
+            },
+            **{
+                field: num(valuation, field)
+                for field in ("pending_asset_value_cny", "option_value_cny")
+                if getattr(valuation, field, 0)
+            },
             "holdings": holdings,
-            "price_evidence": dict(
-                getattr(valuation, "price_evidence", None) or {}
-            ),
-            "holdings_provenance": dict(
-                getattr(valuation, "holdings_provenance", None) or {}
-            ),
+            "price_evidence": dict(getattr(valuation, "price_evidence", None) or {}),
+            "holdings_provenance": dict(getattr(valuation, "holdings_provenance", None) or {}),
             "warnings": list(getattr(valuation, "warnings", None) or []),
         }
 

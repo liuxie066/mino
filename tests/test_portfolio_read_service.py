@@ -53,7 +53,7 @@ def test_get_holdings_with_price_reuses_snapshot_contract():
         reporting_service=Mock(),
     )
 
-    result = service.get_holdings(include_price=True, include_cash=False, group_by_broker=True)
+    result = service.get_holdings(include_price=True, include_cash=False, group_by_market=True)
 
     portfolio.calculate_valuation.assert_called_once_with("lx")
     storage.get_holdings.assert_not_called()

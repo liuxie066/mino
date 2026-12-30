@@ -3,9 +3,8 @@
   "release_state": "unreleased",
   "contract_release": null,
   "canonical_path": "contracts/om-api/v1.openapi.json",
-  "sha256": "bc191d74793790e19cec3f2f1fec2056708d700779adbf0275a14c305aa1bcee",
+  "sha256": "fc2af4327fa862755b0d2a23df1569e93631e72d5ef5cc953f99add4001208ef",
   "compatibility": {
-    "breaking_change": "new_major_path",
-    "legacy_paths_minimum_release_cycles": 2
+    "breaking_change": "new_major_path"
   }
 }

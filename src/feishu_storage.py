@@ -16,6 +16,7 @@ from .models import (
 )
 from .feishu_client import FeishuClient
 from .feishu.contracts import (
+    TABLE_CONTRACTS,
     FieldEncoding,
     field_names_by_encoding,
     get_table_contract,
@@ -326,15 +327,8 @@ class FeishuStorage(
         json_text_fields = _wire_fields_by_encoding(table, FieldEncoding.JSON_TEXT)
 
         # Non-clearable fields (e.g. NAV pnl/ytd_pnl) must never be cleared on
-        # update. When ``preserve_none=True`` we are explicitly clearing, so we
-        # drop None values for non-clearable fields to leave their existing
-        # value untouched instead of sending a payload the write guard would
-        # reject ("fields cannot be cleared"). Local-only tables without a
-        # registry contract keep the legacy behavior.
-        try:
-            _table_contract = get_table_contract(table)
-        except Exception:
-            _table_contract = None
+        # update. Local-only tables absent from TABLE_CONTRACTS keep default behavior.
+        _table_contract = TABLE_CONTRACTS.get(table)
         _clearable = (
             frozenset(
                 field.name

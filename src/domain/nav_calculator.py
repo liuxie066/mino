@@ -945,12 +945,6 @@ class NavCalculator:
             raise ValueError("NAV 记录自校验失败: " + " | ".join(errors))
 
     @classmethod
-    def validate_nav_record(cls, **kwargs: Any) -> None:
-        """Compatibility alias for the canonical final invariant assertion."""
-
-        cls.assert_nav_invariants(**kwargs)
-
-    @classmethod
     def build_nav_record(
         cls,
         *,

@@ -1300,6 +1300,20 @@ class HoldingsRepository:
         )
         return self.delete_holding_target_if_zero(target)
 
+    def _execute_holding_delete(self, identity: HoldingIdentity, record_id: str) -> bool:
+        try:
+            confirmed = self.client.delete_record('holdings', record_id)
+        except Exception:
+            self._invalidate_holding_account_cache(identity.account, flush_persistent=True)
+            raise
+        if not confirmed:
+            self._invalidate_holding_account_cache(identity.account, flush_persistent=True)
+            raise RuntimeError(
+                f"Feishu holding delete was not confirmed: record_id={record_id}"
+            )
+        self._prove_holding_deleted_and_publish(identity)
+        return True
+
     def delete_holding_target_if_zero(self, target: HoldingTarget) -> bool:
         """Delete only the zero row bound to a canonical fresh-base target."""
 
@@ -1318,28 +1332,7 @@ class HoldingsRepository:
             raise HoldingMutationConflictError(
                 f"holding zero-delete base is not zero: {target.identity}"
             )
-        try:
-            confirmed = self.client.delete_record(
-                'holdings',
-                target.base_record_id,
-            )
-        except Exception:
-            self._invalidate_holding_account_cache(
-                target.identity.account,
-                flush_persistent=True,
-            )
-            raise
-        if not confirmed:
-            self._invalidate_holding_account_cache(
-                target.identity.account,
-                flush_persistent=True,
-            )
-            raise RuntimeError(
-                "Feishu holding delete was not confirmed: "
-                f"record_id={target.base_record_id}"
-            )
-        self._prove_holding_deleted_and_publish(target.identity)
-        return True
+        return self._execute_holding_delete(target.identity, target.base_record_id)
 
     def delete_holding_by_record_id(self, record_id: str) -> bool:
         """Compatibility delete that derives and verifies the complete identity."""
@@ -1361,29 +1354,9 @@ class HoldingsRepository:
                     f"holding delete base changed: {identity}"
                 )
         except Exception:
-            self._invalidate_holding_account_cache(
-                identity.account,
-                flush_persistent=True,
-            )
+            self._invalidate_holding_account_cache(identity.account, flush_persistent=True)
             raise
-        try:
-            confirmed = self.client.delete_record('holdings', resolved_record_id)
-        except Exception:
-            self._invalidate_holding_account_cache(
-                identity.account,
-                flush_persistent=True,
-            )
-            raise
-        if not confirmed:
-            self._invalidate_holding_account_cache(
-                identity.account,
-                flush_persistent=True,
-            )
-            raise RuntimeError(
-                f"Feishu holding delete was not confirmed: record_id={resolved_record_id}"
-            )
-        self._prove_holding_deleted_and_publish(identity)
-        return True
+        return self._execute_holding_delete(identity, resolved_record_id)
 
     def _holding_to_dict(self, holding: Holding) -> Dict:
         """Holding 转字典"""

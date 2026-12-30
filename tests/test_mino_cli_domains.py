@@ -16,7 +16,7 @@ import pytest
 from src import config as app_config
 from src.app.business_calendar_service import BusinessCalendarService
 from src.app.cash_flow_effect_store import CashFlowEffectStore
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.cli.main import main as cli_main
 from src.domain.snapshot_contracts import snapshot_dedup_key
 from src.local_cache import LocalPriceCache

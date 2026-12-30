@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.app.agent_holding_name_service import AgentHoldingNameService, AgentNameError, authenticate
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.service.http import create_app
 from tests.test_holding_event_inbox_service import _hk_service, _payload
 

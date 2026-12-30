@@ -420,9 +420,7 @@ def test_active_http_blocks_both_om_paths_preserves_manual(env, monkeypatch):
     with TestClient(create_app(service), client=('127.0.0.1', 51000)) as client:
         for path in ['refresh-requests', 'durable-refresh-requests']:
             response = client.post('/api/v1/futu/holdings/' + path, json={'account': 'alice', 'request_id': 'same'})
-            assert response.status_code == 503
-            assert response.json()['error_code'] == 'PM_SERVICE_UNAVAILABLE'
-            assert response.headers['X-PM-API-Version'] == 'portfolio.api.v1'
+            assert response.status_code == 404
         assert service.accept_futu_holdings_refresh(account='alice', request_id='manual', source='manual_cli')['success']
     assert all(call.kwargs == {'account': 'alice', 'request_id': 'manual'}
                for call in service.refresh_futu_holdings.call_args_list)

@@ -18,7 +18,7 @@ from ._json import canonical_json
 from .holding_change_receipt import receipts
 from .holdings_validation import duplicate_holding_groups
 from .holdings_workflow_service import HoldingsWorkflowService
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 from .operation_receipt_outbox_service import OperationReceiptOutboxService
 from src.time_utils import bj_now_naive
 

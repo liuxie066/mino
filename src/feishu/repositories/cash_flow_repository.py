@@ -16,6 +16,7 @@ from ...domain.cash_flow_contracts import (
 from ...models import CashFlow, DATETIME_FORMAT
 from ...process_lock import process_lock
 from ..contracts import get_table_contract
+from ._helpers import list_records_optional_updated_at
 
 
 class CashFlowRepository:
@@ -315,28 +316,13 @@ class CashFlowRepository:
         require_complete: bool = False,
     ) -> List[Dict[str, Any]]:
         """Request the registry projection, tolerating only absent optional updated_at."""
-
-        try:
-            return self.client.list_records(
-                'cash_flow',
-                filter_str=filter_str,
-                field_names=self.CASH_FLOW_PROJECTION_FIELDS,
-                **({"require_complete": True} if require_complete else {}),
-            )
-        except Exception as exc:
-            if 'FieldNameNotFound' not in str(exc):
-                raise
-            fallback_fields = [
-                field_name
-                for field_name in self.CASH_FLOW_PROJECTION_FIELDS
-                if field_name != 'updated_at'
-            ]
-            return self.client.list_records(
-                'cash_flow',
-                filter_str=filter_str,
-                field_names=fallback_fields,
-                **({"require_complete": True} if require_complete else {}),
-            )
+        return list_records_optional_updated_at(
+            self.client,
+            'cash_flow',
+            filter_str=filter_str,
+            field_names=self.CASH_FLOW_PROJECTION_FIELDS,
+            require_complete=require_complete,
+        )
 
     def preload_cash_flow_aggs(self, account: str, force_refresh: bool = False) -> Dict[str, Any]:
         """预加载并缓存 cash_flow 月度/年度聚合。"""

@@ -46,12 +46,6 @@ def build_parser() -> argparse.ArgumentParser:
     patch_write.add_argument("--rollback-journal")
     patch.add_argument("--backup-file", default=None)
     patch.add_argument("--no-validate", action="store_true")
-    patch.add_argument(
-        "--validate-level",
-        choices=["basic", "full"],
-        default="basic",
-        help="compatibility option; both levels enforce canonical invariants",
-    )
     patch.add_argument("--validate-scope", choices=["changed", "patched", "all"], default="changed")
 
     return parser

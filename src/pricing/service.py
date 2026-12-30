@@ -170,16 +170,11 @@ class PriceService:
             asset_type = detect_asset_type(original_code)[0]
 
         try:
-            if asset_type is not None and deadline is not None:
-                payload = self.fetcher_context._fetch_realtime(
-                    canonical_code, asset_name, asset_type, deadline=deadline
-                )
-            elif asset_type is not None:
-                payload = self.fetcher_context._fetch_realtime(canonical_code, asset_name, asset_type)
-            elif deadline is not None:
-                payload = self.fetcher_context._fetch_realtime(canonical_code, asset_name, deadline=deadline)
-            else:
-                payload = self.fetcher_context._fetch_realtime(canonical_code, asset_name)
+            rt_kwargs: dict[str, Any] = {}
+            if deadline is not None:
+                rt_kwargs["deadline"] = deadline
+            rt_args = (canonical_code, asset_name, asset_type) if asset_type is not None else (canonical_code, asset_name)
+            payload = self.fetcher_context._fetch_realtime(*rt_args, **rt_kwargs)
         except Exception as exc:
             payload = None
             self.last_diagnostics.append(
@@ -245,11 +240,7 @@ class PriceService:
     ) -> Optional[dict]:
         """Return a dict payload for callers that do not need structured results."""
         result = self.fetch_quote(code, asset_name, force_refresh, **kwargs)
-        if isinstance(result, PriceQuote):
-            return result.to_payload()
-        if result.fallback_quote is not None:
-            return result.fallback_quote.to_payload()
-        return None
+        return result.to_payload() if isinstance(result, PriceQuote) else None
 
     def fetch_batch(
         self,
@@ -261,7 +252,6 @@ class PriceService:
         accept_stale_when_closed: bool = False,
         max_stale_after_expiry_sec: int = 0,
         force_refresh: bool = False,
-        use_concurrent: bool = True,
         skip_us: bool = False,
         use_cache_only: bool = False,
         deadline: float | None = None,
@@ -279,7 +269,6 @@ class PriceService:
                 accept_stale_when_closed=accept_stale_when_closed,
                 max_stale_after_expiry_sec=max_stale_after_expiry_sec,
                 force_refresh=force_refresh,
-                use_concurrent=use_concurrent,
                 skip_us=skip_us,
                 use_cache_only=use_cache_only,
                 deadline=deadline,

@@ -264,7 +264,7 @@ def test_quality_recomputed_after_scope_filter_and_missing_queue_table(business)
 
 def test_real_refresh_producer_lifecycle(business):
     from datetime import datetime, timedelta
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     settings,c=business
     settings.operation_state_db_path.unlink()
     clock=[datetime(2026,12,18,8,15,2,123456)]

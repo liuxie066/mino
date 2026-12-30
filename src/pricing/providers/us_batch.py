@@ -15,14 +15,10 @@ from .us import FINNHUB_REQUEST_BUDGET_SEC, USStockProvider
 def fetch_us_batch(
     fetcher,
     codes: List[str],
-    name_map: Dict[str, str],
     expired_cache: Dict[str, Dict],
-    max_workers: int = 3,
-    _nested: bool = False,
     deadline: float | None = None,
 ) -> Dict[str, Dict]:
     """Fetch US quotes Sina-first, with one bounded Finnhub supplement window."""
-    del name_map, max_workers, _nested
     results: Dict[str, Dict] = {}
     finnhub_key = _config.get("finnhub_api_key")
     us_provider = USStockProvider(fetcher)

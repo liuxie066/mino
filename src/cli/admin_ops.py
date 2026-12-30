@@ -348,7 +348,7 @@ def cmd_holdings_reconcile(args):
 
 
 def cmd_holdings_cases(args):
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     db_path = OperationStateStore.resolve_db_path_read_only()
     OperationStateStore.assert_no_unmigrated_legacy_db(db_path)
@@ -413,7 +413,7 @@ def cmd_holdings_recover(args):
 def cmd_holdings_events_status(args):
     from src import config
     from src.app.holdings_event_service import HoldingsEventTarget
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.configuration.feishu_credentials import FeishuCredentialConfigError
     from src.feishu.holdings_event_adapter import FeishuHoldingsEventAdapter
     from src.storage import require_feishu_backend
@@ -605,7 +605,7 @@ def cmd_events_status(args):
     from src import config
     from src.app.cash_flow_event_service import CashFlowEventTarget
     from src.app.holdings_event_service import HoldingsEventTarget
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.configuration.feishu_credentials import FeishuCredentialConfigError
     from src.feishu.bitable_event_adapter import (
         FeishuBitableEventAdapter,
@@ -726,7 +726,7 @@ def cmd_events_listen(args):
     )
     from src.app.cash_flow_event_inbox_service import CashFlowEventInboxService
     from src.app.holding_event_inbox_service import HoldingEventInboxService
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
     from src.feishu.bitable_event_adapter import FeishuBitableEventAdapter
     from src.service.application import PortfolioService
 
@@ -925,7 +925,7 @@ def cmd_cash_flow_reconcile(args):
     def direct():
         from contextlib import ExitStack
         from src.app.cash_flow_effect_service import CashFlowEffectService
-        from src.app.operation_state_store import OperationStateStore
+        from src.app.operation_state import OperationStateStore
         from src.process_lock import cash_flow_record_lock_key, host_quiesce_shared, process_lock
         from src.storage import create_storage
 
@@ -1106,22 +1106,6 @@ def cmd_cash_flow_duplicates(args):
     return result
 
 
-def cmd_cash_flow_fx_import_legacy(args):
-    if not bool(args.confirm):
-        raise SystemExit("cash-flow fx-evidence import-legacy requires --confirm")
-    from src.app.cash_flow_effect_store import CashFlowEffectStore
-    from src.app.operation_state_store import OperationStateStore
-
-    legacy_path = args.legacy_db or CashFlowEffectStore.resolve_db_path()
-    result = {
-        "success": True,
-        "legacy_db": str(legacy_path),
-        **OperationStateStore().import_legacy_fx_confirmations(legacy_path),
-    }
-    _dump(result, bool(args.json))
-    return result
-
-
 def _cash_flow_effect_components():
     from src import config
     from src.app.cash_flow_effect_service import CashFlowEffectService
@@ -1198,7 +1182,7 @@ def cmd_cash_flow_review(args):
 def cmd_cash_flow_effects_scan(args):
     def direct():
         from src import config
-        from src.app.operation_state_store import OperationStateStore
+        from src.app.operation_state import OperationStateStore
 
         # Preflight before effects-store construction, locks, and the FX retry handler.
         if config.get_storage_backend() == "sqlite":

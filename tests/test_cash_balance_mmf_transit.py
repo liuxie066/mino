@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 from src.app.futu_balance_sync_service import FutuOpenApiBalanceProvider
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.mmf_transit import ConfirmedMmfTransfer, MmfSettlementFlow, TransferDirection
 from src.local_cache import LocalPriceCache
 from src.storage.sqlite.storage import SqliteStorage

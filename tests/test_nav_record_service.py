@@ -15,7 +15,7 @@ from src.app.cash_flow_summary_service import CashFlowSummaryService
 from src.app.compensation_service import PartialWriteError
 from src.app.nav_finality import NavWriteContext
 from src.app.nav_record_service import NavRecordService
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.app.valuation_service import ValuationService
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
@@ -1689,7 +1689,6 @@ def test_closed_nav_uses_exact_empty_snapshot_set_and_overwrite_authority():
     assert skill.storage.apply_holding_snapshot_actions.call_args.kwargs[
         "actions"
     ].deletes == ("snapshot-open",)
-    skill.storage.batch_upsert_holding_snapshots.assert_not_called()
 
 
 def test_closed_nav_unconfirmed_overwrite_performs_zero_mutation():

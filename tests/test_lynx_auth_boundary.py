@@ -19,7 +19,7 @@ import uvicorn
 from scripts import export_lynx_openapi, export_om_openapi, serve as serve_script
 from src import config
 from src.app.futu_refresh_worker import FutuRefreshWorker
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.process_lock import host_quiesce_shared
 from src.service.application import PortfolioService
 from src.service.auth import LynxAuthConfig, PM_LYNX_API_VERSION
@@ -190,10 +190,8 @@ def test_non_loopback_isolation_never_bypassed_by_allow_remote_or_forwarded_head
         ("GET", "/quality/status"),
         ("GET", "/api/v1/accounts"),
         ("GET", "/api/v1/holdings?account=lx"),
+        ("GET", "/api/v1/nav?account=lx"),
         ("POST", "/api/v1/agent/holdings/rec123/name-preview"),
-        ("GET", "/accounts"),
-        ("GET", "/holdings?account=lx"),
-        ("GET", "/nav?account=lx"),
         ("POST", "/nav/record"),
         ("POST", "/daily-nav-job"),
         ("GET", "/report/daily?account=lx"),
@@ -446,14 +444,14 @@ def test_online_backup_quiesce_blocks_writes_pauses_worker_and_coordinates_lock(
     # Double acquire returns 409
     assert client.post("/internal/backup-quiesce/acquire", json={}).status_code == 409
 
-    # 2. While quiescing, durable-refresh-requests & HTTP writes return 503 SERVICE_BACKUP_QUIESCING
-    durable_resp = client.post(
-        "/api/v1/futu/holdings/durable-refresh-requests",
-        json={"account": "lx", "request_id": "req-quiesce-1"},
+    # 2. While quiescing, HTTP writes return 503 SERVICE_BACKUP_QUIESCING
+    sync_resp = client.post(
+        "/api/v1/futu/holdings/sync",
+        json={"account": "lx", "dry_run": True, "confirm": False},
     )
-    assert durable_resp.status_code == 503
-    assert durable_resp.json()["error_code"] == "SERVICE_BACKUP_QUIESCING"
-    assert durable_resp.headers["x-pm-api-version"] == "portfolio.api.v1"
+    assert sync_resp.status_code == 503
+    assert sync_resp.json()["error_code"] == "SERVICE_BACKUP_QUIESCING"
+    assert sync_resp.headers["x-pm-api-version"] == "portfolio.api.v1"
 
     lynx_write_resp = client.post(
         "/api/lynx/v1/accounts",

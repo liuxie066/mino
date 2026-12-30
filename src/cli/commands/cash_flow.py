@@ -13,7 +13,7 @@ from src.app.cash_flow_fx_confirmation import (
     ALLOWED_FX_EVIDENCE_TYPES,
     evaluate_cash_flow_fx_confirmation,
 )
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
     cash_flow_generated_fingerprint,

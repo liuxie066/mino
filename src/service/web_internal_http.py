@@ -10,7 +10,7 @@ from fastapi.encoders import jsonable_encoder
 from src import config
 from src.app.cash_flow_effect_store import EffectApplyingProtectedError
 from src.app.operation_state._fx_confirmation_mixin import FXConfirmationConflictError
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_effect_inputs import effect_outcome
 from src.domain.holding_mutations import HoldingMutationConflictError
 from src.web.write_client import (

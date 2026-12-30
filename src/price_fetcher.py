@@ -148,16 +148,15 @@ class PriceFetcher:
                     market_closed_ttl_multiplier: float = 1.0,
                     accept_stale_when_closed: bool = False,
                     max_stale_after_expiry_sec: int = 0,
-                    force_refresh: bool = False, use_concurrent: bool = True,
+                    force_refresh: bool = False,
                     skip_us: bool = False, use_cache_only: bool = False,
                     deadline: float | None = None) -> Dict[str, Dict]:
-        """批量获取价格 (智能缓存 + 并发查询)
+        """批量获取价格 (智能缓存)
 
         Args:
             codes: 资产代码列表
             name_map: 代码到名称的映射
             force_refresh: 强制刷新缓存
-            use_concurrent: 是否使用并发查询
             skip_us: 是否跳过美股查询（用于快速获取）
             use_cache_only: 仅使用缓存，不请求实时价格（超时时使用）
 
@@ -172,7 +171,6 @@ class PriceFetcher:
             accept_stale_when_closed=accept_stale_when_closed,
             max_stale_after_expiry_sec=max_stale_after_expiry_sec,
             force_refresh=force_refresh,
-            use_concurrent=use_concurrent,
             skip_us=skip_us,
             use_cache_only=use_cache_only,
             deadline=deadline,

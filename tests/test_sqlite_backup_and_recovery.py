@@ -19,7 +19,7 @@ from src.app.cash_flow_effect_store import (
 )
 from src.app.compensation_service import CompensationService
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore, futu_holdings_digest
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.cash_flow_contracts import CompletedCashFlowFacts
 from src.models import AssetType, Holding
 from src.process_lock import (

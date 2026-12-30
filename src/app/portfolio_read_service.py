@@ -275,7 +275,6 @@ class PortfolioReadService:
                 warnings=holdings_warnings or (),
             )
             valuation = normalized_valuation.to_portfolio_valuation()
-            normalized_valuation.assert_compatible(valuation)
         return self._snapshot_payload(
             normalized_valuation=normalized_valuation,
             valuation=valuation,
@@ -296,7 +295,6 @@ class PortfolioReadService:
         if normalized_valuation.account != self.account:
             raise ValueError("normalized valuation account mismatch")
         valuation = normalized_valuation.to_portfolio_valuation()
-        normalized_valuation.assert_compatible(valuation)
         return self._snapshot_payload(
             normalized_valuation=normalized_valuation,
             valuation=valuation,
@@ -377,11 +375,7 @@ class PortfolioReadService:
         include_cash: bool = True,
         group_by_market: bool = False,
         include_price: bool = False,
-        group_by_broker: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        if group_by_broker is not None:
-            group_by_market = group_by_broker
-
         if include_price:
             snapshot = self.build_snapshot()
             holdings_data = snapshot.get("holdings_data") or {}

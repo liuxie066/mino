@@ -16,7 +16,7 @@ from .cash_flow_fx_confirmation import (
     evaluate_cash_flow_fx_confirmation,
     frozen_fx_confirmation_identity,
 )
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 
 
 CASH_FLOW_ATTENTION_RECEIPT_TYPE = "cash_flow_reconcile_attention_required"
@@ -61,7 +61,6 @@ class CashFlowEventCompletionService:
         self.storage = storage
         self.operation_store = operation_store or OperationStateStore()
         self.lock_factory = lock_factory
-        self._legacy_fx_imported = False
 
     def __call__(self, *, record_id: str, trigger: Dict[str, Any]) -> Dict[str, Any]:
         return self.process_record(record_id=record_id, trigger=trigger)
@@ -166,7 +165,6 @@ class CashFlowEventCompletionService:
         currency = str(row.get("currency") or "").upper()
         confirmation = None
         if currency != "CNY":
-            self._ensure_legacy_fx_imported()
             confirmation = self.operation_store.latest_fx_confirmation(
                 str(row.get("record_id") or preview["record_id"])
             )
@@ -232,12 +230,6 @@ class CashFlowEventCompletionService:
                 "receipts": [receipt],
             }
         return None
-
-    def _ensure_legacy_fx_imported(self) -> None:
-        if self._legacy_fx_imported:
-            return
-        self.operation_store.import_default_legacy_fx_confirmations()
-        self._legacy_fx_imported = True
 
     @classmethod
     def _attention_receipt(

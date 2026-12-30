@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .holdings_reconciliation_service import HoldingsReconciliationService
 from .holdings_workflow_service import HoldingsWorkflowService
-from .operation_state_store import OperationStateStore
+from .operation_state import OperationStateStore
 
 RECORD_PATTERN = r'^[A-Za-z0-9_-]{1,128}$'
 

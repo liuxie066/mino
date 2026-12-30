@@ -1235,7 +1235,7 @@ def backup_consistent_recovery(
         )
     )
     from src.app.cash_flow_effect_store import CashFlowEffectStore
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     effects_src = (
         Path(effects_db_path).expanduser().resolve()
@@ -1899,7 +1899,7 @@ def init_sqlite_storage(
         CashFlowEffectStore,
         parse_strict_iso_date,
     )
-    from src.app.operation_state_store import OperationStateStore
+    from src.app.operation_state import OperationStateStore
 
     parsed_cutover = parse_strict_iso_date(cutover_date, label="cutover_date")
     configured_cutover = config.get("cash_flow.effects.cutover_date")

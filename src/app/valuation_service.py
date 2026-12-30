@@ -40,7 +40,6 @@ class ValuationService:
         account: str,
         fetch_prices: bool = True,
         price_timeout_seconds: int = 25,
-        allow_stale_price_fallback: bool = True,
         price_market_closed_ttl_multiplier: float = 1.0,
         run_quote_pool: Any = None,
         supplemental_codes: list[str] | None = None,
@@ -60,7 +59,6 @@ class ValuationService:
             account=account,
             fetch_prices=fetch_prices,
             price_timeout_seconds=price_timeout_seconds,
-            allow_stale_price_fallback=allow_stale_price_fallback,
             price_market_closed_ttl_multiplier=(
                 price_market_closed_ttl_multiplier
             ),
@@ -85,7 +83,6 @@ class ValuationService:
         account: str,
         fetch_prices: bool = True,
         price_timeout_seconds: int = 25,
-        allow_stale_price_fallback: bool = True,
         price_market_closed_ttl_multiplier: float = 1.0,
         run_quote_pool: Any = None,
         supplemental_codes: list[str] | None = None,
@@ -140,7 +137,6 @@ class ValuationService:
                 holdings=[holding for holding in account_holdings if holding.asset_type != AssetType.OPTION],
                 supplemental_codes=supplemental,
                 price_timeout_seconds=price_timeout_seconds,
-                allow_stale_price_fallback=allow_stale_price_fallback,
                 price_market_closed_ttl_multiplier=price_market_closed_ttl_multiplier,
                 run_quote_pool=run_quote_pool,
                 deadline=deadline,
@@ -352,7 +348,6 @@ class ValuationService:
         holdings: Sequence[Any],
         supplemental_codes: Sequence[str] | None = None,
         price_timeout_seconds: int = 25,
-        allow_stale_price_fallback: bool = True,
         price_market_closed_ttl_multiplier: float = 1.0,
         run_quote_pool: Any = None,
         deadline: float | None = None,
@@ -403,7 +398,7 @@ class ValuationService:
                 or MarketTimeUtil.is_hk_market_open()
                 or MarketTimeUtil.is_us_market_open()
             )
-            accept_stale_when_closed = allow_stale_price_fallback and not any_open
+            accept_stale_when_closed = not any_open
             market_closed_ttl_multiplier = (
                 price_market_closed_ttl_multiplier if not any_open else 1.0
             )
@@ -421,7 +416,6 @@ class ValuationService:
             "asset_type_map": asset_type_map,
             "market_closed_ttl_multiplier": market_closed_ttl_multiplier,
             "accept_stale_when_closed": accept_stale_when_closed,
-            "use_concurrent": True,
             "skip_us": False,
             "deadline": effective_deadline,
         }

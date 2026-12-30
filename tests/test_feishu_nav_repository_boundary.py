@@ -141,24 +141,24 @@ def test_feishu_storage_exposes_stable_snapshots_repository():
     assert storage.snapshots is storage.snapshots
 
 
-def test_snapshots_mixin_stays_thin_and_delegates_batch_upsert(monkeypatch):
+def test_snapshots_mixin_stays_thin_and_delegates_fresh_list(monkeypatch):
     storage = FeishuStorage(client=Mock())
     calls = []
 
-    def fake_batch_upsert_holding_snapshots(snapshots, dry_run=False):
-        calls.append((snapshots, dry_run))
-        return {"dry_run": dry_run, "created": 0, "updated": 0}
+    def fake_list_holding_snapshots_fresh(*, account, as_of):
+        calls.append((account, as_of))
+        return []
 
     monkeypatch.setattr(
         storage.snapshots,
-        "batch_upsert_holding_snapshots",
-        fake_batch_upsert_holding_snapshots,
+        "list_holding_snapshots_fresh",
+        fake_list_holding_snapshots_fresh,
     )
 
-    result = storage.batch_upsert_holding_snapshots([], dry_run=True)
+    result = storage.list_holding_snapshots_fresh(account="lx", as_of="2026-03-19")
 
-    assert result == {"dry_run": True, "created": 0, "updated": 0}
-    assert calls == [([], True)]
+    assert result == []
+    assert calls == [("lx", "2026-03-19")]
 
     source = inspect.getsource(SnapshotsMixin)
     assert "list_records(" not in source

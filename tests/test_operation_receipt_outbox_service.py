@@ -11,7 +11,7 @@ from src.app.operation_receipt_outbox_service import (
     OperationReceiptDispatchStateUnknown,
     OperationReceiptOutboxService,
 )
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 
 
 def _enqueue(store, key, receipt_type="holding_case_discovered"):

@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from src.app.holding_change_monitor_service import HoldingChangeMonitorService, MonitorSettings
-from src.app.operation_state_store import OperationStateStore
+from src.app.operation_state import OperationStateStore
 from src.domain.holdings import RawHoldingRecord
 from src.domain.holding_changes import observe
 from src.app.holdings_validation import duplicate_holding_groups
