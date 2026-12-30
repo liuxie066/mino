@@ -95,7 +95,7 @@ bash scripts/install.sh
 ```
 
 建库后先查 `./mino account list --json`，按实际需要预演创建首个组合，再确认并回读。
-完整步骤见 [Agent 操作指引](SKILL.md)。
+完整步骤见 [安装、运维与兼容入口指引](docs/skill-operations.md) 与 [Agent 操作指引](SKILL.md)。
 
 默认配置路径为 `~/.mino/config.yaml`（可通过 `MINO_CONFIG_FILE` 覆盖），默认数据目录为 `~/.mino/data`（可通过 `MINO_DATA_DIR` 覆盖）。从旧版 `portfolio-management` 升级时，先停用全部旧 `portfolio-*.service/.timer` 单元，再运行：
 
