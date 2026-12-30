@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import argparse
+from datetime import UTC, date, datetime
 from typing import Any, Mapping, Optional
 
 from src import config
+from src.app.quality.nav_freshness import latest_required_nav_window
 
 from ..formatting import render_csv, render_table
 from ..runtime import CliError, build_offline_calendar
@@ -148,6 +150,130 @@ def _artifact_domain_last_ok(
     return None
 
 
+def _artifact_nav_expected_date(
+    quality_artifact: Optional[Mapping[str, Any]],
+    *,
+    account_id: str,
+    offline_cal: Any,
+) -> Optional[str]:
+    if not isinstance(quality_artifact, Mapping) or offline_cal is None:
+        return None
+    datasets = quality_artifact.get("datasets")
+    nav_ds: Optional[Mapping[str, Any]] = None
+    if isinstance(datasets, list):
+        for ds in datasets:
+            if not isinstance(ds, Mapping):
+                continue
+            if str(ds.get("dataset_id") or "").strip() != "pm.nav":
+                continue
+            scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
+            if str(scope.get("account") or "").strip() == account_id:
+                nav_ds = ds
+                break
+    if nav_ds is not None:
+        ext = nav_ds.get("extensions")
+        pm_ext = ext.get("pm") if isinstance(ext, Mapping) else None
+        raw_exp = pm_ext.get("expected_nav_date") if isinstance(pm_ext, Mapping) else None
+        if isinstance(raw_exp, str):
+            text = raw_exp.strip()
+            if len(text) == 10:
+                try:
+                    parsed = date.fromisoformat(text)
+                except ValueError:
+                    parsed = None
+                if parsed is not None and parsed.isoformat() == text:
+                    return text
+    raw_obs = (
+        (nav_ds.get("as_of_utc") if nav_ds is not None else None)
+        or quality_artifact.get("observed_at_utc")
+    )
+    if not raw_obs:
+        return None
+    try:
+        obs_dt = datetime.fromisoformat(str(raw_obs).strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if obs_dt.tzinfo is None:
+        return None
+    window = latest_required_nav_window(obs_dt.astimezone(UTC))
+    return offline_cal.previous_business_day(before=window.run_day).isoformat()
+
+
+def _artifact_nav_blockers(
+    quality_artifact: Optional[Mapping[str, Any]],
+    *,
+    account_id: str,
+    nav_up_to_date: bool,
+) -> list[dict[str, Any]]:
+    if not isinstance(quality_artifact, Mapping):
+        return []
+    datasets = quality_artifact.get("datasets")
+    if not isinstance(datasets, list):
+        return []
+    blockers: list[dict[str, Any]] = []
+    for ds in datasets:
+        if not isinstance(ds, Mapping):
+            continue
+        ds_id = str(ds.get("dataset_id") or "").strip()
+        if ds_id not in {"pm.nav", "pm.nav_history"}:
+            continue
+        scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
+        if str(scope.get("account") or "").strip() != account_id:
+            continue
+        ds_status = str(ds.get("status") or "").strip().lower()
+        if ds_status not in {"untrusted", "unavailable"}:
+            continue
+        reasons = ds.get("reason_codes") if isinstance(ds.get("reason_codes"), list) else []
+        code = str(reasons[0]) if reasons else ds_status.upper()
+        if code == "NAV_EVIDENCE_STALE" and nav_up_to_date:
+            continue
+        ds_checks = ds.get("checks") if isinstance(ds.get("checks"), list) else []
+        first_msg = (
+            ds_checks[0].get("message")
+            if ds_checks and isinstance(ds_checks[0], Mapping)
+            else None
+        )
+        freshness = ds.get("freshness") if isinstance(ds.get("freshness"), Mapping) else {}
+        entry: dict[str, Any] = {
+            "code": code,
+            "severity": "blocker",
+            "dataset_id": ds_id,
+            "status": ds_status,
+            "message": str(first_msg or f"Dataset {ds_id} is {ds_status} ({code})."),
+        }
+        if freshness.get("expected_by_utc"):
+            entry["expected_by_utc"] = freshness["expected_by_utc"]
+        blockers.append(entry)
+    return blockers
+
+
+def _reconcile_summary_with_merged_accounts(
+    summary_payload: Any,
+    *,
+    account_states: list[dict[str, Any]],
+) -> Any:
+    if not isinstance(summary_payload, Mapping):
+        return summary_payload
+    if not any(state.get("artifact_nav_merged") for state in account_states):
+        return summary_payload
+    updated = dict(summary_payload)
+    updated["fresh_account_count"] = sum(
+        1 for state in account_states if state["valuation_freshness"] == "fresh"
+    )
+    updated["stale_account_count"] = sum(
+        1 for state in account_states if state["valuation_freshness"] == "stale"
+    )
+    updated["blocked_account_count"] = sum(
+        1 for state in account_states if state["valuation_freshness"] == "blocked"
+    )
+    updated["disabled_account_count"] = sum(
+        1 for state in account_states if state["valuation_freshness"] == "disabled"
+    )
+    updated["total_gaps"] = sum(int(state["gap_count"]) for state in account_states)
+    updated["total_blockers"] = sum(int(state["blocker_count"]) for state in account_states)
+    return updated
+
+
 def _build_domain_checks(
     acc_report: Mapping[str, Any],
     *,
@@ -155,16 +281,90 @@ def _build_domain_checks(
     checked_at_utc: str,
     quality_artifact: Optional[Mapping[str, Any]],
     cal_meta: Mapping[str, Any],
-) -> tuple[list[dict[str, Any]], bool]:
+    query_expected_nav_date: Optional[str] = None,
+    offline_cal: Any = None,
+) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
     account_id = str(acc_report["account_id"])
     raw_gaps = list(acc_report.get("gaps") or [])
     normalized_gaps = [_normalize_offline_gap(g, cal_meta) for g in raw_gaps]
-    has_unverified_weekday_gap = any(g.get("code") == "UNVERIFIED_WEEKDAY_GAP" for g in normalized_gaps)
 
     by_domain: dict[str, list[dict[str, Any]]] = {d: [] for d in VALID_QUALITY_DOMAINS}
     for gap in normalized_gaps:
         dom = _classify_gap_domain(str(gap.get("code") or ""))
         by_domain.setdefault(dom, []).append(gap)
+
+    artifact_expected_nav_date = (
+        _artifact_nav_expected_date(
+            quality_artifact,
+            account_id=account_id,
+            offline_cal=offline_cal,
+        )
+        if "nav" in domains
+        else None
+    )
+    include_artifact_nav = bool(
+        "nav" in domains
+        and query_expected_nav_date
+        and artifact_expected_nav_date == str(query_expected_nav_date).strip()
+    )
+    artifact_nav_merged = False
+
+    if (
+        include_artifact_nav
+        and str(acc_report.get("status") or "active") == "active"
+        and bool(acc_report.get("nav_enabled", True))
+    ):
+        artifact_nav_blockers = _artifact_nav_blockers(
+            quality_artifact,
+            account_id=account_id,
+            nav_up_to_date=bool(acc_report.get("nav_up_to_date", False)),
+        )
+        if artifact_nav_blockers:
+            nav_gaps = by_domain.setdefault("nav", [])
+            if any(b.get("code") == "NAV_EVIDENCE_STALE" for b in artifact_nav_blockers):
+                nav_gaps[:] = [
+                    g for g in nav_gaps if g.get("code") != "UNVERIFIED_WEEKDAY_GAP"
+                ]
+            existing_codes = {str(g.get("code") or "") for g in nav_gaps}
+            for blocker in artifact_nav_blockers:
+                if str(blocker.get("code") or "") not in existing_codes:
+                    nav_gaps.append(blocker)
+                    existing_codes.add(str(blocker.get("code") or ""))
+                    artifact_nav_merged = True
+
+    has_unverified_weekday_gap = any(
+        g.get("code") == "UNVERIFIED_WEEKDAY_GAP"
+        for dom_list in by_domain.values()
+        for g in dom_list
+    )
+
+    if artifact_nav_merged:
+        all_account_gaps = [g for dom_list in by_domain.values() for g in dom_list]
+        merged_blocker_count = sum(1 for g in all_account_gaps if g.get("severity") == "blocker")
+        merged_warning_count = sum(1 for g in all_account_gaps if g.get("severity") == "warning")
+        acc_status = str(acc_report.get("status") or "active")
+        nav_enabled = bool(acc_report.get("nav_enabled", True))
+        if acc_status == "archived" or not nav_enabled:
+            merged_freshness = "disabled"
+        elif merged_blocker_count > 0:
+            merged_freshness = "blocked"
+        elif merged_warning_count > 0:
+            merged_freshness = "stale"
+        else:
+            merged_freshness = "fresh"
+        account_state = {
+            "artifact_nav_merged": True,
+            "valuation_freshness": merged_freshness,
+            "gap_count": len(all_account_gaps),
+            "blocker_count": merged_blocker_count,
+        }
+    else:
+        account_state = {
+            "artifact_nav_merged": False,
+            "valuation_freshness": str(acc_report.get("valuation_freshness") or "fresh"),
+            "gap_count": len(raw_gaps),
+            "blocker_count": int(acc_report.get("blocker_count") or 0),
+        }
 
     checks: list[dict[str, Any]] = []
     for dom in domains:
@@ -204,7 +404,7 @@ def _build_domain_checks(
             "blockers": blockers,
             "affected_metrics": _DOMAIN_AFFECTED_METRICS[dom] if (blockers or warnings or status == "unavailable") else [],
         })
-    return checks, has_unverified_weekday_gap
+    return checks, has_unverified_weekday_gap, account_state
 
 
 def _render_quality_checks_table(envelope: Mapping[str, Any]) -> str:
@@ -659,9 +859,17 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
     quality_artifact = service.quality_status()
     warnings: list[dict[str, Any]] = []
     scope = resolve_read_account_scope(args, service)
-    sync_report = service.sync_status_service(calendar=offline_cal).get_status(
+    sync_svc = service.sync_status_service(calendar=offline_cal)
+    if run_date is not None:
+        effective_run_date = run_date
+    else:
+        now_utc = sync_svc.now_utc_factory()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        effective_run_date = latest_required_nav_window(now_utc).run_day
+    sync_report = sync_svc.get_status(
         accounts=list(scope.accounts) if scope.accounts else None,
-        run_date=run_date,
+        run_date=effective_run_date,
     )
 
     checks: list[dict[str, Any]] = []
@@ -671,17 +879,25 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
     summary_payload = sync_report.get("summary")
 
     returned_accounts: set[str] = set()
+    account_states: list[dict[str, Any]] = []
     for acc_rep in sync_report.get("accounts") or []:
         returned_accounts.add(str(acc_rep["account_id"]))
-        acc_checks, acc_unverified = _build_domain_checks(
+        acc_checks, acc_unverified, acc_state = _build_domain_checks(
             acc_rep,
             domains=domains,
             checked_at_utc=checked_at,
             quality_artifact=quality_artifact,
             cal_meta=cal_meta,
+            query_expected_nav_date=expected_nav_date,
+            offline_cal=offline_cal,
         )
         checks.extend(acc_checks)
+        account_states.append(acc_state)
         any_unverified_gap = any_unverified_gap or acc_unverified
+    summary_payload = _reconcile_summary_with_merged_accounts(
+        summary_payload,
+        account_states=account_states,
+    )
 
     # Never report silent ok/empty when explicitly requested accounts do not exist in storage.
     if scope.mode in {"account", "accounts"}:
@@ -786,25 +1002,42 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             db_readable = quick_check == "ok"
 
     quality_artifact = service.quality_status()
-    sync_report = service.sync_status_service(calendar=offline_cal).get_status(
+    sync_svc = service.sync_status_service(calendar=offline_cal)
+    if run_date is not None:
+        effective_run_date = run_date
+    else:
+        now_utc = sync_svc.now_utc_factory()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=UTC)
+        effective_run_date = latest_required_nav_window(now_utc).run_day
+    sync_report = sync_svc.get_status(
         accounts=list(scope.accounts) if scope.accounts else None,
-        run_date=run_date,
+        run_date=effective_run_date,
     )
     checked_at = str(sync_report.get("checked_at_utc") or "")
+    expected_nav_date = sync_report.get("expected_nav_date")
     checks: list[dict[str, Any]] = []
     any_unverified_gap = False
     returned_accounts: set[str] = set()
+    account_states: list[dict[str, Any]] = []
     for acc_rep in sync_report.get("accounts") or []:
         returned_accounts.add(str(acc_rep["account_id"]))
-        acc_checks, acc_unverified = _build_domain_checks(
+        acc_checks, acc_unverified, acc_state = _build_domain_checks(
             acc_rep,
             domains=list(VALID_QUALITY_DOMAINS),
             checked_at_utc=checked_at,
             quality_artifact=quality_artifact,
             cal_meta=cal_meta,
+            query_expected_nav_date=expected_nav_date,
+            offline_cal=offline_cal,
         )
         checks.extend(acc_checks)
+        account_states.append(acc_state)
         any_unverified_gap = any_unverified_gap or acc_unverified
+    summary_payload = _reconcile_summary_with_merged_accounts(
+        sync_report.get("summary"),
+        account_states=account_states,
+    )
 
     warnings: list[dict[str, Any]] = []
     if scope.mode in {"account", "accounts"}:
@@ -866,11 +1099,11 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
                 "write_seq": write_seq,
             },
             "accounts": list(scope.accounts),
-            "expected_nav_date": sync_report.get("expected_nav_date"),
+            "expected_nav_date": expected_nav_date,
             "checked_at_utc": checked_at,
             "blockers": all_blockers,
             "checks": checks,
-            "summary": sync_report.get("summary"),
+            "summary": summary_payload,
         },
         meta={
             "command": "mino quality check",

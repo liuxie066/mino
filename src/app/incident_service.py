@@ -65,7 +65,12 @@ _FRESHNESS_FAILURE_REASON_CODES = frozenset({
     "SYNC_RECEIPT_STALE",
     "SYNC_RECEIPT_CLOCK_SKEW",
     "SYNC_RECEIPT_MISSING_OR_INVALID_TIME",
+    "NAV_EVIDENCE_STALE",
+    "NAV_EVIDENCE_CLOCK_SKEW",
+    "NAV_CALENDAR_CONFIG_INVALID",
 })
+
+_NAV_VALUATION_DATASET_IDS = frozenset({"pm.prices", "pm.fx", "pm.nav"})
 
 _FUTURE_CLOCK_SKEW_TOLERANCE = timedelta(minutes=5)
 
@@ -651,6 +656,8 @@ class IncidentService:
         for ds in datasets:
             if not isinstance(ds, Mapping):
                 continue
+            if str(ds.get("dataset_id") or "").strip() in _NAV_VALUATION_DATASET_IDS:
+                continue
             scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
             acc = sanitize_account(scope.get("account"))
             freshness = ds.get("freshness") if isinstance(ds.get("freshness"), Mapping) else {}
@@ -778,22 +785,28 @@ class IncidentService:
                     self._query_nav_history_duplicate_timestamp(portfolio_db_path, safe_acc)
                     or artifact_day_anchor
                 )
-            elif ds_id in {"pm.prices", "pm.fx", "pm.nav"}:
-                nav_date_anchor: Optional[datetime] = None
-                for ref in (ds.get("evidence_refs") or ()):
-                    if isinstance(ref, Mapping):
-                        match = _NAV_EVIDENCE_DATE_RE.fullmatch(str(ref.get("evidence_id") or "").strip())
-                        if match:
-                            nav_date_anchor = normalize_timestamp_to_utc(f"{match.group(1)}T00:00:00Z")
-                            break
-                if as_of_dt is not None and as_of_dt != artifact_obs_dt and as_of_dt <= max_allowed_ts:
-                    ts = as_of_dt
-                elif nav_date_anchor is not None:
-                    ts = nav_date_anchor
-                elif safe_acc and safe_acc in expected_by_account:
-                    ts = expected_by_account[safe_acc]
+            elif ds_id in _NAV_VALUATION_DATASET_IDS:
+                freshness_status = str(freshness.get("status") or "").strip().lower()
+                if reason_code in _FRESHNESS_FAILURE_REASON_CODES or (
+                    freshness_status == "stale" and ds_exp is not None
+                ):
+                    ts = ds_exp or artifact_day_anchor
                 else:
-                    ts = artifact_day_anchor
+                    nav_date_anchor: Optional[datetime] = None
+                    for ref in (ds.get("evidence_refs") or ()):
+                        if isinstance(ref, Mapping):
+                            match = _NAV_EVIDENCE_DATE_RE.fullmatch(str(ref.get("evidence_id") or "").strip())
+                            if match:
+                                nav_date_anchor = normalize_timestamp_to_utc(f"{match.group(1)}T00:00:00Z")
+                                break
+                    if as_of_dt is not None and as_of_dt != artifact_obs_dt and as_of_dt <= max_allowed_ts:
+                        ts = as_of_dt
+                    elif nav_date_anchor is not None:
+                        ts = nav_date_anchor
+                    elif ds_exp is not None:
+                        ts = ds_exp
+                    else:
+                        ts = artifact_day_anchor
             elif reason_code in _FRESHNESS_FAILURE_REASON_CODES:
                 ts = (
                     ds_exp

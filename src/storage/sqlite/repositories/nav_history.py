@@ -598,7 +598,8 @@ class SqliteNavHistoryRepository:
             navs = self._read_account_rows_in_conn(conn, account)
         return [item for item in navs if item.date and item.date >= start_date]
 
-    def get_latest_nav(self, account: str) -> Optional[NAVHistory]:
+    def get_latest_nav(self, account: str, *, fresh: bool = False) -> Optional[NAVHistory]:
+        del fresh  # SQLite always reads the latest committed row directly from disk.
         with self._conn_manager.read_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM nav_history WHERE account = ? ORDER BY date DESC LIMIT 1",

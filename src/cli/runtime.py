@@ -157,16 +157,9 @@ def build_offline_calendar() -> tuple[BusinessCalendarService, dict[str, Any]]:
 
     Never invokes ``BusinessCalendarService.from_config()`` or ``futu.OpenQuoteContext``.
     """
-    holidays: list[str] = []
-    for key in ("nav.holidays", "calendar.holidays"):
-        raw = config.get(key)
-        if raw in (None, ""):
-            continue
-        if isinstance(raw, str):
-            holidays.extend(part.strip() for part in raw.split(",") if part.strip())
-        elif isinstance(raw, (list, tuple, set)):
-            holidays.extend(str(item).strip() for item in raw if str(item or "").strip())
-    cal = BusinessCalendarService(holidays=holidays)
+    from src.app.quality.nav_freshness import load_offline_nav_calendar
+
+    cal = load_offline_nav_calendar()
     basis = "offline_configured_holidays" if cal.holidays else "offline_weekday_heuristic"
     meta: dict[str, Any] = {
         "calendar_basis": basis,

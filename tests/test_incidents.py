@@ -9081,3 +9081,387 @@ def test_downstream_calendar_error_after_resolved_date_keeps_resolved_date_and_a
     assert len(resolved) == 1
     assert resolved[0]["state"] == "resolved"
     assert resolved[0]["fingerprint"] == active[0]["fingerprint"]
+
+
+def test_sqlite_quality_nav_freshness_e2e_across_midnight_stale_missing_and_cli_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """End-to-end SQLite regression: PMQualityService -> IncidentService -> mino quality status.
+
+    Verifies all 4 operational states with fixed virtual clocks (zero real-clock or OpenD calls):
+    1. Cross-midnight (Wed 00:05 CST) holding Mon T-2 NAV -> all trusted, 0 incidents, CLI ok.
+    2. Normal up-to-date (Wed 09:00 CST) holding Tue T-1 NAV -> all trusted, 0 incidents, CLI ok.
+    3. Real missed run past 08:25 CST (Wed 08:26 CST) holding Mon NAV -> ONLY pm.nav stale
+       (NAV_EVIDENCE_STALE @ 08:25 CST, zero 15m spam, prices/fx stay trusted, CLI nav=blocked).
+    4. Zero NAV records in DB at Wed 00:05 CST (evening Futu sync at 17:25 CST) ->
+       all 3 fail closed and anchor on 08:25 CST NAV window, NEVER 17:25 CST!
+    """
+    from datetime import date
+    import yaml
+
+    from src.app.business_calendar_service import BusinessCalendarService
+    from src.app.futu_sync_evidence import FutuSyncEvidenceStore
+    from src.app.quality.artifact import QualityArtifactStore
+    from src.app.quality.service import PMQualityService
+    from src.app.sync_status_service import SyncStatusService
+    from src.models import AssetType, NAVHistory
+    from src.storage.sqlite import SqliteStorage
+
+    def _forbid_opend(*_args, **_kwargs):
+        raise AssertionError("offline quality E2E must NEVER invoke OpenD")
+
+    monkeypatch.setattr(BusinessCalendarService, "_futu_market_days", classmethod(_forbid_opend))
+    monkeypatch.setattr(BusinessCalendarService, "_futu_market_days_window", classmethod(_forbid_opend))
+
+    data_dir = tmp_path / "e2e_data"
+    data_dir.mkdir(parents=True)
+    cfg = tmp_path / "e2e_config.yaml"
+    cfg.write_text(
+        yaml.safe_dump({
+            "storage": {"backend": "sqlite", "sqlite": {"path": str(data_dir / "portfolio.sqlite3")}},
+            "data": {"dir": str(data_dir)},
+            "quality": {"accounts": ["lx"], "instance_id": "e2e-mino"},
+            "futu": {
+                "profiles": {
+                    "lx": {
+                        "host": "127.0.0.1",
+                        "port": 11111,
+                        "acc_id": 123456,
+                        "trd_env": "REAL",
+                        "trd_market": "US",
+                    }
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    _set_isolated_env(monkeypatch, cfg, data_dir)
+    monkeypatch.setenv("MINO_STORAGE_BACKEND", "sqlite")
+    monkeypatch.setenv("MINO_SQLITE_DB_PATH", str(data_dir / "portfolio.sqlite3"))
+    app_config.reload_config()
+
+    storage = SqliteStorage(
+        db_path=data_dir / "portfolio.sqlite3",
+        data_dir=data_dir,
+        auto_initialize=True,
+    )
+    storage.accounts.create_account(account_id="lx", display_name="LX", sync_mode="futu_opend")
+    storage.holdings.create_holding_decimal(
+        account="lx",
+        broker="富途",
+        asset_id="CNY-CASH",
+        asset_name="人民币现金",
+        asset_type=AssetType.CASH,
+        quantity="1000.00",
+        currency="CNY",
+        data_source="futu_sync",
+    )
+
+    receipt_store = FutuSyncEvidenceStore(data_dir / "futu_sync_receipts")
+    artifact_store = QualityArtifactStore(data_dir / "quality" / "status.v1.json")
+    settings = app_config.get_futu_account_settings("lx")
+
+    def _save_receipt(obs_utc: str, run_id: str) -> None:
+        receipt_store.save(
+            "lx",
+            run_id,
+            {
+                "schema_version": "pm.futu_sync_receipt.v1",
+                "sync_run_id": run_id,
+                "account": "lx",
+                "source_snapshot_id": f"snap-{run_id}",
+                "source_metadata": {
+                    "provider": "futu-openapi",
+                    "source_snapshot_id": f"snap-{run_id}",
+                    "observed_at_utc": obs_utc,
+                    "account_fingerprint": settings["account_fingerprint"],
+                    "profile_fingerprint": settings["profile_fingerprint"],
+                    "trd_env": "REAL",
+                    "trd_market": "US",
+                    "cash": {
+                        "mode": "per_currency",
+                        "present": True,
+                        "source_fields": {"CNY": "cn_cash", "USD": "us_cash", "HKD": "hk_cash"},
+                        "present_by_currency": {"CNY": True, "USD": True, "HKD": True},
+                    },
+                    "fund_mmf": {"present": True, "source_field": "fund_assets"},
+                    "refresh_cache": True,
+                    "account_verified": True,
+                    "pagination_complete": True,
+                    "position_snapshot_included": True,
+                    "position_count": 1,
+                    "payload_sha256": "0" * 64,
+                },
+                "stages": {
+                    "positions": {"status": "succeeded"},
+                    "securities_cash": {"status": "succeeded"},
+                    "fund_mmf": {"status": "succeeded"},
+                    "pending_asset": {"status": "succeeded"},
+                },
+                "success": True,
+                "holdings_digest_version": "pm.futu_holdings_digest.v3",
+                "partial_write_possible": False,
+                "reconciliation": {
+                    "status": "trusted",
+                    "datasets": {
+                        "pm.holdings_quantity": {"status": "trusted", "reason_code": "MATCH"},
+                        "pm.pending_asset": {"status": "trusted"},
+                        "pm.total_assets": {"status": "trusted"},
+                        "pm.cost_basis": {"status": "trusted", "reason_code": "MATCH"},
+                        "pm.cash_aggregate": {"status": "trusted", "reason_code": "AGGREGATE_CASH_STRUCTURALLY_VALID"},
+                        "pm.fund_mmf": {"status": "trusted", "reason_code": "MATCH"},
+                    },
+                },
+            },
+        )
+        storage.accounts.update_account("lx", online_sync_at_utc=obs_utc)
+
+    def _nav_details(nav_date: date, obs_utc: str) -> dict:
+        return {
+            "valuation_quality": {
+                "observed_at_utc": obs_utc,
+                "prices": {"status": "trusted"},
+                "fx": {"status": "trusted"},
+            },
+            "finality": {
+                "version": 1,
+                "status": "final",
+                "nav_date": nav_date.isoformat(),
+                "valuation_as_of": obs_utc,
+                "writer": "daily-nav-job",
+                "write_reason": "canonical_daily_nav_job",
+                "run_id": f"nav-{nav_date.isoformat()}",
+            },
+        }
+
+    clock = {"now": datetime(2026, 12, 29, 16, 5, tzinfo=UTC)}  # Wed 2026-12-30 00:05 CST
+    orig_sync_init = SyncStatusService.__init__
+
+    def _patched_sync_init(self, *args, **kwargs):
+        kwargs.setdefault("now_utc_factory", lambda: clock["now"])
+        orig_sync_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(SyncStatusService, "__init__", _patched_sync_init)
+    # Also simulate bj_today() == Wed 2026-12-30 so old get_nav_history(days=1) would have returned []!
+    monkeypatch.setattr("src.storage.sqlite.repositories.nav_history.bj_today", lambda: date(2026, 12, 30))
+
+    def _run_quality_status_cli() -> dict:
+        svc = PortfolioService(storage=storage)
+        assert cli_main(["quality", "status", "--account", "lx", "--json"], service=svc) == 0
+        return json.loads(capsys.readouterr().out)
+
+    # --- State 4: Zero NAV records in SQLite DB at Wed 00:05 CST (Futu evening slot = Tue 17:25 CST) ---
+    _save_receipt("2026-12-29T09:11:00Z", "sync-tue-eve")
+    q_svc = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=artifact_store,
+        instance_id="e2e-mino",
+        now_fn=lambda: clock["now"],
+    )
+    q_svc.refresh(accounts=["lx"])
+
+    inc_missing = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents()
+    missing_by_code = {item["error_code"]: item for item in inc_missing["incidents"]}
+    assert {"PRICE_EVIDENCE_INCOMPLETE", "FX_EVIDENCE_INCOMPLETE", "NAV_EVIDENCE_INCOMPLETE"} <= set(missing_by_code)
+    # All 3 missing-NAV incidents must anchor on Tue 08:25 CST (00:25 UTC), NEVER Tue 17:25 CST (09:25 UTC)!
+    for code in ("PRICE_EVIDENCE_INCOMPLETE", "FX_EVIDENCE_INCOMPLETE", "NAV_EVIDENCE_INCOMPLETE"):
+        assert missing_by_code[code]["occurred_at"] == "2026-12-29T00:25:00.000000Z"
+
+    cli_missing = _run_quality_status_cli()
+    cli_missing_by_dom = {c["domain"]: c for c in cli_missing["data"]["checks"]}
+    assert cli_missing_by_dom["prices"]["status"] == "unavailable"
+    assert cli_missing_by_dom["fx"]["status"] == "unavailable"
+    assert cli_missing_by_dom["nav"]["status"] in {"blocked", "unavailable"}
+
+    # --- State 1: Cross-midnight Wed 00:05 CST with Mon 2026-12-28 NAV ---
+    storage.write_nav_record(
+        NAVHistory(
+            date=date(2026, 12, 28),
+            account="lx",
+            total_value=1000.0,
+            shares=1000.0,
+            nav=1.0,
+            details=_nav_details(date(2026, 12, 28), "2026-12-29T00:12:00Z"),
+        )
+    )
+    # Confirm the old bug condition: get_nav_history(days=1) returns [] when bj_today() is 2026-12-30!
+    assert storage.get_nav_history("lx", days=1, fresh=True) == []
+
+    q_svc.refresh(accounts=["lx"])
+    inc_midnight = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents()
+    assert inc_midnight["count"] == 0
+
+    cli_midnight = _run_quality_status_cli()
+    cli_midnight_by_dom = {c["domain"]: c for c in cli_midnight["data"]["checks"]}
+    assert cli_midnight["status"] == "ok"
+    assert cli_midnight_by_dom["prices"]["status"] == "ok"
+    assert cli_midnight_by_dom["fx"]["status"] == "ok"
+    assert cli_midnight_by_dom["nav"]["status"] == "ok"
+    assert cli_midnight_by_dom["nav"]["gaps"] == []
+
+    # --- State 3: Real missed run past 08:25 CST (Wed 08:26 CST still only Mon NAV) ---
+    clock["now"] = datetime(2026, 12, 30, 0, 26, tzinfo=UTC)  # Wed 08:26 CST
+    _save_receipt("2026-12-30T00:11:00Z", "sync-wed-morn")
+    q_svc.refresh(accounts=["lx"])
+
+    inc_stale = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents()
+    assert inc_stale["count"] == 1
+    stale_ev = inc_stale["incidents"][0]
+    assert stale_ev["error_code"] == "NAV_EVIDENCE_STALE"
+    assert stale_ev["occurred_at"] == "2026-12-30T00:25:00.000000Z"  # Exact Wed 08:25 CST deadline!
+    assert "2026-12-28" in (stale_ev.get("error_reason") or "")
+    assert "2026-12-29" in (stale_ev.get("error_reason") or "")
+
+    # 15-minute refresh at Wed 08:41 CST -> ZERO duplicate spam!
+    clock["now"] = datetime(2026, 12, 30, 0, 41, tzinfo=UTC)
+    q_svc.refresh(accounts=["lx"])
+    inc_stale_repeat = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents(
+        since=inc_stale["next_cursor"]
+    )
+    assert inc_stale_repeat["count"] == 0
+
+    cli_stale = _run_quality_status_cli()
+    cli_stale_by_dom = {c["domain"]: c for c in cli_stale["data"]["checks"]}
+    assert cli_stale["status"] == "partial"
+    assert cli_stale_by_dom["prices"]["status"] == "ok"
+    assert cli_stale_by_dom["fx"]["status"] == "ok"
+    assert cli_stale_by_dom["nav"]["status"] == "blocked"
+    assert [b["code"] for b in cli_stale_by_dom["nav"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+    # R1-8: merged artifact nav blocker updates summary counts consistently
+    assert cli_stale["data"]["summary"]["total_blockers"] == 1
+    assert cli_stale["data"]["summary"]["blocked_account_count"] == 1
+    assert cli_stale["data"]["summary"]["fresh_account_count"] == 0
+    assert cli_stale["data"]["summary"]["stale_account_count"] == 0
+
+    # R1-3 & R1-8: explicit same-day --as-of 2026-12-30 matches expected_nav_date=2026-12-29 identically
+    svc_as_of = PortfolioService(storage=storage)
+    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
+    cli_same_day = json.loads(capsys.readouterr().out)
+    cli_same_day_by_dom = {c["domain"]: c for c in cli_same_day["data"]["checks"]}
+    assert cli_same_day["status"] == "partial"
+    assert cli_same_day_by_dom["nav"]["status"] == "blocked"
+    assert [b["code"] for b in cli_same_day_by_dom["nav"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+    assert cli_same_day["data"]["summary"]["total_blockers"] == 1
+    assert cli_same_day["data"]["summary"]["blocked_account_count"] == 1
+
+    assert cli_main(["quality", "check", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
+    cli_check_same_day = json.loads(capsys.readouterr().out)
+    assert cli_check_same_day["status"] == "partial"
+    assert [b["code"] for b in cli_check_same_day["data"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+    assert cli_check_same_day["data"]["summary"]["total_blockers"] == 1
+    assert cli_check_same_day["data"]["summary"]["blocked_account_count"] == 1
+
+    # R2-P2-1 / R1-8: --domains filtering boundary (prices,fx excludes nav blocker vs --domains nav includes it)
+    for extra_args in ([], ["--as-of", "2026-12-30"]):
+        assert cli_main(
+            ["quality", "status", "--account", "lx", "--domains", "prices,fx", *extra_args, "--json"],
+            service=svc_as_of,
+        ) == 0
+        cli_pf = json.loads(capsys.readouterr().out)
+        assert cli_pf["status"] == "ok"
+        assert {c["domain"]: c["status"] for c in cli_pf["data"]["checks"]} == {
+            "prices": "ok",
+            "fx": "ok",
+        }
+        assert all(c["blockers"] == [] for c in cli_pf["data"]["checks"])
+        assert cli_pf["data"]["summary"]["total_blockers"] == 0
+        assert cli_pf["data"]["summary"]["blocked_account_count"] == 0
+
+        assert cli_main(
+            ["quality", "status", "--account", "lx", "--domains", "nav", *extra_args, "--json"],
+            service=svc_as_of,
+        ) == 0
+        cli_nav_only = json.loads(capsys.readouterr().out)
+        assert cli_nav_only["status"] == "partial"
+        assert len(cli_nav_only["data"]["checks"]) == 1
+        assert cli_nav_only["data"]["checks"][0]["domain"] == "nav"
+        assert cli_nav_only["data"]["checks"][0]["status"] == "blocked"
+        assert [b["code"] for b in cli_nav_only["data"]["checks"][0]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+        assert cli_nav_only["data"]["summary"]["total_blockers"] == 1
+        assert cli_nav_only["data"]["summary"]["blocked_account_count"] == 1
+
+    # R1-3: mismatched historical --as-of 2026-12-29 (expected_nav_date=2026-12-28) does NOT merge Dec 30's blocker
+    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-29", "--json"], service=svc_as_of) == 0
+    cli_hist = json.loads(capsys.readouterr().out)
+    cli_hist_by_dom = {c["domain"]: c for c in cli_hist["data"]["checks"]}
+    assert cli_hist["status"] == "ok"
+    assert cli_hist_by_dom["nav"]["status"] == "ok"
+    assert cli_hist_by_dom["nav"]["blockers"] == []
+    assert cli_hist["data"]["summary"]["total_blockers"] == 0
+
+    # R1-3: fallback window derivation from observed_at_utc when extensions.pm.expected_nav_date is absent
+    legacy_artifact = json.loads((data_dir / "quality" / "status.v1.json").read_text(encoding="utf-8"))
+    for ds in legacy_artifact["datasets"]:
+        if ds["dataset_id"] == "pm.nav":
+            ds.pop("extensions", None)
+    (data_dir / "quality" / "status.v1.json").write_text(json.dumps(legacy_artifact), encoding="utf-8")
+    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
+    cli_legacy_match = json.loads(capsys.readouterr().out)
+    cli_legacy_nav = next(c for c in cli_legacy_match["data"]["checks"] if c["domain"] == "nav")
+    assert cli_legacy_match["status"] == "partial"
+    assert cli_legacy_nav["status"] == "blocked"
+    assert [b["code"] for b in cli_legacy_nav["blockers"]] == ["NAV_EVIDENCE_STALE"]
+    q_svc.refresh(accounts=["lx"])
+
+    # Also verify non-SQLite (Feishu) CLI artifact fallback gives identical semantics with zero FeishuStorage init
+    monkeypatch.setenv("MINO_STORAGE_BACKEND", "feishu")
+    monkeypatch.setattr(
+        "src.feishu_storage.FeishuStorage.__init__",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("FeishuStorage must NOT be constructed")),
+    )
+    assert cli_main(["quality", "status", "--account", "lx", "--domains", "prices,fx,nav", "--json"]) == 0
+    feishu_stale = json.loads(capsys.readouterr().out)
+    feishu_stale_by_dom = {c["domain"]: c for c in feishu_stale["data"]["checks"]}
+    assert feishu_stale_by_dom["prices"]["status"] == "ok"
+    assert feishu_stale_by_dom["fx"]["status"] == "ok"
+    assert feishu_stale_by_dom["nav"]["status"] == "blocked"
+    assert [b["code"] for b in feishu_stale_by_dom["nav"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+
+    # --- State 2: Normal up-to-date (Wed 09:00 CST after Tue 2026-12-29 NAV is written) ---
+    monkeypatch.setenv("MINO_STORAGE_BACKEND", "sqlite")
+    clock["now"] = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)  # Wed 09:00 CST
+    storage.write_nav_record(
+        NAVHistory(
+            date=date(2026, 12, 29),
+            account="lx",
+            total_value=1020.0,
+            shares=1000.0,
+            nav=1.02,
+            details=_nav_details(date(2026, 12, 29), "2026-12-30T00:50:00Z"),
+        )
+    )
+    q_svc.refresh(accounts=["lx"])
+
+    inc_ok = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents()
+    assert inc_ok["count"] == 0
+
+    cli_ok = _run_quality_status_cli()
+    cli_ok_by_dom = {c["domain"]: c for c in cli_ok["data"]["checks"]}
+    assert cli_ok["status"] == "ok"
+    assert cli_ok_by_dom["prices"]["status"] == "ok"
+    assert cli_ok_by_dom["fx"]["status"] == "ok"
+    assert cli_ok_by_dom["nav"]["status"] == "ok"
+    assert cli_ok_by_dom["nav"]["gaps"] == []
+
+    # --- R1-1: Future +1 day NAV (Thu 2026-12-31 while clock is Wed 2026-12-30 09:00 CST) ---
+    storage.write_nav_record(
+        NAVHistory(
+            date=date(2026, 12, 31),
+            account="lx",
+            total_value=1030.0,
+            shares=1000.0,
+            nav=1.03,
+            details=_nav_details(date(2026, 12, 31), "2026-12-31T00:12:00Z"),
+        )
+    )
+    q_svc.refresh(accounts=["lx"])
+    inc_skew = IncidentService(data_dir=data_dir, now_utc_factory=lambda: clock["now"]).list_incidents()
+    skew_by_code = {item["error_code"]: item for item in inc_skew["incidents"]}
+    assert {"NAV_EVIDENCE_CLOCK_SKEW", "PRICE_EVIDENCE_INCOMPLETE", "FX_EVIDENCE_INCOMPLETE"} <= set(skew_by_code)
+    for code in ("NAV_EVIDENCE_CLOCK_SKEW", "PRICE_EVIDENCE_INCOMPLETE", "FX_EVIDENCE_INCOMPLETE"):
+        assert skew_by_code[code]["occurred_at"] == "2026-12-30T00:25:00.000000Z"
+    skew_cursor_ts, _ = decode_cursor(inc_skew["next_cursor"])
+    assert skew_cursor_ts <= clock["now"]

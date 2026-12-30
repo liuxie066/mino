@@ -200,7 +200,7 @@ def test_pm_quality_payload_validates_and_is_dataset_scoped(monkeypatch, tmp_pat
     receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
     _publish_receipt(receipt_store, _receipt())
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [_final_nav()],
+        get_latest_nav=lambda _account, *, fresh=False: _final_nav(),
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -259,7 +259,7 @@ def test_pm_quality_finality_and_partial_write_fail_closed(monkeypatch, tmp_path
     receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
     _publish_receipt(receipt_store, _receipt(cash_status="trusted", mmf_status="unavailable"))
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [_final_nav(include_finality=False)],
+        get_latest_nav=lambda _account, *, fresh=False: _final_nav(include_finality=False),
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -346,7 +346,7 @@ def test_stale_sync_receipt_marks_runtime_and_dependent_datasets_unavailable(
     receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
     _publish_receipt(receipt_store, _receipt())
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [_final_nav()],
+        get_latest_nav=lambda _account, *, fresh=False: _final_nav(),
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -387,7 +387,7 @@ def test_current_window_grace_keeps_previous_completed_window_current(
     receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
     _publish_receipt(receipt_store, _receipt())
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [_final_nav()],
+        get_latest_nav=lambda _account, *, fresh=False: _final_nav(),
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -418,7 +418,7 @@ def test_current_failed_sync_and_incomplete_opend_evidence_are_independent(
     failed["stages"]["fund_mmf"] = {"status": "failed"}
     _publish_receipt(receipt_store, failed)
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [_final_nav()],
+        get_latest_nav=lambda _account, *, fresh=False: _final_nav(),
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -503,7 +503,7 @@ def test_duplicate_account_mapping_blocks_every_colliding_account(
     monkeypatch.setenv(config.CONFIG_FILE_ENV, str(path))
     config.reload_config()
     storage = SimpleNamespace(
-        get_nav_history=lambda _account, days, fresh: [],
+        get_latest_nav=lambda _account, *, fresh=False: None,
         audit_nav_history_duplicates=lambda account: {
             "success": True,
             "duplicate_group_count": 0,
@@ -642,7 +642,7 @@ def test_r2_complete_old_artifact_has_consistent_checks_blocks_and_incident(tmp_
     _publish_receipt(receipt_store,_receipt(observed_at_utc='2026-07-26T09:59:00Z'))
     artifact_store=QualityArtifactStore(tmp_path/'status.json')
     storage=SimpleNamespace(
-        get_nav_history=lambda _account,days,fresh:[_final_nav()],
+        get_latest_nav=lambda _account,*,fresh=False:_final_nav(),
         audit_nav_history_duplicates=lambda account:dict(success=True,duplicate_group_count=0))
     service=PMQualityService(storage,receipt_store=receipt_store,
         artifact_store=artifact_store,now_fn=lambda:datetime(2026,7,26,10,tzinfo=UTC))
@@ -680,3 +680,630 @@ def test_r2_complete_old_artifact_has_consistent_checks_blocks_and_incident(tmp_
     assert response.status_code==200,response.text
     assert response.json()==view
     assert artifact_store.path.read_bytes()==before
+
+
+def _final_nav_on(
+    nav_date: date,
+    *,
+    observed_at_utc: str | None = None,
+    include_finality: bool = True,
+    include_valuation_quality: bool = True,
+    price_status: str = "trusted",
+    fx_status: str = "trusted",
+):
+    obs = observed_at_utc or f"{nav_date.isoformat()}T16:00:00Z"
+    details: dict = {}
+    if include_valuation_quality:
+        details["valuation_quality"] = {
+            "observed_at_utc": obs,
+            "prices": {"status": price_status},
+            "fx": {"status": fx_status},
+        }
+    if include_finality:
+        details["finality"] = {
+            "version": 1,
+            "status": "final",
+            "nav_date": nav_date.isoformat(),
+            "valuation_as_of": obs,
+            "writer": "daily-nav-job",
+            "write_reason": "canonical_daily_nav_job",
+            "run_id": f"nav-run-{nav_date.isoformat()}",
+        }
+    return SimpleNamespace(date=nav_date, details=details)
+
+
+def _configure_with_holidays(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    holidays: list[str] | None = None,
+    onboarded: bool = False,
+) -> None:
+    path = tmp_path / "config.yaml"
+    cfg = {
+        "data": {"dir": str(tmp_path / "data")},
+        "quality": {"onboarded": onboarded},
+        "futu": {
+            "profiles": {
+                "lx": {
+                    "host": "127.0.0.1",
+                    "port": 11111,
+                    "acc_id": 123456,
+                    "trd_env": "REAL",
+                    "trd_market": "US",
+                }
+            }
+        },
+    }
+    if holidays is not None:
+        cfg["nav"] = {"holidays": holidays}
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    monkeypatch.setenv(config.CONFIG_FILE_ENV, str(path))
+    config.reload_config()
+
+
+def _forbid_opend_calendar(monkeypatch) -> None:
+    from src.app.business_calendar_service import BusinessCalendarService
+
+    def _fail(*_args, **_kwargs):
+        raise AssertionError("offline quality freshness must NEVER call OpenD calendar")
+
+    monkeypatch.setattr(BusinessCalendarService, "_futu_market_days", classmethod(_fail))
+    monkeypatch.setattr(BusinessCalendarService, "_futu_market_days_window", classmethod(_fail))
+
+
+@pytest.mark.parametrize(
+    "now_utc",
+    [
+        # Wed 2026-12-30 00:05 CST -> Tue 2026-12-29 16:05 UTC
+        datetime(2026, 12, 29, 16, 5, tzinfo=UTC),
+        # Wed 2026-12-30 08:09 CST -> Wed 2026-12-30 00:09 UTC
+        datetime(2026, 12, 30, 0, 9, tzinfo=UTC),
+        # Wed 2026-12-30 08:24:59 CST -> Wed 2026-12-30 00:24:59 UTC (within 15m grace)
+        datetime(2026, 12, 30, 0, 24, 59, tzinfo=UTC),
+    ],
+)
+def test_weekday_cross_midnight_and_pre_grace_keeps_t_minus_2_nav_trusted_and_fresh(
+    monkeypatch,
+    tmp_path: Path,
+    now_utc: datetime,
+):
+    _configure_with_holidays(monkeypatch, tmp_path)
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    # Latest completed Futu sync receipt is Tue 2026-12-29 17:11 CST (09:11 UTC)
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-29T09:11:00Z"))
+    mon_nav = _final_nav_on(date(2026, 12, 28), observed_at_utc="2026-12-29T00:12:00Z")
+    storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: mon_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+
+    payload = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(tmp_path / "status.json"),
+        now_fn=lambda: now_utc,
+    ).build(accounts=["lx"])
+    datasets = {item["dataset_id"]: item for item in payload["datasets"]}
+
+    assert datasets["pm.prices"]["status"] == "trusted"
+    assert datasets["pm.fx"]["status"] == "trusted"
+    assert datasets["pm.nav"]["status"] == "trusted"
+    assert datasets["pm.nav"]["freshness"]["status"] == "fresh"
+    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == "2026-12-29T00:25:00Z"
+    assert datasets["pm.nav"]["extensions"]["pm"]["expected_nav_date"] == "2026-12-28"
+    assert datasets["pm.nav"]["extensions"]["pm"]["latest_nav_date"] == "2026-12-28"
+    for ds_id in ("pm.prices", "pm.fx", "pm.nav"):
+        assert datasets[ds_id]["evidence_refs"][0]["evidence_id"] == "pm-nav-lx-2026-12-28"
+    assert payload["incidents"] == []
+
+
+@pytest.mark.parametrize(
+    "now_utc",
+    [
+        # Exact deadline Wed 2026-12-30 08:25:00 CST -> 00:25:00 UTC
+        datetime(2026, 12, 30, 0, 25, 0, tzinfo=UTC),
+        # Past grace Wed 2026-12-30 08:26:00 CST -> 00:26:00 UTC
+        datetime(2026, 12, 30, 0, 26, 0, tzinfo=UTC),
+    ],
+)
+def test_weekday_missed_nav_past_grace_marks_only_pm_nav_stale_without_blaming_prices_or_fx(
+    monkeypatch,
+    tmp_path: Path,
+    now_utc: datetime,
+):
+    _configure_with_holidays(monkeypatch, tmp_path, onboarded=True)
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    # Morning Futu sync succeeded at Wed 08:11 CST (00:11 UTC), but NAV write missed Tue 2026-12-29
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-30T00:11:00Z"))
+    mon_nav = _final_nav_on(date(2026, 12, 28), observed_at_utc="2026-12-29T00:12:00Z")
+    storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: mon_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+
+    payload = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(tmp_path / "status.json"),
+        now_fn=lambda: now_utc,
+    ).build(accounts=["lx"])
+    datasets = {item["dataset_id"]: item for item in payload["datasets"]}
+
+    # Existing valid historical valuation evidence must NOT be blamed as unavailable
+    assert datasets["pm.prices"]["status"] == "trusted"
+    assert datasets["pm.fx"]["status"] == "trusted"
+    assert datasets["pm.prices"]["evidence_refs"][0]["evidence_id"] == "pm-nav-lx-2026-12-28"
+    assert datasets["pm.fx"]["evidence_refs"][0]["evidence_id"] == "pm-nav-lx-2026-12-28"
+
+    # Only pm.nav fails closed as stale with accurate 08:25 CST window
+    assert datasets["pm.nav"]["status"] == "untrusted"
+    assert datasets["pm.nav"]["reason_codes"] == ["NAV_EVIDENCE_STALE"]
+    assert datasets["pm.nav"]["blocked_by"] == ["nav_freshness:stale"]
+    assert datasets["pm.nav"]["blocked_consumers"] == ["official_nav"]
+    assert datasets["pm.nav"]["usable_for"] == []
+    assert datasets["pm.nav"]["evidence_refs"][0]["evidence_id"] == "pm-nav-lx-2026-12-28"
+    assert datasets["pm.nav"]["freshness"]["status"] == "stale"
+    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
+    assert datasets["pm.nav"]["freshness"]["grace_seconds"] == 900.0
+    assert datasets["pm.nav"]["extensions"]["pm"]["latest_nav_date"] == "2026-12-28"
+    assert datasets["pm.nav"]["extensions"]["pm"]["expected_nav_date"] == "2026-12-29"
+    assert "2026-12-28" in datasets["pm.nav"]["checks"][0]["message"]
+    assert "2026-12-29" in datasets["pm.nav"]["checks"][0]["message"]
+
+    assert [inc["subject_id"] for inc in payload["incidents"]] == ["pm.nav"]
+    assert payload["incidents"][0]["reason_code"] == "NAV_EVIDENCE_STALE"
+
+    # Official write-boundary gate remains intact and still allows recovery write when sync+valuation are trusted
+    assert_official_nav_write_allowed(
+        account="lx",
+        valuation_quality={"prices": {"status": "trusted"}, "fx": {"status": "trusted"}},
+        receipt_store=receipt_store,
+        now=now_utc,
+    )
+
+
+@pytest.mark.parametrize(
+    ("now_utc", "receipt_obs", "expect_stale", "expected_by_utc", "expected_nav_date"),
+    [
+        # Sat 2026-12-26 08:30 CST with Fri 2026-12-25 NAV -> fresh
+        (datetime(2026, 12, 26, 0, 30, tzinfo=UTC), "2026-12-26T00:11:00Z", False, "2026-12-26T00:25:00Z", "2026-12-25"),
+        # Sun 2026-12-27 00:05 CST with Fri 2026-12-25 NAV -> fresh
+        (datetime(2026, 12, 26, 16, 5, tzinfo=UTC), "2026-12-26T00:11:00Z", False, "2026-12-26T00:25:00Z", "2026-12-25"),
+        # Sun 2026-12-27 23:55 CST with Fri 2026-12-25 NAV -> fresh
+        (datetime(2026, 12, 27, 15, 55, tzinfo=UTC), "2026-12-26T00:11:00Z", False, "2026-12-26T00:25:00Z", "2026-12-25"),
+        # Mon 2026-12-28 08:24 CST with Fri 2026-12-25 NAV -> fresh
+        (datetime(2026, 12, 28, 0, 24, tzinfo=UTC), "2026-12-26T00:11:00Z", False, "2026-12-26T00:25:00Z", "2026-12-25"),
+        # Mon 2026-12-28 08:26 CST with Fri 2026-12-25 NAV -> still fresh (prev biz day of Mon is Fri)
+        (datetime(2026, 12, 28, 0, 26, tzinfo=UTC), "2026-12-28T00:11:00Z", False, "2026-12-28T00:25:00Z", "2026-12-25"),
+        # Tue 2026-12-29 08:24 CST with Fri 2026-12-25 NAV -> still fresh (within Tue 08:10+15m grace)
+        (datetime(2026, 12, 29, 0, 24, tzinfo=UTC), "2026-12-28T09:11:00Z", False, "2026-12-28T00:25:00Z", "2026-12-25"),
+        # Tue 2026-12-29 08:26 CST still only Fri 2026-12-25 NAV (missing Mon 2026-12-28) -> STALE!
+        (datetime(2026, 12, 29, 0, 26, tzinfo=UTC), "2026-12-29T00:11:00Z", True, "2026-12-29T00:25:00Z", "2026-12-28"),
+    ],
+)
+def test_weekend_and_monday_transition_nav_freshness(
+    monkeypatch,
+    tmp_path: Path,
+    now_utc: datetime,
+    receipt_obs: str,
+    expect_stale: bool,
+    expected_by_utc: str,
+    expected_nav_date: str,
+):
+    _configure_with_holidays(monkeypatch, tmp_path)
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    _publish_receipt(receipt_store, _receipt(observed_at_utc=receipt_obs))
+    fri_nav = _final_nav_on(date(2026, 12, 25), observed_at_utc="2026-12-26T00:12:00Z")
+    storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: fri_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+
+    payload = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(tmp_path / "status.json"),
+        now_fn=lambda: now_utc,
+    ).build(accounts=["lx"])
+    datasets = {item["dataset_id"]: item for item in payload["datasets"]}
+
+    assert datasets["pm.prices"]["status"] == "trusted"
+    assert datasets["pm.fx"]["status"] == "trusted"
+    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == expected_by_utc
+    assert datasets["pm.nav"]["extensions"]["pm"]["expected_nav_date"] == expected_nav_date
+    if expect_stale:
+        assert datasets["pm.nav"]["status"] == "untrusted"
+        assert datasets["pm.nav"]["freshness"]["status"] == "stale"
+        assert datasets["pm.nav"]["reason_codes"] == ["NAV_EVIDENCE_STALE"]
+    else:
+        assert datasets["pm.nav"]["status"] == "trusted"
+        assert datasets["pm.nav"]["freshness"]["status"] == "fresh"
+        assert payload["incidents"] == []
+
+
+@pytest.mark.parametrize(
+    ("now_utc", "receipt_obs", "expect_stale", "expected_nav_date"),
+    [
+        # Thu Oct 1 08:30 CST (first holiday day, Wed Sep 30 NAV already written) -> fresh
+        (datetime(2026, 10, 1, 0, 30, tzinfo=UTC), "2026-10-01T00:11:00Z", False, "2026-09-30"),
+        # Mon Oct 5 12:00 CST (mid-holiday) -> fresh
+        (datetime(2026, 10, 5, 4, 0, tzinfo=UTC), "2026-10-05T00:11:00Z", False, "2026-09-30"),
+        # Thu Oct 8 08:24 CST (reopen day before 08:25) -> fresh
+        (datetime(2026, 10, 8, 0, 24, tzinfo=UTC), "2026-10-07T09:11:00Z", False, "2026-09-30"),
+        # Thu Oct 8 08:26 CST (reopen day after 08:25; Thu market still trading) -> fresh
+        (datetime(2026, 10, 8, 0, 26, tzinfo=UTC), "2026-10-08T00:11:00Z", False, "2026-09-30"),
+        # Fri Oct 9 08:24 CST (day after reopen before 08:25 grace) -> fresh
+        (datetime(2026, 10, 9, 0, 24, tzinfo=UTC), "2026-10-08T09:11:00Z", False, "2026-09-30"),
+        # Fri Oct 9 08:26 CST (past grace without Thu Oct 8 NAV) -> STALE!
+        (datetime(2026, 10, 9, 0, 26, tzinfo=UTC), "2026-10-09T00:11:00Z", True, "2026-10-08"),
+    ],
+)
+def test_configured_multi_day_holiday_keeps_pre_holiday_nav_fresh_until_post_reopen_deadline(
+    monkeypatch,
+    tmp_path: Path,
+    now_utc: datetime,
+    receipt_obs: str,
+    expect_stale: bool,
+    expected_nav_date: str,
+):
+    _configure_with_holidays(
+        monkeypatch,
+        tmp_path,
+        holidays=["2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07"],
+    )
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    _publish_receipt(receipt_store, _receipt(observed_at_utc=receipt_obs))
+    pre_holiday_nav = _final_nav_on(date(2026, 9, 30), observed_at_utc="2026-10-01T00:12:00Z")
+    storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: pre_holiday_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+
+    payload = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(tmp_path / "status.json"),
+        now_fn=lambda: now_utc,
+    ).build(accounts=["lx"])
+    datasets = {item["dataset_id"]: item for item in payload["datasets"]}
+
+    assert datasets["pm.prices"]["status"] == "trusted"
+    assert datasets["pm.fx"]["status"] == "trusted"
+    assert datasets["pm.nav"]["extensions"]["pm"]["expected_nav_date"] == expected_nav_date
+    if expect_stale:
+        assert datasets["pm.nav"]["status"] == "untrusted"
+        assert datasets["pm.nav"]["freshness"]["status"] == "stale"
+        assert datasets["pm.nav"]["reason_codes"] == ["NAV_EVIDENCE_STALE"]
+    else:
+        assert datasets["pm.nav"]["status"] == "trusted"
+        assert datasets["pm.nav"]["freshness"]["status"] == "fresh"
+        assert payload["incidents"] == []
+
+
+def test_missing_nav_missing_valuation_quality_invalid_finality_and_future_date_fail_closed(
+    monkeypatch,
+    tmp_path: Path,
+):
+    _configure_with_holidays(monkeypatch, tmp_path)
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    # Wed 2026-12-30 00:05 CST (Tue 16:05 UTC); evening Futu sync was Tue 17:11 CST (09:11 UTC)
+    now_utc = datetime(2026, 12, 29, 16, 5, tzinfo=UTC)
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-29T09:11:00Z"))
+
+    def _build_for(nav_obj):
+        storage = SimpleNamespace(
+            get_latest_nav=lambda _account, *, fresh=False: nav_obj,
+            audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+        )
+        payload = PMQualityService(
+            storage,
+            receipt_store=receipt_store,
+            artifact_store=QualityArtifactStore(tmp_path / "status.json"),
+            now_fn=lambda: now_utc,
+        ).build(accounts=["lx"])
+        return {item["dataset_id"]: item for item in payload["datasets"]}
+
+    # 1. Completely missing NAV -> all 3 fail closed and carry 08:25 CST NAV window (NOT 17:25 CST!)
+    missing = _build_for(None)
+    assert missing["pm.prices"]["status"] == "unavailable"
+    assert missing["pm.fx"]["status"] == "unavailable"
+    assert missing["pm.nav"]["status"] == "untrusted"
+    assert missing["pm.nav"]["reason_codes"] == ["NAV_EVIDENCE_INCOMPLETE"]
+    assert "nav_finality:missing_finality" in missing["pm.nav"]["blocked_by"]
+    assert "nav_freshness:missing" in missing["pm.nav"]["blocked_by"]
+    for ds_id in ("pm.prices", "pm.fx", "pm.nav"):
+        assert missing[ds_id]["evidence_refs"] == []
+        assert missing[ds_id]["freshness"]["status"] == "unknown"
+        assert missing[ds_id]["freshness"]["expected_by_utc"] == "2026-12-29T00:25:00Z"
+
+    # 2. Fresh NAV with missing valuation_quality -> prices/fx unavailable, nav untrusted
+    no_vq = _build_for(_final_nav_on(date(2026, 12, 28), include_valuation_quality=False))
+    assert no_vq["pm.prices"]["status"] == "unavailable"
+    assert no_vq["pm.fx"]["status"] == "unavailable"
+    assert no_vq["pm.nav"]["status"] == "untrusted"
+    assert {"pm.prices", "pm.fx"} <= set(no_vq["pm.nav"]["blocked_by"])
+
+    # 3. Fresh NAV with untrusted valuation_quality -> prices/fx unavailable, nav untrusted
+    bad_vq = _build_for(_final_nav_on(date(2026, 12, 28), price_status="untrusted", fx_status="untrusted"))
+    assert bad_vq["pm.prices"]["status"] == "unavailable"
+    assert bad_vq["pm.fx"]["status"] == "unavailable"
+    assert bad_vq["pm.nav"]["status"] == "untrusted"
+
+    # 4. Fresh NAV with missing finality -> nav untrusted
+    no_fin = _build_for(_final_nav_on(date(2026, 12, 28), include_finality=False))
+    assert no_fin["pm.prices"]["status"] == "trusted"
+    assert no_fin["pm.fx"]["status"] == "trusted"
+    assert no_fin["pm.nav"]["status"] == "untrusted"
+    assert "nav_finality:missing_finality" in no_fin["pm.nav"]["blocked_by"]
+
+    # 5. Future NAV date (+1 day, e.g. Dec 31 on Dec 30 CST) -> strict clock skew, prices/fx/nav ALL fail closed
+    future_now = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)  # Wed 2026-12-30 09:00 CST
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-30T00:11:00Z"))
+    tomorrow_nav = _final_nav_on(date(2026, 12, 31), observed_at_utc="2026-12-31T00:12:00Z")
+    future_storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: tomorrow_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+    future_payload = PMQualityService(
+        future_storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(tmp_path / "status-future.json"),
+        now_fn=lambda: future_now,
+    ).build(accounts=["lx"])
+    future = {item["dataset_id"]: item for item in future_payload["datasets"]}
+    assert future["pm.prices"]["status"] == "unavailable"
+    assert future["pm.prices"]["evidence_refs"] == []
+    assert future["pm.prices"]["freshness"]["status"] == "unknown"
+    assert future["pm.prices"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
+    assert future["pm.fx"]["status"] == "unavailable"
+    assert future["pm.fx"]["evidence_refs"] == []
+    assert future["pm.fx"]["freshness"]["status"] == "unknown"
+    assert future["pm.fx"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
+    assert future["pm.nav"]["status"] == "untrusted"
+    assert future["pm.nav"]["freshness"]["status"] == "unknown"
+    assert future["pm.nav"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
+    assert future["pm.nav"]["reason_codes"] == ["NAV_EVIDENCE_CLOCK_SKEW"]
+    assert "nav_freshness:clock_skew" in future["pm.nav"]["blocked_by"]
+    assert {"pm.prices", "pm.fx"} <= set(future["pm.nav"]["blocked_by"])
+
+
+def test_quality_requires_fresh_get_latest_nav_and_feishu_preserves_disk_cache_on_integrity_error(
+    monkeypatch,
+    tmp_path: Path,
+):
+    from src.feishu.repositories.nav_history_repository import NavHistoryReadIntegrityError
+    from src.feishu_storage import FeishuStorage
+    from src.local_cache import LocalNavIndexCache
+
+    _configure_with_holidays(monkeypatch, tmp_path)
+    _forbid_opend_calendar(monkeypatch)
+    receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
+    now_utc = datetime(2026, 12, 29, 16, 5, tzinfo=UTC)  # Wed 00:05 CST
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-29T09:11:00Z"))
+    mon_nav = _final_nav_on(date(2026, 12, 28), observed_at_utc="2026-12-29T00:12:00Z")
+
+    # 1. Legacy stub exposing ONLY get_nav_history (no get_latest_nav) -> strictly fails closed, never calls get_nav_history
+    history_calls = []
+    history_only = SimpleNamespace(
+        get_nav_history=lambda account, days, fresh: (history_calls.append((account, days, fresh)) or [mon_nav]),
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+    ds_hist = {
+        item["dataset_id"]: item
+        for item in PMQualityService(
+            history_only,
+            receipt_store=receipt_store,
+            artifact_store=QualityArtifactStore(tmp_path / "status-hist.json"),
+            now_fn=lambda: now_utc,
+        ).build(accounts=["lx"])["datasets"]
+    }
+    assert history_calls == []
+    assert ds_hist["pm.prices"]["status"] == "unavailable"
+    assert ds_hist["pm.fx"]["status"] == "unavailable"
+    assert ds_hist["pm.nav"]["status"] == "untrusted"
+
+    # 2. Legacy 1-arg get_latest_nav(account) without fresh=True support -> strictly fails closed (no cached green!)
+    latest_calls = []
+    latest_1arg = SimpleNamespace(
+        get_latest_nav=lambda account: (latest_calls.append(account) or mon_nav),
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+    ds_latest = {
+        item["dataset_id"]: item
+        for item in PMQualityService(
+            latest_1arg,
+            receipt_store=receipt_store,
+            artifact_store=QualityArtifactStore(tmp_path / "status-latest.json"),
+            now_fn=lambda: now_utc,
+        ).build(accounts=["lx"])["datasets"]
+    }
+    assert latest_calls == []
+    assert ds_latest["pm.prices"]["status"] == "unavailable"
+    assert ds_latest["pm.fx"]["status"] == "unavailable"
+    assert ds_latest["pm.nav"]["status"] == "untrusted"
+
+    # 3. Real FeishuStorage: get_latest_nav(fresh=True) bypasses stale memory/disk cache,
+    #    never rewrites disk cache on success OR integrity error, and fails closed on remote error
+    monkeypatch.setattr("src.time_utils.bj_today", lambda: date(2026, 12, 30))
+    cache_file = tmp_path / "feishu_nav_cache.json"
+    rows = [
+        {
+            "record_id": "rec-mon",
+            "fields": {
+                "account": "lx",
+                "date": "2026-12-28",
+                "total_value": 1000,
+                "shares": 1000,
+                "nav": 1.0,
+                "details": mon_nav.details,
+            },
+        }
+    ]
+    fail_remote = False
+    corrupt_remote = False
+    remote_calls = 0
+
+    def _list_records(table, **_kwargs):
+        nonlocal remote_calls
+        assert table == "nav_history"
+        remote_calls += 1
+        if fail_remote:
+            raise RuntimeError("feishu unreachable")
+        if corrupt_remote:
+            return [{"record_id": "", "fields": {"account": "lx", "date": "2026-12-28"}}]
+        return list(rows)
+
+    feishu_storage = FeishuStorage(
+        client=SimpleNamespace(list_records=_list_records),
+        local_nav_index_cache=LocalNavIndexCache(cache_file),
+    )
+    feishu_storage.preload_nav_index("lx", force_refresh=True)
+    feishu_storage._local_nav_index_cache.flush()
+    disk_before = cache_file.read_bytes()
+    calls_before = remote_calls
+
+    # Even though bj_today() is 2026-12-30 (2 days after 2026-12-28), fresh get_latest_nav finds Mon NAV!
+    latest_row = feishu_storage.get_latest_nav("lx", fresh=True)
+    assert latest_row is not None and latest_row.date == date(2026, 12, 28)
+    assert remote_calls == calls_before + 1
+    feishu_storage._local_nav_index_cache.flush()
+    assert cache_file.read_bytes() == disk_before
+
+    # Remote corrupt row during get_latest_nav(fresh=True) raises NavHistoryReadIntegrityError
+    # without modifying disk cache bytes, while clearing in-memory index!
+    corrupt_remote = True
+    with pytest.raises(NavHistoryReadIntegrityError):
+        feishu_storage.get_latest_nav("lx", fresh=True)
+    assert "lx" not in feishu_storage._nav_index_loaded_accounts
+    assert cache_file.read_bytes() == disk_before
+    corrupt_remote = False
+
+    # Remote mutation is immediately observed without stale cache masking
+    tue_nav = _final_nav_on(date(2026, 12, 29), observed_at_utc="2026-12-30T00:12:00Z")
+    rows.append(
+        {
+            "record_id": "rec-tue",
+            "fields": {
+                "account": "lx",
+                "date": "2026-12-29",
+                "total_value": 1010,
+                "shares": 1000,
+                "nav": 1.01,
+                "details": tue_nav.details,
+            },
+        }
+    )
+    latest_after = feishu_storage.get_latest_nav("lx", fresh=True)
+    assert latest_after is not None and latest_after.date == date(2026, 12, 29)
+
+    # Remote outage raises instead of returning cached row
+    fail_remote = True
+    with pytest.raises(RuntimeError, match="feishu unreachable"):
+        feishu_storage.get_latest_nav("lx", fresh=True)
+
+
+def test_evaluate_nav_freshness_rejects_naive_clock_invalid_date_and_plus_one_day():
+    from src.app.quality.nav_freshness import evaluate_nav_freshness
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        evaluate_nav_freshness(date(2026, 12, 28), now=datetime(2026, 12, 30, 0, 5))
+
+    invalid = evaluate_nav_freshness(
+        "not-a-date",
+        now=datetime(2026, 12, 30, 0, 26, tzinfo=UTC),
+        holidays=[],
+    )
+    assert invalid.status == "unknown"
+    assert invalid.reason_code == "NAV_EVIDENCE_MISSING"
+    assert invalid.latest_nav_date is None
+    assert invalid.expected_nav_date == date(2026, 12, 29)
+    assert invalid.expected_by_utc == datetime(2026, 12, 30, 0, 25, tzinfo=UTC)
+
+    # Strictly reject +1 day future NAV date (Dec 31 on Dec 30 Asia/Shanghai)
+    plus_one = evaluate_nav_freshness(
+        date(2026, 12, 31),
+        now=datetime(2026, 12, 30, 1, 0, tzinfo=UTC),
+        holidays=[],
+    )
+    assert plus_one.status == "unknown"
+    assert plus_one.reason_code == "NAV_EVIDENCE_CLOCK_SKEW"
+    assert plus_one.latest_nav_date == date(2026, 12, 31)
+    assert plus_one.expected_by_utc == datetime(2026, 12, 30, 0, 25, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "bad_holidays",
+    [
+        ["2026-12-29bad"],
+        ["bad"],
+        {"2026-12-29": True},
+    ],
+)
+def test_invalid_offline_holiday_config_rejected_and_quality_refresh_publishes_fail_closed(
+    monkeypatch,
+    tmp_path: Path,
+    bad_holidays,
+):
+    from src.app.incident_service import IncidentService
+    from src.app.quality.nav_freshness import OfflineHolidayConfigError
+    from src.cli.runtime import build_offline_calendar
+
+    data_dir = tmp_path / "data"
+    artifact_path = data_dir / "quality" / "status.v1.json"
+    receipt_store = FutuSyncEvidenceStore(data_dir / "futu_sync_receipts")
+    now_utc = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)  # Wed 2026-12-30 09:00 CST
+
+    # First publish a healthy green artifact with valid config so we prove bad config overwrites it
+    _configure_with_holidays(monkeypatch, tmp_path, holidays=["2026-01-01"])
+    _forbid_opend_calendar(monkeypatch)
+    _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-30T00:11:00Z"))
+    tue_nav = _final_nav_on(date(2026, 12, 29), observed_at_utc="2026-12-30T00:12:00Z")
+    storage = SimpleNamespace(
+        get_latest_nav=lambda _account, *, fresh=False: tue_nav,
+        audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
+    )
+    service = PMQualityService(
+        storage,
+        receipt_store=receipt_store,
+        artifact_store=QualityArtifactStore(artifact_path),
+        instance_id="holiday-test",
+        now_fn=lambda: now_utc,
+    )
+    green = service.refresh(accounts=["lx"])
+    assert {item["dataset_id"]: item["status"] for item in green["datasets"]}["pm.nav"] == "trusted"
+
+    # Now switch nav.holidays to a malformed value
+    cfg_path = tmp_path / "config.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["nav"] = {"holidays": bad_holidays}
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    config.reload_config()
+
+    # 1. Shared offline calendar builder strictly rejects bad holiday config (zero [:10] silent truncation)
+    with pytest.raises(OfflineHolidayConfigError):
+        build_offline_calendar()
+
+    # 2. PMQualityService.refresh does NOT crash; atomically overwrites stale green artifact fail-closed
+    published = service.refresh(accounts=["lx"])
+    datasets = {item["dataset_id"]: item for item in published["datasets"]}
+    assert datasets["pm.nav"]["status"] == "untrusted"
+    assert datasets["pm.nav"]["reason_codes"] == ["NAV_CALENDAR_CONFIG_INVALID"]
+    assert "nav_freshness:calendar_config_invalid" in datasets["pm.nav"]["blocked_by"]
+    assert datasets["pm.nav"]["freshness"]["status"] == "unknown"
+    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
+    assert "invalid" in datasets["pm.nav"]["checks"][0]["message"].lower()
+    assert service.read_published() == published
+
+    # 3. IncidentService emits NAV_CALENDAR_CONFIG_INVALID anchored to 08:25 CST window (never swallowed)
+    incidents = IncidentService(data_dir=data_dir, now_utc_factory=lambda: now_utc).list_incidents()
+    cal_inc = [item for item in incidents["incidents"] if item["error_code"] == "NAV_CALENDAR_CONFIG_INVALID"]
+    assert len(cal_inc) == 1
+    assert cal_inc[0]["occurred_at"] == "2026-12-30T00:25:00.000000Z"
+    assert cal_inc[0]["account"] == "lx"
+    assert "invalid" in (cal_inc[0].get("error_reason") or "").lower()

@@ -370,7 +370,10 @@ class NavHistoryRepository:
         try:
             payload = self._build_nav_index_payload(account, records)
         except NavHistoryReadIntegrityError:
-            self._clear_nav_index_authority(account)
+            if persist_local:
+                self._clear_nav_index_authority(account)
+            else:
+                self._invalidate_nav_index(account)
             raise
         invalidated = False
 
@@ -1067,8 +1070,13 @@ class NavHistoryRepository:
         filtered.sort(key=lambda n: n.date)
         return filtered
 
-    def get_latest_nav(self, account: str) -> Optional[NAVHistory]:
-        """获取最新净值记录（优先索引）。"""
+    def get_latest_nav(self, account: str, *, fresh: bool = False) -> Optional[NAVHistory]:
+        """获取最新净值记录（优先索引；fresh=True 强制远端重读且不覆盖本地缓存）。"""
+        if fresh:
+            self.preload_nav_index(account, force_refresh=True, persist_local=False)
+            idx = self.get_nav_index(account)
+            navs: List[NAVHistory] = list(idx.get('_nav_objects') or [])
+            return navs[-1] if navs else None
         navs = self._get_indexed_navs(account)
         return navs[-1] if navs else None
 
