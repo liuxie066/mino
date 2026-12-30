@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.52 - 2026-12-30
+
+- Refine daily NAV Feishu receipt formatting (#201).
+- Slim Mino CLI Skill and add offline CLI consistency tests (#202).
+- Remove legacy unversioned HTTP business routes, retired OM Futu holdings refresh endpoints, and transitional fallback shims (#203).
+- Fix cross-midnight/weekend/holiday quality NAV false positives with exact latest-NAV reads (`get_latest_nav(..., fresh=True)`), offline 08:10+15m schedule-aware freshness gating, incident window anchoring, and consistent CLI status/check summaries (#204).
+- Quantize over-scale Futu native-float `average_cost` deterministically to 8dp at the official source boundary (`ROUND_HALF_UP`, replacing `can_adopt_cost`) with fail-closed zero-collapse/range/redaction/dry-run parity under unchanged `quality-policy-v2-exact-cost` (#205).
+
 ## 0.2.51 - 2026-12-29
 
 - Unify light and dark themes across Mino Web and keep chart ranges, signed amounts and currencies readable on narrow screens (#199).
