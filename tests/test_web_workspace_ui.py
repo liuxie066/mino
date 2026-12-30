@@ -1,5 +1,4 @@
 """Strict-CSP V8 business workspace and real Chrome multi-viewport/touch acceptance."""
-import base64
 import json
 import os
 from pathlib import Path
@@ -3087,6 +3086,10 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
             const qb = rect('#quality-banner');
             const qba = rect('#quality-banner-detail');
             const nb = rect('#overview-nav-blocker');
+            const covEl = document.getElementById('overview-nav-coverage-alert');
+            const covVisible = Boolean(covEl && !covEl.hidden);
+            const cov = covVisible ? covEl.getBoundingClientRect() : null;
+            const lastAlert = covVisible ? cov : nb;
             const kpi = rect('#kpi-grid');
             const brand = rect('.sidebar .brand-inline');
             const h1 = rect('#workspace-title');
@@ -3106,7 +3109,8 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 acctChevInset: Math.abs(wc.right - chev.right),
                 alertActionRightGap: qb.right - qba.right,
                 dualAlertGap: Math.round(nb.top - qb.bottom),
-                blockerToKpiGap: Math.round(kpi.top - nb.bottom),
+                blockerToCovGap: covVisible ? Math.round(cov.top - nb.bottom) : 8,
+                blockerToKpiGap: Math.round(kpi.top - lastAlert.bottom),
                 allocLinkRightInset: Math.round(allocCard.right - linkBtn.right),
                 blockerHasNbsp: document.getElementById('overview-nav-blocker-text').textContent.includes('\u00a0'),
             };
@@ -3117,10 +3121,10 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
         assert abs(ov['userLeft'] - ov['gearRightGap']) <= 1.5, ov
         assert ov['acctChevInset'] <= 1.5, ov
         assert ov['alertActionRightGap'] <= 9.0, ov
-        assert ov['dualAlertGap'] == 8 and ov['blockerToKpiGap'] == 20, ov
+        assert ov['dualAlertGap'] == 8 and ov['blockerToCovGap'] == 8 and ov['blockerToKpiGap'] == 20, ov
         assert ov['allocLinkRightInset'] <= 20 and ov['blockerHasNbsp'], ov
 
-        # F1: Triple alert stack (quality -> refresh -> nav-blocker) stays 8px / 8px / 20px on desktop
+        # F1: Alert stack (quality -> refresh -> nav-blocker [-> nav-coverage]) stays 8px / 8px / [8px /] 20px on desktop
         triple_desk = await evaluate("""(() => {
             const rn = document.getElementById('refresh-notice');
             rn.textContent = '富途最近刷新未完成，系统将自动重试。';
@@ -3128,17 +3132,22 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
             const qb = document.getElementById('quality-banner').getBoundingClientRect();
             const rr = rn.getBoundingClientRect();
             const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+            const covEl = document.getElementById('overview-nav-coverage-alert');
+            const covVisible = Boolean(covEl && !covEl.hidden);
+            const cov = covVisible ? covEl.getBoundingClientRect() : null;
+            const lastAlert = covVisible ? cov : nb;
             const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
             const out = {
                 qbToRn: Math.round(rr.top - qb.bottom),
                 rnToNb: Math.round(nb.top - rr.bottom),
-                nbToKpi: Math.round(kpi.top - nb.bottom),
+                nbToCov: covVisible ? Math.round(cov.top - nb.bottom) : 8,
+                nbToKpi: Math.round(kpi.top - lastAlert.bottom),
             };
             rn.hidden = true;
             rn.textContent = '';
             return out;
         })()""")
-        assert triple_desk == {'qbToRn': 8, 'rnToNb': 8, 'nbToKpi': 20}, triple_desk
+        assert triple_desk == {'qbToRn': 8, 'rnToNb': 8, 'nbToCov': 8, 'nbToKpi': 20}, triple_desk
 
         # M1 + S5: Asset Detail Drawer close alignment & multi-broker subheading spacing
         await evaluate("document.querySelector('#holdings-allocation .row-title-btn').click()")
@@ -3470,6 +3479,10 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 const topRow = document.querySelector('.ws-top-row').getBoundingClientRect();
                 const qb = document.getElementById('quality-banner').getBoundingClientRect();
                 const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+                const covEl = document.getElementById('overview-nav-coverage-alert');
+                const covVisible = Boolean(covEl && !covEl.hidden);
+                const cov = covVisible ? covEl.getBoundingClientRect() : null;
+                const lastAlert = covVisible ? cov : nb;
                 const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
                 const allocCards = [...document.querySelectorAll('.allocation-grid .alloc-card')].map(c => c.getBoundingClientRect());
                 const chartHead = document.querySelector('.chart-card .section-head');
@@ -3484,7 +3497,8 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                     syncH: Math.round(sync.height),
                     topToQb: Math.round(qb.top - topRow.bottom),
                     qbToNb: Math.round(nb.top - qb.bottom),
-                    nbToKpi: Math.round(kpi.top - nb.bottom),
+                    nbToCov: covVisible ? Math.round(cov.top - nb.bottom) : 8,
+                    nbToKpi: Math.round(kpi.top - lastAlert.bottom),
                     allocGap: allocCards.length >= 2 ? Math.round(allocCards[1].top - allocCards[0].bottom) : null,
                     chartHeadPadTop: getComputedStyle(chartHead).paddingTop,
                     qAnchorGap: parseInt(getComputedStyle(qAnchor).gap, 10),
@@ -3492,7 +3506,7 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 };
             })()""")
             assert mob_ov['overflowX'] == 0 and mob_ov['logoL'] == 12 and mob_ov['gearR'] == 12 and mob_ov['syncH'] <= 1 and mob_ov['badTouch'] == 0, (w, mob_ov)
-            assert mob_ov['topToQb'] == 8 and mob_ov['qbToNb'] == 8 and mob_ov['nbToKpi'] == 12, (w, mob_ov)
+            assert mob_ov['topToQb'] == 8 and mob_ov['qbToNb'] == 8 and mob_ov['nbToCov'] == 8 and mob_ov['nbToKpi'] == 12, (w, mob_ov)
             triple_mob = await evaluate("""(() => {
                 const rn = document.getElementById('refresh-notice');
                 rn.textContent = '富途最近刷新未完成，系统将自动重试。';
@@ -3500,17 +3514,22 @@ def test_typography_and_spacing_audit_chrome(tmp_path, monkeypatch):
                 const qb = document.getElementById('quality-banner').getBoundingClientRect();
                 const rr = rn.getBoundingClientRect();
                 const nb = document.getElementById('overview-nav-blocker').getBoundingClientRect();
+                const covEl = document.getElementById('overview-nav-coverage-alert');
+                const covVisible = Boolean(covEl && !covEl.hidden);
+                const cov = covVisible ? covEl.getBoundingClientRect() : null;
+                const lastAlert = covVisible ? cov : nb;
                 const kpi = document.getElementById('kpi-grid').getBoundingClientRect();
                 const out = {
                     qbToRn: Math.round(rr.top - qb.bottom),
                     rnToNb: Math.round(nb.top - rr.bottom),
-                    nbToKpi: Math.round(kpi.top - nb.bottom),
+                    nbToCov: covVisible ? Math.round(cov.top - nb.bottom) : 8,
+                    nbToKpi: Math.round(kpi.top - lastAlert.bottom),
                 };
                 rn.hidden = true;
                 rn.textContent = '';
                 return out;
             })()""")
-            assert triple_mob == {'qbToRn': 8, 'rnToNb': 8, 'nbToKpi': 12}, (w, triple_mob)
+            assert triple_mob == {'qbToRn': 8, 'rnToNb': 8, 'nbToCov': 8, 'nbToKpi': 12}, (w, triple_mob)
             assert mob_ov['allocGap'] == 12 and mob_ov['chartHeadPadTop'] == '12px' and mob_ov['qAnchorGap'] == 8, (w, mob_ov)
 
             # B1 + F1: First holding market value visible above the fold at zero scroll (with degraded quality alert, AND with simultaneous #refresh-notice)

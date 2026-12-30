@@ -379,6 +379,10 @@ class PortfolioServiceClient:
         include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
+        scheduled_morning: bool = False,
+        futu_sync_accounts: Any = None,
+        pre_failed_futu_accounts: Any = None,
+        now_utc: Optional[Any] = None,
     ) -> Dict[str, Any]:
         body = {
             "price_timeout": price_timeout,
@@ -393,6 +397,14 @@ class PortfolioServiceClient:
             body["include_disabled_accounts"] = True
         if sync_futu_dry_run is not None:
             body["sync_futu_dry_run"] = sync_futu_dry_run
+        if scheduled_morning:
+            body["scheduled_morning"] = True
+        if futu_sync_accounts is not None:
+            body["futu_sync_accounts"] = futu_sync_accounts
+        if pre_failed_futu_accounts is not None:
+            body["pre_failed_futu_accounts"] = pre_failed_futu_accounts
+        if now_utc is not None:
+            body["now_utc"] = _body_value(now_utc)
         optional = {
             "account": account,
             "accounts": accounts,

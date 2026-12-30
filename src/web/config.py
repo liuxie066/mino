@@ -84,6 +84,7 @@ class WebSettings:
     operation_state_db_path: Path | None = None
     futu_listener_mode: str = "off"
     futu_listener_enabled: tuple[str, ...] = ()
+    nav_auto_recovery_accounts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validate_api_base_url(self.api_base_url, self.port)
@@ -380,6 +381,15 @@ def load_web_settings(
     listener_profiles = {} if listener_profiles is None else listener_profiles
     if not isinstance(listener_profiles, dict):
         raise ValueError('futu.profiles must be a mapping')
+    raw_auto_rec = _nested_get(config_data, 'nav', 'auto_recovery', 'accounts')
+    auto_rec_accounts: list[str] = []
+    if isinstance(raw_auto_rec, dict):
+        for acct_key, entry in raw_auto_rec.items():
+            if isinstance(entry, dict):
+                if entry.get('enabled') is True:
+                    auto_rec_accounts.append(str(acct_key))
+            elif entry is True:
+                auto_rec_accounts.append(str(acct_key))
     return WebSettings(
         api_base_url=api_base_url_env if api_base_url_env is not None else (web_section.get("api_base_url") or "http://127.0.0.1:8765"),
         network=network,
@@ -398,6 +408,7 @@ def load_web_settings(
         futu_listener_mode=listener_mode,
         futu_listener_enabled=tuple(a for a, p in listener_profiles.items()
                                     if isinstance(p, dict) and p.get('realtime_listener_enabled', True) is True),
+        nav_auto_recovery_accounts=tuple(sorted(set(auto_rec_accounts))),
     )
 
 

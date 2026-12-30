@@ -269,6 +269,9 @@ class AccountGroupService:
         price_evaluator: Optional[Callable[[str, list[dict[str, Any]], int], dict[str, Any]]] = None,
         price_fetcher: Optional[Any] = None,
         futu_profiles: Optional[Mapping[str, Any]] = None,
+        schedule_manager: Optional[Any] = None,
+        schedule_manager_factory: Optional[Callable[[], Any]] = None,
+        config_file: Optional[Any] = None,
     ) -> None:
         self.storage = storage
         self.evidence_store = evidence_store or FutuSyncEvidenceStore()
@@ -277,6 +280,9 @@ class AccountGroupService:
         self._explicit_futu_profiles = (
             dict(futu_profiles) if futu_profiles is not None else None
         )
+        self.schedule_manager = schedule_manager
+        self.schedule_manager_factory = schedule_manager_factory
+        self.config_file = config_file
 
     def _require_sqlite_storage(self) -> None:
         if (
@@ -390,6 +396,7 @@ class AccountGroupService:
         notes: Optional[str] = None,
         actor: str = "system",
         reason: Optional[str] = None,
+        include_schedule_receipt: bool = False,
     ) -> dict[str, Any]:
         self._require_sqlite_storage()
         slug = validate_account_slug(account_id)
@@ -408,6 +415,11 @@ class AccountGroupService:
                 futu_profiles=self._futu_profiles(),
                 evidence_store=self.evidence_store,
             )
+        )
+        existing_accounts = self.storage.accounts.list_accounts()
+        is_first_nav_eligible_account = not any(
+            bool(acct.get("nav_enabled")) and str(acct.get("status") or "active") == "active"
+            for acct in existing_accounts
         )
         try:
             created = self.storage.accounts.create_account(
@@ -436,10 +448,39 @@ class AccountGroupService:
                 code="INVALID_ACCOUNT_PAYLOAD",
                 status_code=422,
             ) from exc
-        return {
+        schedule_receipt = None
+        active_sched_mgr = self.schedule_manager
+        if active_sched_mgr is None and callable(self.schedule_manager_factory):
+            try:
+                active_sched_mgr = self.schedule_manager_factory()
+            except Exception as exc:
+                schedule_receipt = {
+                    "action": "schedule_hook_failed",
+                    "error": str(exc) or exc.__class__.__name__,
+                    "manual_enable_hint": "mino admin schedule enable",
+                }
+        if active_sched_mgr is not None:
+            try:
+                schedule_receipt = active_sched_mgr.ensure_daily_nav_schedule_on_first_account(
+                    account_id=slug,
+                    nav_enabled=bool(nav_enabled),
+                    is_first_nav_eligible_account=is_first_nav_eligible_account,
+                    config_file=self.config_file,
+                    storage_backend=str(getattr(self.storage, "backend_name", "sqlite")),
+                )
+            except Exception as exc:
+                schedule_receipt = {
+                    "action": "schedule_hook_failed",
+                    "error": str(exc) or exc.__class__.__name__,
+                    "manual_enable_hint": "mino admin schedule enable",
+                }
+        response = {
             "success": True,
             "account": self._enrich_account(created),
         }
+        if include_schedule_receipt and schedule_receipt is not None:
+            response["schedule"] = schedule_receipt
+        return response
 
     def update_account(
         self,

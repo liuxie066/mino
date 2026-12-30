@@ -147,7 +147,7 @@ def test_evening_only_syncs_configured_futu_accounts(tmp_path):
     ]
 
 
-def test_sync_failure_still_attempts_all_futu_accounts_and_blocks_nav(tmp_path):
+def test_sync_failure_still_attempts_all_futu_accounts_and_isolates_nav(tmp_path):
     result, calls, _sy_env = _run(
         tmp_path,
         "morning",
@@ -162,8 +162,9 @@ def test_sync_failure_still_attempts_all_futu_accounts_and_blocks_nav(tmp_path):
     assert [line.split("|", 1)[0] for line in calls] == [
         "admin audit futu sync --account alpha --write --confirm --json --no-service",
         "admin audit futu sync --account beta --write --confirm --json --no-service",
+        "admin job daily-job --accounts alpha,beta --write --confirm --json --no-service",
     ]
-    assert "NAV job was not started" in result.stderr
+    assert "Futu holdings sync failed for account alpha; continuing isolated NAV accounts" in result.stderr
 
 
 def test_missing_legacy_sy_env_does_not_affect_explicit_legacy_account_config(tmp_path):

@@ -638,6 +638,40 @@ class SyncStatusService:
             else:
                 freshness = "fresh"
 
+            nav_coverage_summary: Optional[Dict[str, Any]] = None
+            try:
+                from src.app.nav_coverage_audit_service import (
+                    NavCoverageAuditService,
+                    summarize_nav_coverage_for_overview,
+                )
+                from src.time_utils import bj_today
+
+                effective_run_date = run_date or bj_today()
+                cov_svc = NavCoverageAuditService(
+                    storage=self.storage,
+                    operation_state_store=op_store,
+                    calendar=op_calendar,
+                    now_utc_factory=lambda: now_utc,
+                    run_date_factory=lambda: effective_run_date,
+                )
+                cov_payload = cov_svc.get_fresh_account_coverage_readonly(
+                    acc_id,
+                    run_date=effective_run_date,
+                    now_utc=now_utc,
+                    calendar=op_calendar,
+                )
+                nav_coverage_summary = {
+                    "available": True,
+                    **summarize_nav_coverage_for_overview(cov_payload),
+                }
+            except Exception as cov_exc:
+                nav_coverage_summary = {
+                    "available": False,
+                    "overall_status": "unavailable",
+                    "show_alert": True,
+                    "error": str(cov_exc) or cov_exc.__class__.__name__,
+                }
+
             acc_report = {
                 "account_id": acc_id,
                 "display_name": row.get("display_name") or acc_id,
@@ -653,6 +687,7 @@ class SyncStatusService:
                 "expected_nav_date": expected_nav_date.isoformat(),
                 "nav_lag_days": nav_lag_days,
                 "nav_up_to_date": nav_up_to_date,
+                "nav_coverage_summary": nav_coverage_summary,
                 "futu_sync_status": futu_sync_status,
                 "futu_sync_age_hours": futu_sync_age_hours,
                 "manual_snapshot_status": manual_snapshot_status,

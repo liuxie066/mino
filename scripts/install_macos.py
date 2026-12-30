@@ -221,7 +221,7 @@ def _validate(args: argparse.Namespace) -> dict[str, Path]:
         raise InstallError("runtime checkout must be on a stable local path")
     for name in ("app_dir", "data_dir", "reports_dir", "log_dir", "launch_agents_dir"):
         _owned_path(paths[name], directory=True)
-    for name in ("config_file", "keychain_file", "python", "mino"):
+    for name in ("config_file", "python", "mino"):
         _owned_path(paths[name], directory=False, executable=name in {"python", "mino"}, allow_symlink=name == "python")
     _owned_path(app_dir / ".venv/pyvenv.cfg", directory=False)
     for relative in (
@@ -248,6 +248,15 @@ def _validate(args: argparse.Namespace) -> dict[str, Path]:
     if _contains_plaintext_secret(config):
         raise InstallError("configuration must be a mapping without plaintext secrets")
     profile = _deployment_profile(config)
+    lynx_enabled = bool(_yaml_nested_value(config, "service", "lynx_api", "enabled"))
+    requires_keychain = (
+        profile["storage_backend"] == "feishu"
+        or bool(profile["feishu_notifications_enabled"])
+        or lynx_enabled
+    )
+    if requires_keychain or paths["keychain_file"].exists():
+        _owned_path(paths["keychain_file"], directory=False)
+    profile["requires_keychain"] = requires_keychain
     return paths, profile
 
 
@@ -256,6 +265,7 @@ def _jobs(
     *,
     storage_backend: str = "feishu",
     feishu_notifications_enabled: bool = True,
+    requires_keychain: bool = True,
 ) -> dict[str, dict]:
     app = paths["app_dir"]
     mino = str(paths["mino"])
@@ -267,10 +277,11 @@ def _jobs(
         "MINO_DATA_DIR": str(state),
         "MINO_REPORTS_DIR": str(paths["reports_dir"]),
         "TZ": "Asia/Shanghai",
-        "MINO_CREDENTIAL_BACKEND": "keychain",
-        "MINO_KEYCHAIN_FILE": str(paths["keychain_file"]),
         "MINO_REQUIRE_VENV": "1",
     }
+    if requires_keychain or paths["keychain_file"].exists():
+        env["MINO_CREDENTIAL_BACKEND"] = "keychain"
+        env["MINO_KEYCHAIN_FILE"] = str(paths["keychain_file"])
     if require_secure_feishu:
         env["MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS"] = "1"
     events_env = {**env, "MINO_REQUIRE_SECURE_FEISHU_CREDENTIALS": "1"}
@@ -319,11 +330,15 @@ def _jobs(
 def build_plan(args: argparse.Namespace) -> tuple[dict[str, Path], dict[str, bytes]]:
     paths, profile = _validate(args)
     rendered = {}
-    for suffix, job in _jobs(
+    all_jobs = _jobs(
         paths,
         storage_backend=str(profile["storage_backend"]),
         feishu_notifications_enabled=bool(profile["feishu_notifications_enabled"]),
-    ).items():
+        requires_keychain=bool(profile.get("requires_keychain", True)),
+    )
+    if bool(getattr(args, "only_nav_morning", False)):
+        all_jobs = {"nav-morning": all_jobs["nav-morning"]}
+    for suffix, job in all_jobs.items():
         blob = plistlib.dumps(job, sort_keys=True)
         if plistlib.loads(blob) != job:
             raise InstallError(f"plist round-trip failed: {suffix}")
@@ -397,6 +412,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-dir", default=str(home / "Library/Logs/mino"))
     parser.add_argument("--launch-agents-dir", default=str(home / "Library/LaunchAgents"))
     parser.add_argument("--keychain-file", default=str(home / "Library/Keychains/login.keychain-db"))
+    parser.add_argument(
+        "--only-nav-morning",
+        action="store_true",
+        help="render/write ONLY com.liuxie.mino.nav-morning.plist without bundling other launchd jobs",
+    )
     return parser
 
 

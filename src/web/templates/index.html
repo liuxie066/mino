@@ -72,6 +72,10 @@
             <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="overview-nav-blocker-text"></span></div>
             <button type="button" class="alert-bar-action" id="overview-go-cash" aria-label="去现金流核实记录">处理{{ icon.chevron_right() }}</button>
           </div>
+          <div id="overview-nav-coverage-alert" class="alert-bar" role="status" hidden>
+            <div class="alert-bar-main" data-v12-icon-size="16">{{ icon.alert() }}<span id="overview-nav-coverage-text"></span></div>
+            <button type="button" class="alert-bar-action" id="overview-go-history">查看缺日{{ icon.chevron_right() }}</button>
+          </div>
           <div id="overview-update" class="inline-update-bar" role="status" hidden><span id="overview-update-text"></span><button type="button" class="link-btn" id="overview-go-holdings">查看持仓{{ icon.arrow_right() }}</button></div>
           <div id="kpi-grid" class="kpi-grid" aria-label="组合指标"></div>
           <section class="business-card chart-card">

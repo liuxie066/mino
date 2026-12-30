@@ -3294,14 +3294,30 @@ def apply_install(args) -> dict:
     activation_requested = any(
         (
             args.enable_timer,
+            getattr(args, "enable_nav_daily_timer", False),
             args.enable_api_service,
             args.enable_quality_timer,
             getattr(args, "enable_sqlite_backup_timer", False),
             args.enable_holdings_event_listener,
         )
     )
+    only_nav_daily_no_feishu = (
+        bool(getattr(args, "enable_nav_daily_timer", False))
+        and not any(
+            (
+                args.enable_timer,
+                args.enable_api_service,
+                args.enable_quality_timer,
+                getattr(args, "enable_sqlite_backup_timer", False),
+                args.enable_holdings_event_listener,
+                args.enable_web_service,
+            )
+        )
+        and storage_backend == "sqlite"
+        and not feishu_notifications_enabled
+    )
     systemd_commands = [["systemctl", "daemon-reload"]]
-    if activation_requested:
+    if activation_requested and not only_nav_daily_no_feishu:
         systemd_commands.append(
             ["systemctl", "start", FEISHU_PREFLIGHT_SERVICE_NAME]
         )
@@ -3315,6 +3331,8 @@ def apply_install(args) -> dict:
             CASH_FLOW_TIMER_NAME,
             RECEIPT_TIMER_NAME,
         ])
+    elif getattr(args, "enable_nav_daily_timer", False):
+        systemd_commands.append(["systemctl", "enable", "--now", TIMER_NAME])
     if args.enable_web_service:
         systemd_commands.append(["systemctl", "enable", "--now", WEB_SERVICE_NAME])
     if args.enable_api_service:
@@ -3466,7 +3484,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="disabled safety flag; production config is never overwritten",
     )
     parser.add_argument("--enable-web-service", action="store_true", help="enable the read-only Web dashboard after auth preflight")
-    parser.add_argument("--enable-timer", action="store_true", help="run systemctl enable --now for all three timers")
+    parser.add_argument("--enable-timer", action="store_true", help="run systemctl enable --now for all four legacy-bundled timers")
+    parser.add_argument(
+        "--enable-nav-daily-timer",
+        action="store_true",
+        help="enable ONLY mino-nav-daily.timer without bundling other timers",
+    )
     parser.add_argument(
         "--enable-api-service",
         action="store_true",

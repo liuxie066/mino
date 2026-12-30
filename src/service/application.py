@@ -91,6 +91,8 @@ class PortfolioService:
         operation_state_store: Optional[Any] = None,
         quality_service: Optional[Any] = None,
         default_account: Optional[str] = None,
+        now_utc_factory: Optional[Any] = None,
+        run_date_factory: Optional[Any] = None,
     ):
         self._storage = storage
         self._portfolio = portfolio
@@ -103,6 +105,8 @@ class PortfolioService:
         self._operation_state_store = operation_state_store
         self._quality_service = quality_service
         self._default_account = default_account
+        self._now_utc_factory = now_utc_factory
+        self._run_date_factory = run_date_factory
 
     @property
     def storage(self) -> Any:
@@ -1215,12 +1219,34 @@ class PortfolioService:
 
         resolve_nav_accounts(kwargs.get("accounts"), account=kwargs.get("account"))
         calendar = kwargs.pop("calendar", None)
+        # Finding 10: Always ensure operation_state_store BEFORE constructing DailyNavJobService
+        # so Phase 1 captures persist to nav_run_ledger even on fresh CLI invocations.
+        op_store = kwargs.pop("operation_state_store", None) or self._ensure_operation_state_store()
+        gap_svc = kwargs.pop("gap_recovery_service", None)
+        futu_runner = kwargs.pop("futu_sync_runner", None)
+        if kwargs.get("scheduled_morning") and gap_svc is None:
+            gap_svc = self.nav_gap_recovery_service(calendar=calendar)
+        if kwargs.get("scheduled_morning") and futu_runner is None:
+            confirm_flag = bool(kwargs.get("confirm", False))
+
+            def _default_futu_runner(acct: str, is_dry: bool) -> Dict[str, Any]:
+                return self.sync_futu_holdings(
+                    account=acct,
+                    dry_run=is_dry,
+                    confirm=confirm_flag,
+                )
+
+            futu_runner = _default_futu_runner
         return DailyNavJobService(
             storage=self.storage,
             portfolio=self.portfolio,
             default_account=self._resolve_account(None),
             read_service_factory=self._read_service_factory,
             calendar=calendar,
+            operation_state_store=op_store,
+            gap_recovery_service=gap_svc,
+            futu_sync_runner=futu_runner,
+            now_utc_factory=kwargs.pop("now_utc_factory", self._now_utc_factory),
         ).run(**kwargs)
 
     def daily_nav_job(
@@ -1241,6 +1267,10 @@ class PortfolioService:
         include_disabled_accounts: bool = False,
         run_id: Optional[str] = None,
         valuation_ref: Optional[str] = None,
+        scheduled_morning: bool = False,
+        futu_sync_accounts: Any = None,
+        pre_failed_futu_accounts: Any = None,
+        now_utc: Optional[Any] = None,
     ) -> Dict[str, Any]:
         from src.app.nav_account_scope import resolve_nav_accounts
 
@@ -1261,7 +1291,18 @@ class PortfolioService:
         from src.run_id import new_run_id
 
         resolved_run_id = run_id or new_run_id("daily-nav-job", account or "multi")
-        job_calendar = BusinessCalendarService.from_config()
+        from src import config as _cal_cfg
+
+        raw_cal = str(_cal_cfg.get("nav.calendar_source") or "").strip().lower()
+        futu_profiles = dict(_cal_cfg.get("futu.profiles") or {})
+        if raw_cal in {"static", "exchange_static", "static_exchange_calendar"} or (
+            not raw_cal
+            and getattr(self.storage, "backend_name", None) == "sqlite"
+            and not futu_profiles
+        ):
+            job_calendar = BusinessCalendarService.from_static_exchange_calendar()
+        else:
+            job_calendar = BusinessCalendarService.from_config()
         try:
             result = self.run_daily_nav_job(
                 nav_date=nav_date,
@@ -1279,6 +1320,10 @@ class PortfolioService:
                 include_disabled_accounts=include_disabled_accounts,
                 run_id=resolved_run_id,
                 valuation_ref=valuation_ref,
+                scheduled_morning=scheduled_morning,
+                futu_sync_accounts=futu_sync_accounts,
+                pre_failed_futu_accounts=pre_failed_futu_accounts,
+                now_utc=now_utc,
                 calendar=job_calendar,
             )
         except Exception as exc:
@@ -1328,6 +1373,8 @@ class PortfolioService:
         result.setdefault("dry_run", dry_run)
         result.setdefault("confirm", confirm)
         result.setdefault("run_id", resolved_run_id)
+        if not bool(result.get("dry_run", True)):
+            self._record_daily_nav_run_ledger(result)
         if bool(result.get("dry_run", True)):
             result["receipt"] = {
                 "success": True,
@@ -1383,9 +1430,80 @@ class PortfolioService:
             }
         return result
 
+    def _record_daily_nav_run_ledger(self, result: Mapping[str, Any]) -> None:
+        """Persist local NAV run ledger unconditionally BEFORE Feishu notification gating."""
+        store = self._operation_state_store
+        if store is None:
+            try:
+                from src.app.operation_state import OperationStateStore
+
+                store = OperationStateStore()
+            except Exception:
+                return
+        if not callable(getattr(store, "record_nav_run_ledger_entry", None)):
+            return
+        run_id = str(result.get("run_id") or "daily-nav-job")
+        trigger_source = str(result.get("trigger_source") or "daily_nav_job")
+        items = result.get("items") or []
+        if items:
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                acct = str(item.get("account") or "").strip()
+                day_str = str(item.get("date") or result.get("date") or "unknown")
+                if not acct:
+                    continue
+                status = str(item.get("status") or ("written" if item.get("success") else "failed"))
+                err_code = None
+                if status not in {"written", "skipped_existing_nav", "skipped_account_disabled", "dry_run"}:
+                    err_code = str(
+                        item.get("reason_code")
+                        or (item.get("failure") or {}).get("first_error_category")
+                        or status
+                    )
+                try:
+                    store.record_nav_run_ledger_entry(
+                        run_id=run_id,
+                        account=acct,
+                        nav_date=day_str,
+                        trigger_source=trigger_source,
+                        status=status,
+                        error_code=err_code,
+                        error_message=str(item.get("error")) if item.get("error") else None,
+                        valuation_ref=str(item.get("valuation_ref")) if item.get("valuation_ref") else None,
+                        upstream_gap_date=str(item.get("upstream_gap_date")) if item.get("upstream_gap_date") else None,
+                    )
+                except Exception:
+                    pass
+        else:
+            # Top-level failure (e.g., calendar unavailable before per-account items)
+            target_date = str(result.get("candidate_date") or result.get("date") or "unknown")
+            accounts = list(result.get("accounts") or result.get("configured_accounts") or [])
+            if not accounts:
+                try:
+                    from src.app.nav_account_scope import nav_accounts
+
+                    accounts = list(nav_accounts())
+                except Exception:
+                    accounts = ["*"]
+            for acct in accounts:
+                try:
+                    store.record_nav_run_ledger_entry(
+                        run_id=run_id,
+                        account=str(acct),
+                        nav_date=target_date,
+                        trigger_source=trigger_source,
+                        status=str(result.get("status") or "failed"),
+                        error_code=str(result.get("status") or "failed"),
+                        error_message=str(result.get("error")) if result.get("error") else None,
+                    )
+                except Exception:
+                    pass
+
     # ========== PR-4 Service Boundaries (Accounts/Groups, Manual Holdings, Cash Flow API, Sync Gaps) ==========
 
     def account_group_service(self, **kwargs: Any):
+        from src import config as _cfg
         from src.app.account_group_service import AccountGroupService
         from src.price_fetcher import PriceFetcher
 
@@ -1395,6 +1513,10 @@ class PortfolioService:
             fetcher = self._price_fetcher
         else:
             fetcher = PriceFetcher(storage=self.storage, cache_writes=False)
+        if "schedule_manager" not in kwargs and "schedule_manager_factory" not in kwargs:
+            kwargs["schedule_manager_factory"] = self.schedule_manager
+        if "config_file" not in kwargs:
+            kwargs["config_file"] = _cfg.get_config_file()
         return AccountGroupService(
             storage=self.storage,
             price_fetcher=fetcher,
@@ -1431,11 +1553,24 @@ class PortfolioService:
         )
 
     def sync_status_service(self, **kwargs: Any):
+        from src import config as _cfg
+        from src.app.business_calendar_service import BusinessCalendarService
         from src.app.sync_status_service import SyncStatusService
 
+        calendar = kwargs.pop("calendar", None)
+        if calendar is None:
+            raw_cal = str(_cfg.get("nav.calendar_source") or "").strip().lower()
+            futu_profiles = dict(_cfg.get("futu.profiles") or {})
+            if raw_cal in {"static", "exchange_static", "static_exchange_calendar"} or (
+                not raw_cal
+                and getattr(self.storage, "backend_name", None) == "sqlite"
+                and not futu_profiles
+            ):
+                calendar = BusinessCalendarService.from_static_exchange_calendar()
         return SyncStatusService(
             storage=self.storage,
             operation_store=kwargs.pop("operation_store", self._operation_state_store),
+            calendar=calendar,
             **kwargs,
         )
 
@@ -1466,4 +1601,466 @@ class PortfolioService:
             since=since,
             limit=limit,
             include_resolved=include_resolved,
+        )
+
+    # ========== #197 NAV Coverage, Holdings Evidence, Policy & Gap Recovery ==========
+
+    def _ensure_operation_state_store(self):
+        if self._operation_state_store is not None:
+            return self._operation_state_store
+        from src.app.operation_state import OperationStateStore
+
+        self._operation_state_store = OperationStateStore()
+        return self._operation_state_store
+
+    def nav_coverage_audit_service(self, *, calendar: Any = None, **kwargs: Any):
+        from src.app.nav_coverage_audit_service import NavCoverageAuditService
+
+        return NavCoverageAuditService(
+            storage=self.storage,
+            operation_state_store=self._operation_state_store,
+            calendar=calendar,
+            **kwargs,
+        )
+
+    def get_nav_coverage(
+        self,
+        *,
+        account: Optional[str] = None,
+        accounts: Any = None,
+        run_date: Optional[Any] = None,
+        now_utc: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        from src.app.account_service import normalize_accounts
+        from src.app.nav_account_scope import nav_accounts
+
+        parsed_run_date = (
+            date.fromisoformat(str(run_date)[:10])
+            if run_date is not None and not isinstance(run_date, date)
+            else run_date
+        )
+        parsed_now = (
+            datetime.fromisoformat(str(now_utc).replace("Z", "+00:00"))
+            if isinstance(now_utc, str)
+            else now_utc
+        )
+        target_list = normalize_accounts(accounts if accounts is not None else account)
+        if not target_list:
+            target_list = list(nav_accounts())
+            if not target_list and getattr(self.storage, "accounts", None) is not None:
+                target_list = [
+                    str(a["account_id"])
+                    for a in self.storage.accounts.list_accounts()
+                ]
+        svc = self.nav_coverage_audit_service()
+        items = [
+            svc.get_fresh_account_coverage_readonly(
+                acct,
+                run_date=parsed_run_date,
+                now_utc=parsed_now,
+            )
+            for acct in target_list
+        ]
+        if account and len(items) == 1:
+            return {"success": True, **items[0]}
+        return {"success": True, "accounts": target_list, "items": items}
+
+    def submit_historical_holdings_evidence(
+        self,
+        *,
+        account: str,
+        payload: Mapping[str, Any],
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        from src.app.historical_holdings_evidence_store import HistoricalHoldingsEvidenceStore
+        from src.domain.nav.holdings_evidence import HoldingsEvidenceError
+
+        if not dry_run and not confirm:
+            return {
+                "success": False,
+                "status": "confirmation_required",
+                "error_code": "CONFIRMATION_REQUIRED",
+                "error": "submitting historical holdings evidence requires --apply --confirm",
+            }
+        store = HistoricalHoldingsEvidenceStore()
+        try:
+            prepared = store.prepare(payload, expected_account=account)
+            if dry_run:
+                return {
+                    "success": True,
+                    "status": "dry_run",
+                    "dry_run": True,
+                    "account": prepared["account"],
+                    "mode": prepared["mode"],
+                    "artifact_digest": prepared["artifact_digest"],
+                    "path": prepared["path"],
+                }
+            saved = store.save(prepared)
+            return {
+                "success": True,
+                "status": "saved",
+                "dry_run": False,
+                **saved,
+            }
+        except HoldingsEvidenceError as exc:
+            return {
+                "success": False,
+                "status": exc.code,
+                "error_code": exc.code,
+                "error": str(exc),
+                "details": exc.details,
+            }
+
+    def list_historical_holdings_evidence(self, *, account: str) -> Dict[str, Any]:
+        from src.app.historical_holdings_evidence_store import HistoricalHoldingsEvidenceStore
+
+        store = HistoricalHoldingsEvidenceStore()
+        items = store.list_for_account(account)
+        return {
+            "success": True,
+            "account": account,
+            "count": len(items),
+            "items": [
+                {
+                    "artifact_digest": item["artifact_digest"],
+                    "mode": item["mode"],
+                    "as_of": item.get("as_of"),
+                    "base_snapshot_date": item.get("base_snapshot_date"),
+                    "end_date": item.get("end_date"),
+                    "covered_brokers": item.get("covered_brokers"),
+                    "no_position_changes": item.get("no_position_changes"),
+                    "event_count": len(item.get("events") or ()),
+                    "source": item.get("source"),
+                    "evidence_ref": item.get("evidence_ref"),
+                    "attested_at": item.get("attested_at"),
+                }
+                for item in items
+            ],
+        }
+
+    def inspect_historical_holdings_evidence(
+        self,
+        *,
+        account: str,
+        digest: str,
+    ) -> Dict[str, Any]:
+        from src.app.historical_holdings_evidence_store import HistoricalHoldingsEvidenceStore
+        from src.domain.nav.holdings_evidence import HoldingsEvidenceError
+
+        store = HistoricalHoldingsEvidenceStore()
+        try:
+            path = store._path(account=account, digest=digest)
+            if not path.exists():
+                return {
+                    "success": False,
+                    "status": "not_found",
+                    "error_code": "NOT_FOUND",
+                    "error": f"historical holdings evidence not found: {account}/{digest}",
+                }
+            artifact = store.validate_file(path, expected_account=account, expected_digest=digest)
+            return {"success": True, "artifact": artifact}
+        except HoldingsEvidenceError as exc:
+            return {
+                "success": False,
+                "status": exc.code,
+                "error_code": exc.code,
+                "error": str(exc),
+            }
+
+    def get_account_recovery_policy(self, *, account: str) -> Dict[str, Any]:
+        store = self._ensure_operation_state_store()
+        row = store.get_account_recovery_policy(account)
+        enabled = store.is_account_auto_recovery_enabled(account)
+        return {
+            "success": True,
+            "account": account,
+            "auto_recovery_enabled": enabled,
+            "explicit_override": bool((row or {}).get("explicit_override", False)),
+            "policy": row,
+        }
+
+    def set_account_recovery_policy(
+        self,
+        *,
+        account: str,
+        enabled: bool,
+        actor: str = "mino_cli",
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        store = self._ensure_operation_state_store()
+        policy = store.set_account_recovery_policy(
+            account,
+            enabled=enabled,
+            actor=actor,
+            reason=reason,
+        )
+        return {"success": True, **policy}
+
+    def nav_gap_recovery_service(
+        self,
+        *,
+        calendar: Any = None,
+        quote_resolver: Any = None,
+        max_days_per_batch: Optional[int] = None,
+    ):
+        from src import config as _cfg
+        from src.app.agent_quote_supplement_service import AgentQuoteSupplementService
+        from src.app.historical_nav_evidence_builder import HistoricalNavEvidenceBuilder
+        from src.app.nav_gap_recovery_service import NavGapRecoveryService
+        from src.pricing.historical.opend_provider import OpenDHistoricalQuoteProvider
+        from src.pricing.historical.resolver import HistoricalQuoteResolver
+        from src.pricing.historical.tencent_fqkline import TencentFqKlineHistoricalProvider
+
+        op_store = self._ensure_operation_state_store()
+        if quote_resolver is None:
+            fx_service = getattr(getattr(self.portfolio, "price_fetcher", None), "fx_service", None)
+            if fx_service is None:
+                import requests
+                from src.pricing.fx import FxRateService
+
+                fx_service = FxRateService(requests.Session())
+            futu_profiles = dict(_cfg.get("futu.profiles") or {})
+            opend_provider = OpenDHistoricalQuoteProvider(enabled=bool(futu_profiles))
+            agent_svc = AgentQuoteSupplementService.from_config()
+            quote_resolver = HistoricalQuoteResolver(
+                tencent_provider=TencentFqKlineHistoricalProvider(live_network_authorized=False),
+                opend_provider=opend_provider,
+                fx_service=fx_service,
+                agent_supplement_service=agent_svc,
+            )
+        builder = HistoricalNavEvidenceBuilder(
+            storage=self.storage,
+            portfolio=self.portfolio,
+            quote_resolver=quote_resolver,
+            operation_state_store=op_store,
+        )
+        if calendar is None:
+            from src.app.business_calendar_service import BusinessCalendarService
+
+            raw_cal = str(_cfg.get("nav.calendar_source") or "").strip().lower()
+            futu_profiles = dict(_cfg.get("futu.profiles") or {})
+            if raw_cal in {"static", "exchange_static", "static_exchange_calendar"} or (
+                not raw_cal
+                and getattr(self.storage, "backend_name", None) == "sqlite"
+                and not futu_profiles
+            ):
+                calendar = BusinessCalendarService.from_static_exchange_calendar()
+            else:
+                calendar = BusinessCalendarService.from_config()
+        batch_size = max_days_per_batch or int(_cfg.get("nav.auto_recovery.max_days_per_batch", 30) or 30)
+        return NavGapRecoveryService(
+            storage=self.storage,
+            portfolio=self.portfolio,
+            operation_state_store=op_store,
+            evidence_builder=builder,
+            calendar=calendar,
+            max_days_per_batch=batch_size,
+            now_utc_factory=self._now_utc_factory,
+            run_date_factory=self._run_date_factory,
+        )
+
+    def schedule_manager(
+        self,
+        *,
+        backend: Any = None,
+        readonly: bool = False,
+        launch_agents_dir: Any = None,
+        systemd_dir: Any = None,
+        command_runner: Any = None,
+        platform_override: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        import json as _json
+        import os as _os
+        from pathlib import Path as _Path
+        import sqlite3 as _sqlite3
+        import sys as _sys
+
+        from src import config as _cfg
+        from src.maintenance.schedule_manager import (
+            LaunchdBackend,
+            MockSchedulerBackend,
+            ScheduleManager,
+            SystemdSystemReadOnlyBackend,
+            SystemdUserBackend,
+            render_linux_user_nav_daily_units,
+            render_macos_nav_morning_plist,
+        )
+
+        class _ReadOnlyNavScheduleStateReader:
+            def __init__(self, db_path: _Path) -> None:
+                self._db_path = db_path
+
+            def get_nav_schedule_state(self) -> Optional[dict[str, Any]]:
+                if not self._db_path.is_file():
+                    return None
+                try:
+                    conn = _sqlite3.connect(
+                        f"file:{self._db_path}?mode=ro",
+                        uri=True,
+                        timeout=2.0,
+                    )
+                except _sqlite3.Error:
+                    return None
+                try:
+                    conn.row_factory = _sqlite3.Row
+                    row = conn.execute(
+                        "SELECT * FROM nav_schedule_state WHERE singleton_id = 1"
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    d = dict(row)
+                    d["user_disabled"] = bool(d.get("user_disabled"))
+                    try:
+                        d["details"] = _json.loads(d.pop("details_json", "{}") or "{}")
+                    except (ValueError, TypeError):
+                        d["details"] = {}
+                    return d
+                except _sqlite3.Error:
+                    return None
+                finally:
+                    conn.close()
+
+        data_dir = _cfg.peek_data_dir()
+        if readonly:
+            if self._operation_state_store is not None:
+                op_store: Any = self._operation_state_store
+            else:
+                op_store = _ReadOnlyNavScheduleStateReader(data_dir / "mino_operation_state.sqlite3")
+        else:
+            op_store = self._ensure_operation_state_store()
+
+        app_dir = _Path(__file__).resolve().parents[2]
+        config_file = _cfg.get_config_file()
+        reports_dir = _Path(str(_cfg.get("reports.dir") or (data_dir.parent / "reports"))).expanduser()
+        log_dir = _Path.home() / "Library" / "Logs" / "mino"
+        keychain_file = _Path.home() / "Library" / "Keychains" / "login.keychain-db"
+        storage_backend = str(getattr(self.storage, "backend_name", None) or _cfg.get("storage.backend") or "sqlite")
+        feishu_notif = bool(_cfg.get("notifications.feishu.enabled") is True)
+        lynx_enabled = bool(_cfg.get("service.lynx_api.enabled") is True)
+        requires_keychain = storage_backend == "feishu" or feishu_notif or lynx_enabled
+
+        if backend is None:
+            has_isolated_target = (
+                launch_agents_dir is not None
+                or systemd_dir is not None
+                or (command_runner is not None and platform_override is not None)
+            )
+            target_platform = platform_override or _sys.platform
+            if _os.environ.get("MINO_DISABLE_HOST_SCHEDULER") == "1" and not has_isolated_target:
+                backend = MockSchedulerBackend(state="unconfigured")
+            elif target_platform == "darwin" or launch_agents_dir is not None:
+                backend = LaunchdBackend(
+                    launch_agents_dir=_Path(launch_agents_dir)
+                    if launch_agents_dir is not None
+                    else (_Path.home() / "Library" / "LaunchAgents"),
+                    plist_renderer=lambda: render_macos_nav_morning_plist(
+                        app_dir=app_dir,
+                        config_file=config_file,
+                        data_dir=data_dir,
+                        reports_dir=reports_dir,
+                        log_dir=log_dir,
+                        keychain_file=keychain_file,
+                        storage_backend=storage_backend,
+                        feishu_notifications_enabled=feishu_notif,
+                        requires_keychain=requires_keychain,
+                    ),
+                    command_runner=command_runner,
+                    expected_app_dir=app_dir,
+                    expected_config_file=config_file,
+                    expected_data_dir=data_dir,
+                )
+            elif systemd_dir is None and _Path("/etc/systemd/system/mino-nav-daily.timer").exists():
+                backend = SystemdSystemReadOnlyBackend(
+                    command_runner=command_runner,
+                    expected_app_dir=app_dir,
+                    expected_config_file=config_file,
+                    expected_data_dir=data_dir,
+                )
+            else:
+                backend = SystemdUserBackend(
+                    systemd_dir=_Path(systemd_dir)
+                    if systemd_dir is not None
+                    else (_Path.home() / ".config" / "systemd" / "user"),
+                    unit_renderer=lambda: render_linux_user_nav_daily_units(
+                        app_dir=app_dir,
+                        config_file=config_file,
+                        data_dir=data_dir,
+                        reports_dir=reports_dir,
+                    ),
+                    command_runner=command_runner,
+                    expected_app_dir=app_dir,
+                    expected_config_file=config_file,
+                    expected_data_dir=data_dir,
+                )
+        return ScheduleManager(
+            backend=backend,
+            operation_state_store=op_store,
+            **kwargs,
+        )
+
+    def get_schedule_status(self, *, backend: Any = None, persist_state: bool = False) -> Dict[str, Any]:
+        mgr = self.schedule_manager(backend=backend, readonly=(not persist_state))
+        return {"success": True, "schedule": mgr.get_status(persist_state=persist_state)}
+
+    def enable_daily_nav_schedule(self, *, backend: Any = None) -> Dict[str, Any]:
+        mgr = self.schedule_manager(backend=backend)
+        return mgr.enable_daily_nav()
+
+    def disable_daily_nav_schedule(self, *, backend: Any = None) -> Dict[str, Any]:
+        mgr = self.schedule_manager(backend=backend)
+        return mgr.disable_daily_nav()
+
+    def recover_nav_gaps(
+        self,
+        *,
+        account: str,
+        dry_run: bool = True,
+        confirm: bool = False,
+        automatic: bool = False,
+        target_dates: Optional[list[Any]] = None,
+        max_days_per_batch: Optional[int] = None,
+        allow_agent_supplement: bool = True,
+        run_date: Optional[Any] = None,
+        now_utc: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        if not dry_run and not confirm:
+            return {
+                "success": False,
+                "status": "confirmation_required",
+                "error_code": "CONFIRMATION_REQUIRED",
+                "error": "nav-recover write requires confirm=True",
+            }
+        parsed_targets = (
+            [
+                d if isinstance(d, date) else date.fromisoformat(str(d)[:10])
+                for d in target_dates
+            ]
+            if target_dates
+            else None
+        )
+        parsed_run_date = (
+            date.fromisoformat(str(run_date)[:10])
+            if run_date is not None and not isinstance(run_date, date)
+            else run_date
+        )
+        parsed_now = (
+            datetime.fromisoformat(str(now_utc).replace("Z", "+00:00"))
+            if isinstance(now_utc, str)
+            else now_utc
+        )
+        svc = self.nav_gap_recovery_service(max_days_per_batch=max_days_per_batch)
+        real_now = self._now_utc_factory() if callable(self._now_utc_factory) else datetime.now(timezone.utc)
+        return svc.recover_account(
+            account=account,
+            dry_run=dry_run,
+            confirm=confirm,
+            automatic=automatic,
+            allow_agent_supplement=allow_agent_supplement,
+            target_dates=parsed_targets,
+            max_days_per_batch=max_days_per_batch,
+            run_date=parsed_run_date,
+            now_utc=parsed_now,
+            outbound_now_utc=real_now,
         )

@@ -723,6 +723,315 @@ class SqliteStorage:
                 "write_seq": write_seq,
             }
 
+    def persist_nav_snapshot_and_downstream_atomic(
+        self,
+        *,
+        nav_record: NAVHistory,
+        complete_details: Mapping[str, Any],
+        plan: SnapshotExactSetPlan,
+        authority: BoundSnapshotWriteAuthority,
+        expected_nav_baseline: Mapping[str, Any],
+        downstream_patches: Sequence[Mapping[str, Any]],
+        overwrite_existing: Optional[bool] = None,
+        acquire_locks: bool = True,
+        after_snapshot_hook: Optional[Callable[[Any], None]] = None,
+        after_target_hook: Optional[Callable[[Any], None]] = None,
+    ) -> Dict[str, Any]:
+        """Atomically persist target NAV + holdings_snapshot AND CAS-verified downstream patches in one SQLite tx.
+
+        Any failure or CAS conflict on ANY downstream row rolls back the entire
+        transaction (target NAV, target holdings_snapshot, and all downstream rows).
+        """
+        from src.maintenance.nav_history_repair.common import (
+            BASE_FIELDS,
+            MAINTENANCE_FIELDS,
+            FieldState,
+            validate_protected_evidence_preservation,
+        )
+        from src.storage.sqlite.repositories.nav_history import (
+            NAV_MAINTENANCE_PATCH_FIELDS,
+            _row_to_nav,
+            nav_row_baseline_info,
+            upsert_nav_in_tx,
+        )
+
+        # Strictly validate baseline, authority, plan scope, and complete_details (full parity with persist_nav_and_snapshot_atomic)
+        if not isinstance(expected_nav_baseline, Mapping):
+            raise ValueError(
+                "atomic NAV persistence requires expected_nav_baseline mapping from preview_nav_write"
+            )
+        expected_baseline_keys = {"exists", "record_id", "content_digest"}
+        actual_baseline_keys = set(expected_nav_baseline.keys())
+        if actual_baseline_keys != expected_baseline_keys:
+            raise ValueError(
+                "atomic NAV expected_nav_baseline has invalid keys: "
+                f"expected={sorted(expected_baseline_keys)}, "
+                f"actual={sorted(str(k) for k in actual_baseline_keys)}"
+            )
+        baseline_exists = expected_nav_baseline["exists"]
+        if not isinstance(baseline_exists, bool):
+            raise ValueError(
+                f"atomic NAV expected_nav_baseline.exists must be bool, got {baseline_exists!r}"
+            )
+        baseline_record_id = expected_nav_baseline["record_id"]
+        baseline_digest = expected_nav_baseline["content_digest"]
+        if not baseline_exists:
+            if baseline_record_id is not None or baseline_digest is not None:
+                raise ValueError(
+                    "atomic NAV absent baseline must have record_id=None and content_digest=None"
+                )
+            expected_norm = {
+                "exists": False,
+                "record_id": None,
+                "content_digest": None,
+            }
+        else:
+            if not isinstance(baseline_record_id, str) or not baseline_record_id.strip():
+                raise ValueError(
+                    "atomic NAV existing baseline requires non-empty string record_id"
+                )
+            if (
+                not isinstance(baseline_digest, str)
+                or len(baseline_digest) != 64
+                or not all(ch in "0123456789abcdef" for ch in baseline_digest)
+            ):
+                raise ValueError(
+                    "atomic NAV existing baseline requires 64-char lowercase hex content_digest"
+                )
+            expected_norm = {
+                "exists": True,
+                "record_id": baseline_record_id,
+                "content_digest": baseline_digest,
+            }
+        authority.assert_matches(plan)
+        if not authority.confirmed:
+            raise PermissionError("atomic NAV + snapshot persistence requires confirmed authority")
+        if plan.account != nav_record.account or plan.as_of != nav_record.date.isoformat():
+            raise ValueError(
+                "atomic NAV + snapshot scope mismatch: "
+                f"nav=({nav_record.account}, {nav_record.date}), plan=({plan.account}, {plan.as_of})"
+            )
+        if overwrite_existing is not None and bool(overwrite_existing) != authority.overwrite_existing:
+            raise PermissionError(
+                "atomic NAV overwrite_existing conflicts with bound authority: "
+                f"requested={bool(overwrite_existing)}, authority={authority.overwrite_existing}"
+            )
+        effective_overwrite = authority.overwrite_existing
+        if expected_norm["exists"] and not effective_overwrite:
+            raise ValueError(
+                f"nav_history 已存在同日记录，拒绝覆盖: "
+                f"account={nav_record.account}, date={nav_record.date}"
+            )
+        if not isinstance(complete_details, Mapping) or not complete_details:
+            raise ValueError("atomic NAV persistence requires non-empty complete_details")
+        if (
+            complete_details.get("snapshot_status") != "complete"
+            or complete_details.get("snapshot_persisted") is not True
+            or complete_details.get("snapshot_plan_digest") != plan.plan_digest
+            or complete_details.get("snapshot_digest") != plan.row_digest
+        ):
+            raise ValueError("atomic NAV complete_details do not prove snapshot completion")
+        evidence = complete_details.get("snapshot_evidence")
+        if not isinstance(evidence, Mapping):
+            raise ValueError("atomic NAV complete_details require snapshot_evidence")
+        expected_evidence_checks = {
+            "status": "complete",
+            "plan_digest": plan.plan_digest,
+            "target_digest": plan.target_digest,
+            "row_digest": plan.row_digest,
+            "authority_digest": authority.authority_digest,
+            "bound_authority_digest": authority.digest,
+            "run_id": authority.run_id,
+            "issuer": authority.issuer,
+            "overwrite_existing": authority.overwrite_existing,
+        }
+        evidence_mismatches = [
+            key
+            for key, expected_val in expected_evidence_checks.items()
+            if evidence.get(key) != expected_val
+        ]
+        if evidence_mismatches:
+            raise PermissionError(
+                "atomic NAV snapshot_evidence disagrees with bound plan/authority: "
+                + ", ".join(evidence_mismatches)
+            )
+        nav_base_details = dict(nav_record.details or {})
+        if "finality" in nav_base_details and complete_details.get("finality") != nav_base_details["finality"]:
+            raise ValueError("atomic NAV complete_details must preserve nav_record finality")
+        finality = complete_details.get("finality")
+        if isinstance(finality, Mapping):
+            if finality.get("writer") and str(finality.get("writer")) != authority.issuer:
+                raise PermissionError("atomic NAV finality.writer disagrees with authority.issuer")
+            if finality.get("run_id") and str(finality.get("run_id")) != authority.run_id:
+                raise PermissionError("atomic NAV finality.run_id disagrees with authority.run_id")
+        if "run_id" in complete_details and str(complete_details.get("run_id") or "") != authority.run_id:
+            raise PermissionError("atomic NAV complete_details.run_id disagrees with authority.run_id")
+
+        with ExitStack() as stack:
+            stack.enter_context(host_quiesce_shared(data_dir=self._conn_manager.quiesce_data_dir))
+            if acquire_locks:
+                stack.enter_context(
+                    process_lock(
+                        nav_history_lock_key(),
+                        data_dir=self._conn_manager.quiesce_data_dir,
+                    )
+                )
+                stack.enter_context(
+                    process_lock(
+                        account_lock_key(nav_record.account),
+                        data_dir=self._conn_manager.quiesce_data_dir,
+                    )
+                )
+
+            with self._conn_manager.write_transaction() as conn:
+                now_utc = utc_now_iso()
+                live_nav_baseline = nav_row_baseline_info(
+                    conn,
+                    nav_record.account,
+                    nav_record.date.isoformat(),
+                )
+                if live_nav_baseline != expected_norm:
+                    raise SnapshotSetConflictError(
+                        f"nav_history baseline changed before atomic commit: expected={expected_norm}, live={live_nav_baseline}"
+                    )
+                if live_nav_baseline["exists"] and not effective_overwrite:
+                    raise ValueError(
+                        f"nav_history 已存在同日记录，拒绝覆盖: account={nav_record.account}, date={nav_record.date}"
+                    )
+
+                current_snapshots = list_snapshots_in_conn(
+                    conn,
+                    account=plan.account,
+                    as_of=plan.as_of,
+                )
+                actions = plan.exact_before_actions(current_snapshots)
+                snapshot_result = apply_snapshot_actions_in_tx(
+                    conn,
+                    actions=actions,
+                    current=current_snapshots,
+                    now_utc=now_utc,
+                )
+                if callable(after_snapshot_hook):
+                    after_snapshot_hook(conn)
+
+                nav_to_write = nav_record.model_copy(deep=True)
+                nav_to_write.details = dict(complete_details)
+                nav_record_id, was_existing = upsert_nav_in_tx(
+                    conn,
+                    nav_to_write,
+                    overwrite_existing=effective_overwrite,
+                    preserve_none=True,
+                    now_utc=now_utc,
+                )
+
+                readback_snapshots = list_snapshots_in_conn(
+                    conn,
+                    account=plan.account,
+                    as_of=plan.as_of,
+                )
+                residual_after = plan.residual_actions(readback_snapshots)
+                if residual_after.mutation_count:
+                    raise RuntimeError(
+                        f"atomic holdings_snapshot readback mismatch: {residual_after.summary()}"
+                    )
+
+                if callable(after_target_hook):
+                    after_target_hook(conn)
+
+                # Apply CAS-verified downstream maintenance patches inside the SAME transaction
+                patched_downstream: list[str] = []
+                for patch_spec in downstream_patches:
+                    rec_id = str(patch_spec["record_id"])
+                    row = conn.execute(
+                        "SELECT * FROM nav_history WHERE record_id = ?",
+                        (rec_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError(f"downstream nav_history row missing: {rec_id}")
+                    live_nav = _row_to_nav(row, source="sqlite_atomic_downstream")
+                    live_dump = live_nav.model_dump(mode="python")
+
+                    # Verify immutable BASE_FIELDS unchanged inside tx
+                    expected_base = patch_spec.get("base_fields") or {}
+                    for bf in BASE_FIELDS:
+                        if bf not in expected_base:
+                            continue
+                        exp_state = FieldState.from_envelope(expected_base[bf])
+                        raw_col = row[bf]
+                        live_state = (
+                            FieldState.null()
+                            if raw_col in (None, "")
+                            else FieldState.valued(live_dump.get(bf))
+                        )
+                        if live_state != exp_state:
+                            raise RuntimeError(
+                                f"downstream base field {bf} drifted before atomic patch on {rec_id}"
+                            )
+
+                    # Verify live MAINTENANCE_FIELDS match original_maintenance_fields (exact CAS)
+                    expected_orig = patch_spec.get("original_maintenance_fields") or {}
+                    for mf in MAINTENANCE_FIELDS:
+                        if mf not in expected_orig:
+                            continue
+                        exp_state = FieldState.from_envelope(expected_orig[mf])
+                        if mf == "details":
+                            live_state = (
+                                FieldState.null()
+                                if row["details_json"] in (None, "")
+                                else FieldState.valued(live_nav.details)
+                            )
+                        else:
+                            live_state = (
+                                FieldState.null()
+                                if row[mf] in (None, "")
+                                else FieldState.valued(live_dump.get(mf))
+                            )
+                        if live_state != exp_state:
+                            raise RuntimeError(
+                                f"downstream maintenance field {mf} drifted before atomic patch on {rec_id}"
+                            )
+
+                    target_states = patch_spec.get("target_fields") or {}
+                    if not target_states:
+                        continue
+                    patch_fields: Dict[str, Any] = {}
+                    for field_name, envelope in target_states.items():
+                        fs = FieldState.from_envelope(envelope)
+                        patch_fields[field_name] = fs.value if fs.state == "value" else None
+                    if "details" in patch_fields:
+                        existing_details = dict(live_nav.details or {}) if row["details_json"] not in (None, "") else {}
+                        validate_protected_evidence_preservation(
+                            existing_details,
+                            patch_fields["details"],
+                            require_known_baseline=True,
+                        )
+                    self._nav_history_repo._patch_nav_fields_in_tx(
+                        conn,
+                        rec_id,
+                        patch_fields,
+                        allowed_fields=NAV_MAINTENANCE_PATCH_FIELDS,
+                    )
+                    patched_downstream.append(rec_id)
+
+                write_seq = bump_write_seq(conn)
+
+            nav_record.record_id = nav_record_id
+            nav_record.details = dict(complete_details)
+            return {
+                "nav_record_id": nav_record_id,
+                "existing_nav": was_existing,
+                "patched_downstream_record_ids": patched_downstream,
+                "snapshot_result": {
+                    **snapshot_result,
+                    "verified": True,
+                    "plan_digest": plan.plan_digest,
+                    "target_digest": plan.target_digest,
+                    "row_digest": plan.row_digest,
+                    "row_count": len(readback_snapshots),
+                },
+                "write_seq": write_seq,
+            }
+
     # ========== Transactions archive delegation ==========
 
     def get_transaction(self, record_id: str) -> Optional[ArchivedTransaction]:

@@ -231,6 +231,27 @@ def _render_account_mutation_table(envelope: Mapping[str, Any]) -> str:
         pairs.append(("affected_groups", [g["group_id"] for g in data["affected_groups"]]))
     if data.get("blockers"):
         pairs.append(("blockers", data["blockers"]))
+    schedule = data.get("schedule")
+    if isinstance(schedule, Mapping):
+        sched_action = schedule.get("action")
+        if sched_action:
+            pairs.append(("schedule_action", sched_action))
+        inner_sched = schedule.get("schedule") if isinstance(schedule.get("schedule"), Mapping) else {}
+        if inner_sched.get("host"):
+            pairs.append(("schedule_host", inner_sched["host"]))
+        if inner_sched.get("timezone"):
+            pairs.append(("schedule_timezone", inner_sched["timezone"]))
+        if inner_sched.get("next_run_at_bj"):
+            pairs.append(("next_run_at_bj", inner_sched["next_run_at_bj"]))
+        sched_err = schedule.get("error") or inner_sched.get("last_error")
+        if sched_err:
+            pairs.append(("schedule_error", sched_err))
+        if schedule.get("scope_warning"):
+            pairs.append(("schedule_warning", schedule["scope_warning"]))
+        if schedule.get("scope_guidance"):
+            pairs.append(("scope_guidance", schedule["scope_guidance"]))
+        if schedule.get("manual_enable_hint"):
+            pairs.append(("manual_enable_hint", schedule["manual_enable_hint"]))
     return render_key_values(pairs)
 
 
@@ -364,19 +385,23 @@ def _cmd_account_create(args: argparse.Namespace, service: Any) -> CommandResult
         notes=notes,
         actor=CLI_ACTOR,
         reason=args.reason,
+        include_schedule_receipt=True,
     )
     created = _shape_account(res["account"], storage_backend=backend, futu_profiles=futu_profiles)
+    result_data = {
+        "action": "create",
+        "mode": "applied",
+        "dry_run": False,
+        "applied": True,
+        "account_id": slug,
+        "before": None,
+        "after": created,
+        "blockers": [],
+    }
+    if res.get("schedule") is not None:
+        result_data["schedule"] = res["schedule"]
     return CommandResult(
-        data={
-            "action": "create",
-            "mode": "applied",
-            "dry_run": False,
-            "applied": True,
-            "account_id": slug,
-            "before": None,
-            "after": created,
-            "blockers": [],
-        },
+        data=result_data,
         meta={"command": "mino account create", "dry_run": False},
         table_renderer=_render_account_mutation_table,
     )

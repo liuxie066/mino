@@ -199,7 +199,11 @@ def test_escape_filter_value_handles_quotes():
 
 
 def test_nav_maintenance_repository_allows_only_derived_field_states():
-    repo = NavHistoryRepository(Mock())
+    storage = Mock()
+    storage.client.list_records.return_value = [
+        {"record_id": "nav-1", "fields": {"details": '{"evidence_version": "legacy"}'}}
+    ]
+    repo = NavHistoryRepository(storage)
     repo._patch_nav_fields = Mock(return_value={"record_id": "nav-1"})
 
     with pytest.raises(ValueError, match="non-derived"):

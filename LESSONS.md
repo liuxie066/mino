@@ -117,6 +117,34 @@
   [观测回归](tests/test_holding_change_monitor.py)、
   [精度与 canonical payload 回归](tests/test_holding_change_monitor_boundaries.py)。
 
+### SQLite 纯手工账户不得默认触发 OpenD 日历连接且测试门禁须硬阻断
+
+- **触发条件**：在无 `futu.profiles` 且未显式配置 `nav.calendar_source` 的 SQLite
+  部署或隔离测试中调用 `PortfolioService.daily_nav_job` / `nav_gap_recovery_service`。
+- **错误原因**：`daily_nav_job` 曾无条件调用 `BusinessCalendarService.from_config()`，
+  进而经 `OpenQuoteContext` 尝试连接本机 `127.0.0.1:11111`；业务层捕获连接异常并转成
+  失败结果时，测试表面仍可能通过，但宿主/隔离 HOME 会留下真实 `ConnectFail` 日志。
+- **下次检查方式**：无 `futu.profiles` 的 SQLite 默认路径使用静态官方交易日历；
+  测试框架通过 `tests/_opend_socket_guard.py`、`tests/_sitecustomize/sitecustomize.py`
+  与 `tests/conftest.py` 在主进程和子进程双层阻断 `socket.connect`/`connect_ex`/`create_connection`
+  访问 `11111` 端口与任意非回环外网，即使异常被捕获也会在测试结束独立断言零尝试。
+  运行 `python3 -m pytest tests/test_opend_socket_guard.py tests/test_nav_coverage_audit_and_ledger.py -q`。
+- **证据**：[服务日历路由](src/service/application.py)、
+  [测试级 Socket 守卫](tests/_opend_socket_guard.py)、
+  [守卫回归](tests/test_opend_socket_guard.py)、
+  [无飞书账本与零连接回归](tests/test_nav_coverage_audit_and_ledger.py)。
+
+### 历史净值恢复与 Web 只读契约须对齐跨层字段和派生快照兼容性
+
+- **触发条件**：改动历史净值补算的下游重算路径、Loopback HTTP 路由参数注解、或
+  Web 概览/历史抽屉 DOM 结构与摘要键名时。
+- **错误原因**：（1）`src/service/http.py` 在 `from __future__ import annotations` 下误用未导入的 `Dict[str, Any]`，触发 FastAPI 运行期 `ForwardRef` 校验失败；（2）`WebRepository` 返回 `show_alert`/`status` 而前端初次渲染误读 `has_anomaly`/`overall_status` 且漏接 `switchAccount` 路径；（3）将 `#history-gap-banner` 顶层改为 `<div>` 破坏了既有排版审计对 `#history-gap-banner > span` `text-wrap: balance` 的断言；（4）多日恢复须先落 write-ahead intent 并对目标及各下游窗口复核现金流与 FX 确认指纹，防止仅存意图被误认为已提交或静默吞掉现金流变化。
+- **下次检查方式**：新增内部 HTTP 路由必须有真实 `TestClient` 往返测试，新增前端状态必须经真实无头 Chrome 覆盖首次加载、抽屉跳转、切账和既有 `test_typography_and_spacing_audit_chrome`；多日恢复回归覆盖写前中断、非原子崩溃、现金流/FX 指纹漂移。运行 `python3 -m pytest tests/test_nav_gap_recovery_engine.py tests/test_nav_coverage_web_e2e.py tests/test_web_workspace_ui.py::test_typography_and_spacing_audit_chrome -q`。
+- **证据**：[恢复引擎](src/app/nav_gap_recovery_service.py)、
+  [恢复回归](tests/test_nav_gap_recovery_engine.py)、
+  [Web 端到端回归](tests/test_nav_coverage_web_e2e.py)、
+  [前端实现](src/web/static/site.js)。
+
 ## 交付运维
 
 ### 完成声明不能强于验证证据
@@ -139,3 +167,45 @@
   默认安装路径和校验失败分支；完整源码安装须显式选择，不能作为下载失败的回退。
 - **证据**：v0.2.13 发布归档排查、
   [归档白名单](.gitattributes)、[归档与离线安装回归](tests/test_release_package.py)。
+
+### 审计/维护只读查询不得静默吞错或依赖不存在的连接/字段名
+
+- **触发条件**：新增 SQLite 审计查询、维护预览或只读接口，直接引用存储连接方法或表列，并包一层宽泛 `except Exception` 返回空值。
+- **错误原因**：`#197` 初稿中 `extract_latest_non_futu_mutation_utc` 与 `patch_nav_maintenance_fields(dry_run=True)` 调用了不存在的 `readonly_connection`（实际为 `read_connection`）及 `holding_audit_log` 中不存在的 `broker` 列，宽泛异常吞错导致周一删仓仍被放行用实时持仓代填上周五；飞书维护补丁读失败返 `None` 也弱化了基线保护。
+- **下次检查方式**：新增存储查询必须对照 `src/storage/sqlite/connection.py` 与 `src/storage/sqlite/schema.py` 核实真实接口与列名，失败路径走 fail-closed（抛出明确错误阻断正式写入），并用真实 SQLite 增改删与故障注入回归测试（如 [test_nav_remediation_counterexamples.py](tests/test_nav_remediation_counterexamples.py)）验证。
+- **证据**：`#197` 独立深审 [code-review-20261229-184300.md](docs/reviews/code-review-20261229-184300.md) 发现 02、14 及其反例回归测试。
+
+### 非官方单源豁免与顶层包装合并会架空历史报价双源共识
+
+- **触发条件**：接入历史不复权收盘价来源、期权收盘价或 Agent 联网补证原始行绑定，涉及“复用已有源”或“通用 JSON/CSV 解析”时。
+- **错误原因**：`#197` 初稿在 `HistoricalQuoteResolver` 对非官方 `futu_opend` 开了单源成功豁免、未校验返回 `code`/币种/未复权，期权收盘未检查 `opend_provider.enabled`；同时 `quote_evidence.py` 把文档顶层标量合并进列表行且未对来源 host 与原始行独立去重，同一行改写顶层包装即可冒充两个独立上游。
+- **下次检查方式**：所有非交易所官方原始收盘（含复用 OpenD 与期权）必须经同一 `evaluate_quote_consensus` 裁定双独立上游一致；原始行绑定禁止合并顶层包装标量、强制校验格式/URL/目标市场并按来源 host 去重；用单源、错码、币种不明、同数据换包装、禁用 OpenD 期权反例测试验证。
+- **证据**：`#197` 独立深审发现 05、16 与 [test_nav_exchange_calendar_and_quote_evidence.py](tests/test_nav_exchange_calendar_and_quote_evidence.py)。
+
+### 应用工厂、只读探查与布尔确认必须经真实入口端到端核验
+
+- **触发条件**：在服务工厂装配调度/建账钩子、新增只读状态 API 或解析 JSON/YAML 写入确认与授权开关时。
+- **错误原因**：`#197` 初稿仅用直注 Mock 测 `ScheduleManager`，漏测 `PortfolioService.schedule_manager()` 未接 macOS/Linux 渲染器及 Lynx 建账绕过钩子；`GET /api/v1/schedule/status` 复用可写 `OperationStateStore` 在空目录建库；`bool(payload.get("confirm"))` 把字符串 `"false"` 当真值放行写入。
+- **下次检查方式**：工厂与所有真实入口（CLI、FastAPI、Lynx）必须用隔离目录和假命令执行器端到端测试；只读 GET 校验空目录/旧库字节零变更；所有写入确认和配置开关只接受严格布尔值并共享同一有效策略投影。
+- **证据**：`#197` 独立深审发现 01、09、13、19、20 与 [test_nav_remediation_counterexamples.py](tests/test_nav_remediation_counterexamples.py)。
+
+### 禁止用宽泛捕获或宽松替身掩盖真实接口签名、主键列与多缺口边界
+
+- **触发条件**：编写跨层调用（如 `PortfolioReadService.build_snapshot`、`FeishuClient.list_records`、SQLite `nav_schedule_state` 只读查询）或为隔离测试编写本地桩对象时。
+- **错误原因**：`#197` 二轮独立深审检出多处“真实签名错配被宽松桩/宽泛异常掩盖”问题：（1）`DailyNavJobService` 对 `build_snapshot` 捕获 `TypeError` 并回退为不传 `valuation_fx`/`holdings_provenance`，导致富途采证汇率与来源从未真正传入估值快照；（2）`NavHistoryRepository._read_existing_details_for_record` 误传 `(self.app_token, self.table_id)` 且将非 list 返回降级放行，而 `FeishuClient.list_records` 真实签名以表名 `'nav_history'` 为首参；（3）`_ReadOnlyNavScheduleStateReader` 查 `WHERE id = 1` 而建表主键为 `singleton_id = 1`，`SyncStatusService` 引用不存在属性 `self.operation_state_db_path`，均被外层 `except` 静默吞成 `None`；（4）多缺口（D1、D2 均缺，D3 已存在）恢复 D1 时未检测 D1 与 D3 间仍有未补交易日 D2，提前改写 D3。
+- **下次检查方式**：禁止对真实内部协作者吞掉 `TypeError`/`sqlite3.OperationalError`/`AttributeError`；外部边界替身必须严格对齐真实方法签名与载荷结构（如 `FutuBalanceSyncService` 的 `cash_write.fx.rates` 与 `FeishuClient.list_records('nav_history', ...)`）；跨进程只读查询须用真实建表后库端到端读取验证，运行 [test_nav_remediation_round2_counterexamples.py](tests/test_nav_remediation_round2_counterexamples.py)。
+- **证据**：`#197` 二轮独立深审 [code-review-20261229-201109.md](docs/reviews/code-review-20261229-201109.md) 发现 03、05、06、11、13 与 [test_nav_remediation_round2_counterexamples.py](tests/test_nav_remediation_round2_counterexamples.py)。
+
+### 整段边界、按资产/品种/真实出处校验与同口径摘要比对
+
+- **触发条件**：实现多日链式回算、局部余额更新、多品种报价共识、跨生产者/消费者摘要比对或调度单元路径/时间规则解析时。
+- **错误原因**：`#197` 三轮独立深审检出多类“只检查首尾或外层弱匹配”的边界漏洞：（1）下游重算仅看首个下游日相邻缺口，遇到 `D1(缺)→D2(有)→D3(缺)→D4(有)` 时跨过未补的 D3 改写 D4；（2）按券商全量清空余额资产导致只覆盖单币种的 `dated_balance_snapshots` 误清同券商货基/美元现金；（3）场外基金与同号 A 股未在共识与检索层强绑定品种与交易所，且未注册转抄域名仅凭正文自报 `origin_vendor` 即可凑两票；（4）预检归档存 `valuation` 归一化摘要，恢复端却用 6 字段业务投影比对导致真实归档永远报冲突；（5）调度探针用字符串包含核对路径（`/data` 误匹配 `/data-old`），Web 过期时间缺失真实规则时退回默认周一至周六 08:10，预览外部时钟未与真实收盘外发时钟隔离。
+- **下次检查方式**：链式重算必须沿整段逐相邻日识别缺口与非正式断点；局部余额证明精确到 `(broker, asset_id, asset_type, currency)` 且禁止清空未证明项；品种、交易所与已验证 HTTPS 发布域名及行内出处同时校验；跨层摘要校验必须复用同一投影函数，并在真实生产者产出上端到端互验；调度路径按精确键值/token 核对、触发规则无法核验时显式标未知；运行 [test_nav_remediation_round3_counterexamples.py](tests/test_nav_remediation_round3_counterexamples.py)。
+- **证据**：`#197` 三轮独立深审 [code-review-20261229-221044.md](docs/reviews/code-review-20261229-221044.md) 发现 01–09 与 [test_nav_remediation_round3_counterexamples.py](tests/test_nav_remediation_round3_counterexamples.py)。
+
+### 同码异种证券键隔离、单源字段提取与真实安装模板验证
+
+- **触发条件**：按资产代码映射历史价格、编写字段校验与取值逻辑、或为部署探针编写测试夹具时。
+- **错误原因**：`#197` 四轮独立复审检出四类隐蔽边界缺陷：（1）同账户同码 A 股（`000001`）与场外基金（`000001`）均写入 `prices["000001"]`，基金后写静默覆盖股票收盘价；（2）`normalize_quote_symbol` 剥离无点前缀 `SH000001`，但交易所提取只认带点 `SH.`，导致跨所行漏过；（3）`has_fund_nav_field` 包含 `fund_nav`，取值链路却遗漏 `fund_nav` 回退读到 `close`；（4）Linux 系统级探针仅在测试中用用户级单元布局验证，未用 `scripts/install_linux.py` 真实模板（`MINO_DEFAULT_DATA_DIR` + `EnvironmentFile`）实测，导致真实受管服务误报 `registered_broken`；异时多条 plist 与非零秒 `OnCalendar` 未置 `rule_verified=False`，且新增 `unknown` 状态漏入健康账户调度告警判定。
+- **下次检查方式**：跨品种共享代码时以带品种前缀的类型化键贯穿取价与估值（并在估值端拒绝跨品种明文价格）；前缀提取与归一化、字段校验与取值必须共用同一定义；部署探针必须直接调用安装器真实渲染函数生成隔离夹具，区分明确不符（`registered_broken`）与不可核验（`unknown`），并保证调度异常状态清单在总览与历史抽屉同源；运行 [test_nav_remediation_round4_counterexamples.py](tests/test_nav_remediation_round4_counterexamples.py)。
+- **证据**：`#197` 四轮独立复审 [code-review-20261229-224732.md](docs/reviews/code-review-20261229-224732.md) 发现 01–06 与 [test_nav_remediation_round4_counterexamples.py](tests/test_nav_remediation_round4_counterexamples.py)。

@@ -910,7 +910,12 @@ def test_dual_account_sync_with_negative_pending_starts_and_completes_batch_nav(
             return date(2026, 12, 25)
 
         def explain(self, target_date):
-            return {"date": target_date.isoformat(), "business_day": True, "open_markets": ["CN", "HK"]}
+            return {
+                "date": target_date.isoformat(),
+                "business_day": True,
+                "open_markets": ["CN", "HK"],
+                "markets": {"CN": True, "HK": True, "US": False},
+            }
 
     from src.app.holdings_nav_preflight_service import ValidatedHoldingsSnapshot
     from src.app.holdings_reconciliation_service import HoldingsReconciliationEvaluation
@@ -957,6 +962,7 @@ def test_dual_account_sync_with_negative_pending_starts_and_completes_batch_nav(
         accounts=["acct_neg", "acct_pos"],
         dry_run=False,
         confirm=True,
+        now_utc=capture_utc,
     )
     assert job_result["success"] is True, [
         (i.get("account"), i.get("status"), i.get("stage"), i.get("error"))
@@ -1124,7 +1130,8 @@ exit 0
         "admin job daily-job --accounts acct_neg,acct_pos --write --confirm --json --no-service",
     ]
 
-    # Scenario 2: acct_neg has REAL missing pending_asset -> acct_pos still syncs, NAV does NOT start!
+    # Scenario 2: acct_neg has REAL missing pending_asset -> acct_pos still syncs, daily-job continues
+    # with MINO_FAILED_FUTU_ACCOUNTS=acct_neg for per-account isolation, and script still exits 1!
     calls_log.unlink()
     env_bad = {
         **env_ok,
@@ -1135,9 +1142,10 @@ exit 0
     res_bad = subprocess.run([str(SCHEDULED_SCRIPT), "morning"], env=env_bad, capture_output=True, text=True, timeout=30)
     assert res_bad.returncode == 1
     assert "Futu pending_asset is missing" in res_bad.stderr
-    assert "NAV job was not started" in res_bad.stderr
+    assert "Futu holdings sync failed for account acct_neg; continuing isolated NAV accounts" in res_bad.stderr
     calls_bad = calls_log.read_text(encoding="utf-8").splitlines()
     assert calls_bad == [
         "admin audit futu sync --account acct_neg --write --confirm --json --no-service",
         "admin audit futu sync --account acct_pos --write --confirm --json --no-service",
+        "admin job daily-job --accounts acct_neg,acct_pos --write --confirm --json --no-service",
     ]

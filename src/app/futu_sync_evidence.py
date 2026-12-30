@@ -5,7 +5,7 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from src import config
 from src.domain.holding_values import canonical_holding_number
@@ -147,6 +147,7 @@ class FutuSyncEvidenceStore:
         holdings,
         *,
         calendar: Any = None,
+        now_utc: Optional[datetime] = None,
     ) -> dict[str, Any]:
         from .business_calendar_service import BusinessCalendarService
 
@@ -165,7 +166,14 @@ class FutuSyncEvidenceStore:
         if cash_started.tzinfo is None:
             raise ValueError("Futu cash read timestamp is not timezone-aware")
         local_start = cash_started.astimezone(TZ_SHANGHAI)
-        current_date = bj_today()
+        if now_utc is not None:
+            eff_now = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=TZ_SHANGHAI)
+            local_now = eff_now.astimezone(TZ_SHANGHAI)
+            current_date = local_now.date()
+            if not (time(8, 10) <= local_now.time() < time(9)):
+                raise ValueError("Futu capture is outside the early NAV window; use archived valuation evidence")
+        else:
+            current_date = bj_today()
         if (
             local.date() != current_date
             or local_start.date() != current_date

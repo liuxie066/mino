@@ -424,7 +424,10 @@ class AccountNavRecorderService:
                 artifact = loaded_evidence["artifact"]
                 validated = holdings_preflight_result["validated_snapshot"]
                 historical_receipt_replay = artifact.get("preparation") in {
-                    "historical_receipt_recovery", "futu_scheduled_capture",
+                    "historical_receipt_recovery",
+                    "futu_scheduled_capture",
+                    "historical_gap_recovery",
+                    "daily_pending_prior_gap",
                 }
                 if (
                     validated.normalized_holdings_digest
@@ -509,14 +512,17 @@ class AccountNavRecorderService:
                 **dataset_kwargs,
             )
             if loaded_evidence is not None:
+                from src.app.nav_valuation_evidence_service import (
+                    verify_replay_cash_flow_evidence_freshness,
+                )
+
                 artifact = loaded_evidence["artifact"]
-                if (
-                    cash_flow_dataset.financial_fingerprint
-                    != artifact.get("cash_flow_financial_fingerprint")
-                ):
-                    raise ValueError(
-                        "NAV valuation replay cash-flow fingerprint mismatch"
-                    )
+                fresh_ok, _fresh_code, fresh_err = verify_replay_cash_flow_evidence_freshness(
+                    artifact,
+                    cash_flow_dataset,
+                )
+                if not fresh_ok:
+                    raise ValueError(fresh_err or "NAV valuation replay cash-flow fingerprint mismatch")
             resolved_context = nav_write_context or NavWriteContext(
                 status="manual",
                 writer="nav-record",
@@ -528,6 +534,7 @@ class AccountNavRecorderService:
                 artifact = loaded_evidence["artifact"]
                 replay_provenance = {
                     "mode": "valuation_evidence_replay",
+                    "preparation": artifact.get("preparation"),
                     "valuation_ref": str(valuation_ref),
                     "source_run_id": artifact["source_run_id"],
                     "valuation_digest": artifact["valuation_digest"],
@@ -538,6 +545,22 @@ class AccountNavRecorderService:
                         cash_flow_dataset.effect_store_revision
                     ),
                 }
+                if artifact.get("preparation") in {
+                    "historical_gap_recovery",
+                    "daily_pending_prior_gap",
+                }:
+                    replay_provenance.update(
+                        {
+                            "historical_holdings_digest": artifact[
+                                "holdings_digest"
+                            ],
+                            "fresh_holdings_digest": (
+                                holdings_preflight_result[
+                                    "validated_snapshot"
+                                ].normalized_holdings_digest
+                            ),
+                        }
+                    )
                 if artifact.get("preparation") == "historical_receipt_recovery":
                     replay_provenance.update(
                         {

@@ -107,6 +107,7 @@ class NavValuationEvidenceStore:
         captured_at: Optional[str] = None,
         source_receipt_key: Optional[str] = None,
         target_period_evidence: Optional[Mapping[str, Any]] = None,
+        cash_flow_fx_confirmation_fingerprint: Optional[str] = None,
     ) -> dict[str, Any]:
         account = str(account or "").strip()
         nav_date_text = _date_text(nav_date)
@@ -176,6 +177,11 @@ class NavValuationEvidenceStore:
         }
         if not body["preparation"]:
             raise ValueError("NAV valuation evidence preparation is required")
+        if cash_flow_fx_confirmation_fingerprint is not None:
+            fx_fp = str(cash_flow_fx_confirmation_fingerprint or "").strip()
+            if not _DIGEST_RE.fullmatch(fx_fp):
+                raise ValueError("NAV valuation evidence FX confirmation fingerprint is invalid")
+            body["cash_flow_fx_confirmation_fingerprint"] = fx_fp
         if source_receipt_key is not None:
             body["source_receipt_key"] = source_receipt_key
         if target_period_evidence is not None:
@@ -294,6 +300,8 @@ class NavValuationEvidenceStore:
             "futu_scheduled_capture",
             "historical_recovery",
             "historical_receipt_recovery",
+            "historical_gap_recovery",
+            "daily_pending_prior_gap",
         }:
             raise ValueError("NAV valuation evidence preparation is invalid")
         source_receipt_key = str(artifact.get("source_receipt_key") or "").strip()
@@ -357,6 +365,37 @@ class NavValuationEvidenceStore:
         return normalized
 
 
+def verify_replay_cash_flow_evidence_freshness(
+    artifact: Mapping[str, Any],
+    cash_flow_dataset: Any,
+) -> tuple[bool, Optional[str], Optional[str]]:
+    """Shared freshness check verifying BOTH financial and FX confirmation fingerprints.
+
+    Returns ``(ok, error_code, error_message)``.
+    """
+    expected_fin = artifact.get("cash_flow_financial_fingerprint")
+    if cash_flow_dataset.financial_fingerprint != expected_fin:
+        return (
+            False,
+            "archived_evidence_cash_flow_drifted",
+            "NAV valuation replay cash-flow fingerprint mismatch",
+        )
+    expected_fx = artifact.get("cash_flow_fx_confirmation_fingerprint")
+    if expected_fx is None:
+        tpe = artifact.get("target_period_evidence")
+        if isinstance(tpe, Mapping):
+            expected_fx = tpe.get("fx_confirmation_fingerprint")
+    if expected_fx is not None:
+        actual_fx = getattr(cash_flow_dataset, "fx_confirmation_fingerprint", None)
+        if actual_fx != expected_fx:
+            return (
+                False,
+                "archived_evidence_fx_confirmation_drifted",
+                "NAV valuation replay cash-flow FX confirmation fingerprint mismatch",
+            )
+    return True, None, None
+
+
 def _rows(payload: Any) -> list[dict[str, Any]]:
     if hasattr(payload, "to_dict"):
         return [dict(row) for row in payload.to_dict(orient="records")]
@@ -401,16 +440,24 @@ def _fetch_opend_daily_closes(
                 row
                 for row in _rows(data)
                 if str(row.get("time_key") or "")[:10] == nav_date.isoformat()
-                and (not require_exact_code or str(row.get("code") or "") == symbol)
+                and (
+                    (str(row.get("code") or "") == symbol)
+                    if require_exact_code
+                    else (not str(row.get("code") or "").strip() or str(row.get("code") or "") == symbol)
+                )
             ]
             if len(matches) != 1:
                 raise ValueError(
                     f"OpenD returned no unique exact-date close for {symbol}"
                 )
-            result[symbol] = {
+            entry: dict[str, Any] = {
                 "fact_date": nav_date.isoformat(),
                 "price": matches[0].get("close"),
             }
+            if require_exact_code:
+                entry["code"] = str(matches[0].get("code") or "")
+                entry["adjustment_basis"] = "unadjusted"
+            result[symbol] = entry
     finally:
         ctx.close()
     return result
@@ -581,13 +628,13 @@ def _fetch_eastmoney_fund_nav(code: str, nav_date: date) -> dict[str, Any]:
     eligible = [
         row
         for row in rows
-        if str(row.get("FSRQ") or "") <= nav_date.isoformat()
+        if str(row.get("FSRQ") or "").strip()[:10] == nav_date.isoformat()
         and str(row.get("DWJZ") or "").strip()
     ]
     if not eligible:
-        raise ValueError(f"Eastmoney has no fund NAV on or before {nav_date}: {code}")
-    row = max(eligible, key=lambda item: str(item.get("FSRQ")))
-    return {"fact_date": str(row["FSRQ"]), "price": row["DWJZ"]}
+        raise ValueError(f"Eastmoney has no exact fund NAV on {nav_date}: {code}")
+    row = eligible[0]
+    return {"fact_date": str(row["FSRQ"])[:10], "price": row["DWJZ"]}
 
 
 def _opend_symbol(holding: Any) -> tuple[str, str]:

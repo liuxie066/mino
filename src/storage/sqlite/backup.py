@@ -21,6 +21,7 @@ from src import config
 from src.app.futu_mmf_shared import mmf_shared_configured
 from src.app.futu_sync_evidence import futu_holdings_digest_matches
 from src.app.nav_valuation_evidence_service import NavValuationEvidenceStore
+from src.app.historical_holdings_evidence_store import HistoricalHoldingsEvidenceStore
 from src.process_lock import host_quiesce_exclusive, validate_quiesce_timeout
 from src.service.auth import BackupQuiesceCoordinator
 from src.service.bind import is_loopback_host
@@ -97,6 +98,7 @@ COLD_START_FORBIDDEN_ARTIFACTS = (
     "compensation_tasks.jsonl",
     "futu_sync_receipts",
     "nav_valuation_evidence",
+    "historical_holdings_evidence",
     "holdings_snapshot",
     "nav_repair",
     "quality",
@@ -383,12 +385,13 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
     try:
         _verify_sqlite_pragmas(op_conn, operation_label)
         try:
-            verify_operation_state_schema_readonly(op_conn, label=operation_label, allow_pre_listener=True)
+            op_meta = verify_operation_state_schema_readonly(op_conn, label=operation_label, allow_pre_listener=True)
         except Exception as exc:
             raise RecoveryVerificationError(
                 str(exc),
                 code="INTEGRITY_CHECK_FAILED",
             ) from exc
+        operation_schema_legacy_pre_nav_coverage = "nav_coverage_schema_version" not in op_meta
         receipt_valuation_refs = _extract_nav_receipt_valuation_refs(op_conn)
     except RecoveryVerificationError:
         raise
@@ -632,6 +635,32 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
 
         ev_store = NavValuationEvidenceStore(root=nav_ev_dir)
         nav_evidence_referenced_count = 0
+
+        # 5b. Verify historical_holdings_evidence immutable artifacts
+        hist_holdings_ev_count = 0
+        hist_holdings_dir = bundle_dir / "historical_holdings_evidence"
+        if hist_holdings_dir.is_dir():
+            for ev_file in sorted(hist_holdings_dir.rglob("*.json")):
+                rel_parts = ev_file.relative_to(hist_holdings_dir).parts
+                if len(rel_parts) != 2:
+                    raise RecoveryVerificationError(
+                        f"unexpected historical_holdings_evidence layout: {ev_file}",
+                        code="INTEGRITY_CHECK_FAILED",
+                    )
+                ev_account, ev_name = rel_parts
+                ev_digest = ev_name[:-5]
+                try:
+                    HistoricalHoldingsEvidenceStore.validate_file(
+                        ev_file,
+                        expected_account=ev_account,
+                        expected_digest=ev_digest,
+                    )
+                except Exception as exc:
+                    raise RecoveryVerificationError(
+                        f"corrupt historical_holdings_evidence {ev_file.relative_to(bundle_dir)}: {exc}",
+                        code="INTEGRITY_CHECK_FAILED",
+                    ) from exc
+                hist_holdings_ev_count += 1
         nav_rows = portfolio_conn.execute(
             "SELECT record_id, account, date, details_json FROM nav_history "
             "WHERE details_json IS NOT NULL ORDER BY account ASC, date ASC"
@@ -741,6 +770,8 @@ def _verify_recovery_bundle_contents(bundle_dir: Path) -> dict[str, Any]:
             "futu_receipts_checked": futu_receipts_checked,
             "nav_valuation_evidence_count": nav_evidence_count,
             "nav_valuation_evidence_referenced_count": nav_evidence_referenced_count,
+            "historical_holdings_evidence_count": hist_holdings_ev_count,
+            "operation_schema_legacy_pre_nav_coverage": operation_schema_legacy_pre_nav_coverage,
             "nav_receipt_valuation_evidence_referenced_count": nav_receipt_evidence_referenced_count,
             "compensation_jsonl_lines": comp_lines,
         }
@@ -1303,7 +1334,7 @@ def backup_consistent_recovery(
 
                 # Copy local evidence artifacts present in data_dir.
                 _assert_online_lease()
-                for subdir_name in ("futu_sync_receipts", "nav_valuation_evidence"):
+                for subdir_name in ("futu_sync_receipts", "nav_valuation_evidence", "historical_holdings_evidence"):
                     src_sub = resolved_data_dir / subdir_name
                     if src_sub.is_dir():
                         _assert_online_lease()
@@ -1636,6 +1667,21 @@ def _validate_manifest_and_files(
         if manifest_ver.get(key) != verification[key]:
             raise RecoveryVerificationError(
                 f"manifest verification.{key} disagrees with actual bundle contents",
+                code="MANIFEST_TAMPERED",
+            )
+    # Finding 11: Legacy pre-#197 bundles lack historical_holdings_evidence_count in manifest.
+    # Permit omitted key ONLY when the bundle is a verified legacy pre-nav-coverage bundle with 0 evidence files.
+    if "historical_holdings_evidence_count" in manifest_ver:
+        if manifest_ver.get("historical_holdings_evidence_count") != verification["historical_holdings_evidence_count"]:
+            raise RecoveryVerificationError(
+                "manifest verification.historical_holdings_evidence_count disagrees with actual bundle contents",
+                code="MANIFEST_TAMPERED",
+            )
+    else:
+        is_legacy_op = bool(verification.get("operation_schema_legacy_pre_nav_coverage", False))
+        if not (is_legacy_op and verification["historical_holdings_evidence_count"] == 0):
+            raise RecoveryVerificationError(
+                "manifest verification.historical_holdings_evidence_count missing from non-legacy bundle",
                 code="MANIFEST_TAMPERED",
             )
     manifest_port = manifest_ver.get("portfolio")
