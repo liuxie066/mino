@@ -44,6 +44,7 @@
 /docs/runbook-onepage.md -export-ignore
 /docs/schema.md -export-ignore
 /docs/service.md -export-ignore
+/docs/skill-operations.md -export-ignore
 /docs/valuation.md -export-ignore
 /docs/quality-monitoring -export-ignore
 /docs/quality-monitoring/README.md -export-ignore

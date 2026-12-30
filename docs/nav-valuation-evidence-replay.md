@@ -51,7 +51,7 @@ expected digest。不会修改或回滚当前 Holdings。
   --json
 ```
 
-Preview 必须返回 `status=preview`，且不会写 artifact。核对：
+Preview 必须返回顶层 `status=ok` 且 `data.status=preview`（不写 artifact），并产出 `data.artifact_digest`。核对：
 
 - Holdings 来源为 `current_preflight` 或 `nav_receipt_outbox`；后一种必须显示
   精确的 `source_receipt_key`，且 historical digest 与失败回执一致；
@@ -64,19 +64,20 @@ Preview 必须返回 `status=preview`，且不会写 artifact。核对：
 核对后，原样重跑并增加 preview 返回的 digest：
 
 ```bash
-./pm nav evidence prepare-historical \
+./mino admin job nav-evidence \
   ...与 preview 完全相同的参数... \
   --write --confirm \
   --expected-digest '<PREVIEW_ARTIFACT_DIGEST>' \
   --json
 ```
 
-成功会返回 `status=written` 和 `valuation_ref`。随后使用上一节的 `daily-job
+成功会返回顶层 `status=ok`、`data.status=written` 和 `data.valuation_ref`。随后使用上一节的 `daily-job
 --valuation-ref` 命令先 dry-run，再在核对输出后执行 `--write --confirm`。
 
 `historical_receipt_recovery` replay 仍要求当前 Holdings preflight 成功，但允许
 当前 digest 与历史 digest 不同；NAV 和目标日期 Holdings snapshot 使用 artifact
 中的历史事实，fresh digest 和 source receipt key 会写入 finality provenance。
 
-任一日期、digest、provider fact、FX、Holdings 或 cash-flow 变化都会 fail closed；
+任一日期、历史/预期 digest、provider fact、FX、当前 Holdings preflight 失败或
+cash-flow fingerprint/gate 不符都会 fail closed（普通重放要求当前 Holdings digest 一致，`historical_receipt_recovery` 仅允许在当前 preflight 通过且历史回执摘要精确匹配的前提下与当前 Holdings digest 不同）；
 不要修改 artifact 文件或改用当前价格规避失败。

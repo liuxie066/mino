@@ -47,6 +47,27 @@ def package(tmp_path_factory):
     return repository, archive, checksums
 
 
+def _assert_archive_markdown_links_reachable(runtime: Path, entry: Path) -> set[Path]:
+    """Recursively verify local markdown links starting from entry resolve inside runtime."""
+    runtime_root = runtime.resolve()
+    link_queue = [entry.resolve()]
+    visited_docs: set[Path] = set()
+    while link_queue:
+        doc_path = link_queue.pop(0)
+        if doc_path in visited_docs:
+            continue
+        visited_docs.add(doc_path)
+        for target in re.findall(r"\]\(([^)]+)\)", doc_path.read_text(encoding="utf-8")):
+            if target.startswith(("#", "http://", "https://", "mailto:")):
+                continue
+            resolved = (doc_path.parent / target.split("#", 1)[0]).resolve()
+            resolved.relative_to(runtime_root)
+            assert resolved.is_file(), f"{target} linked from {doc_path.relative_to(runtime_root)}"
+            if resolved.suffix.lower() == ".md" and resolved not in visited_docs:
+                link_queue.append(resolved)
+    return visited_docs
+
+
 def test_runtime_archive_excludes_development_and_unknown_root_files(package, tmp_path):
     _, archive, checksums = package
     version = (ROOT / "VERSION").read_text().strip()
@@ -77,6 +98,7 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
     assert {
         "mino",
         "SKILL.md",
+        "docs/skill-operations.md",
         "scripts/mino.py",
         "scripts/mino_scheduled_job.sh",
         "src/cli/main.py",
@@ -109,9 +131,10 @@ def test_runtime_archive_excludes_development_and_unknown_root_files(package, tm
     } <= paths
     runtime = tmp_path / f"mino-{version}"
     assert (runtime / "SKILL.md").read_bytes() == (ROOT / "SKILL.md").read_bytes()
+    assert (runtime / "docs/skill-operations.md").read_bytes() == (ROOT / "docs/skill-operations.md").read_bytes()
     assert "(SKILL.md)" in (runtime / "README.md").read_text()
-    for target in re.findall(r"\]\(([^)]+)\)", (runtime / "SKILL.md").read_text()):
-        assert (runtime / target.split("#", 1)[0]).is_file(), target
+    visited_docs = _assert_archive_markdown_links_reachable(runtime, runtime / "SKILL.md")
+    assert (runtime / "docs/deploy-macos.md").resolve() in visited_docs
     schema = runtime / "contracts/quality-monitoring/quality_status.v1.schema.json"
     jsonschema.Draft202012Validator.check_schema(json.loads(schema.read_text()))
     assert (runtime / "docs/schema.md").is_file()
@@ -374,3 +397,11 @@ def test_config_example_has_non_secret_sqlite_and_lynx_sections():
     assert "app_secret:" not in raw
     for forbidden_key in ("token", "secondary_token", "read_token", "read_secondary_token"):
         assert forbidden_key not in parsed["service"]["lynx_api"]
+
+
+def test_archive_markdown_link_checker_catches_missing_second_hop(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "SKILL.md").write_text("[ops](docs/hop1.md)\n", encoding="utf-8")
+    (tmp_path / "docs/hop1.md").write_text("[missing](hop2.md)\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match=r"hop2\.md"):
+        _assert_archive_markdown_links_reachable(tmp_path, tmp_path / "SKILL.md")

@@ -7,6 +7,7 @@ The historical Skill/Python API remains available only as a compatibility adapte
 
 - Quick start and product overview: `README.md`
 - Agent operation guide: [SKILL.md](../SKILL.md)
+- Agent install, operations, and legacy Python compatibility reference: [skill-operations.md](skill-operations.md)
 - Agent access design and boundaries: [agent-access.md](agent-access.md)
 - Codex development workflow and task reading guide: [AGENTS.md](../AGENTS.md)
 - Product scope, constraints, and open decisions: [product.md](product.md)
