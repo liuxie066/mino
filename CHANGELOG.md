@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.54 - 2026-12-30
+
+- Fix daily NAV schedule status on managed Linux installations with a root-only systemd environment file (#197).
+
 ## 0.2.53 - 2026-12-30
 
 - Guide daily NAV automation setup, detect missing days, recalculate gaps from historical evidence, and flag coverage issues on the overview page (#197).
