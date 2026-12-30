@@ -492,6 +492,17 @@ Repair duplicates before running the daily job.
 ./mino admin nav-recovery status --account demo --json
 ```
 
+In Linux system-unit deployments where `/etc/mino/mino.env` is `root:root 0600`,
+keep `0600` intact: querying through the running managed `mino-api.service`
+verifies `mino-nav-daily.service` co-sourcing read-only via `systemctl cat
+mino-nav-daily.service`, `systemctl cat mino-api.service`, and `systemctl show
+mino-api.service` (returning `enabled_healthy` only when all expected paths are
+supplied and the calling process is proven to be that active API instance with
+identical static normalized `EnvironmentFile` declarations including drop-ins,
+known installer `ExecStart`/env inheritance forms, matching app dir, and matching
+config/data), whereas external direct invocations (for example `--no-service`)
+cannot prove co-sourcing and conservatively return `unknown`.
+
 ### Manage single-task daily NAV schedule
 
 First account creation automatically enables the daily NAV single-task schedule

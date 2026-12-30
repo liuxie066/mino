@@ -373,7 +373,16 @@ feishu:
 `feishu.receipt.*` 同样不会自动映射；必须由操作者核对应用身份后显式填入
 canonical Agent/Listener 字段。
 已存在的目标 EnvironmentFile 始终原样保留；安装器只在文件不存在时
-生成不含 Feishu Secret 的默认文件。若已有目标 EnvironmentFile 中设置了
+生成不含 Feishu Secret 的默认文件（默认权限 `0600`，由 systemd 以 root 注入运行环境，
+无需也不得对运行用户放宽权限）。当非 root 的 `mino-api.service` 通过只读探针
+检查 `mino-nav-daily.timer` 归属并遇到 `EnvironmentFile` `PermissionError` 时，
+探针不提权、不读受保护内容，仅经只读 `systemctl cat mino-nav-daily.service`、
+`systemctl cat mino-api.service` 与 `systemctl show mino-api.service` 核对
+两单元含 drop-in 的静态归一化 `EnvironmentFile` 声明列表、已知安装器 `ExecStart`/环境继承形式、
+应用目录（支持 `current` 软链并拒断链）与内联配置/数据一致性，并在三项期望路径齐全前提下
+证明当前调用进程就是该活跃受管 API 实例且与期望配置/数据同源；
+若外部进程（如交互终端 `--no-service`）或异常单元无法证明同源则保守返回 `unknown`，
+明确 NAV 单元或内联配置冲突优先返回 `registered_broken`。若已有目标 EnvironmentFile 中设置了
 `MINO_CONFIG_FILE`，其解析后的路径必须与 `--config-file` 一致，否则安装器
 在计划与应用阶段均会在写盘前拒绝，防止校验与运行时实际加载的 YAML 发生分叉。
 Canonical 非秘密 env 值可参与角色映射校验；它们与 YAML 同时存在时必须一致。
