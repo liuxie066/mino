@@ -1,23 +1,49 @@
-"""One source-bound decision for the narrowly authorized Futu float exception.
+"""Stateless source-boundary 8dp quantization for Futu native-float average_cost.
 
-Raw snapshots are never replaced or rewritten. Missing activity evidence keeps
-strict source precision; this is not a readback tolerance.
+Raw snapshots are never mutated or replaced. Quantization applies once at the
+official `futu-openapi` source boundary before diffing; persistence, readback,
+reconciliation, and digest proofs remain strictly zero-tolerance exact.
 """
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import (
+    Context,
+    Decimal,
+    DivisionByZero,
+    InvalidOperation,
+    Overflow,
+    ROUND_HALF_UP,
+    localcontext,
+)
 import math
-from typing import Any
+from typing import Any, Collection
 
-from src.domain.holding_mutations import holding_state_digest
 from src.domain.holding_values import canonical_holding_number
-from src.domain.holdings import ProviderNumericFact
+from src.domain.holdings import ProviderValueState
+from src.storage.sqlite.connection import (
+    MAX_PRICE_OR_COST,
+    MAX_PRICE_OR_COST_SCALE,
+    decimal_scale,
+)
+
+
+FUTU_FLOAT_QUANTIZE_REASON = "futu_native_float_quantized_8dp"
+_COST_QUANT = Decimal("0.00000001")
+FUTU_DECIMAL_CONTEXT = Context(
+    prec=80,
+    rounding=ROUND_HALF_UP,
+    Emax=999999,
+    Emin=-999999,
+    traps=[InvalidOperation, DivisionByZero, Overflow],
+)
 
 
 class FutuPositionProofError(ValueError):
     def __init__(self, fields, differences=()):
         self.fields = frozenset(fields)
         self.differences = tuple(differences)
-        super().__init__(f'Futu final position exact readback mismatch: fields={sorted(fields)}')
+        super().__init__(
+            f"Futu final position exact readback mismatch: fields={sorted(fields)}"
+        )
 
 
 @dataclass(frozen=True)
@@ -35,75 +61,89 @@ class FutuPositionTarget:
 
 
 @dataclass(frozen=True)
-class AdoptedPosition:
+class QuantizedCostPosition:
     raw_position: Any
     adopted_cost: Decimal
-    baseline_digest: str
-    baseline_record_id: str | None
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.raw_position, name)
 
     @property
-    def exact_average_cost(self):
+    def exact_average_cost(self) -> Decimal:
         return self.adopted_cost
 
 
 @dataclass(frozen=True)
 class CostDecisionSnapshot:
     raw_snapshot: Any
-    positions: tuple
-    cost_basis_decisions: tuple
+    positions: tuple[Any, ...]
+    cost_basis_decisions: tuple[dict[str, Any], ...]
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.raw_snapshot, name)
 
 
-def can_adopt_cost(position, current, *, account, broker, descriptor):
-    raw = position.average_cost_fact.raw
-    old = current.exact_avg_cost
-    if type(raw) is not float or not math.isfinite(raw) or raw < 0 or old is None or not old.is_finite() or old < 0:
-        return False
-    if (current.account != account or current.broker != broker
-            or current.asset_id != position.asset_id
-            or current.asset_type != descriptor[0] or current.currency != descriptor[1]
-            or not position.currency_explicit or not position.currency_valid
-            or not position.raw_code.startswith(f'{position.market}.')
-            or broker != '富途'
-            or current.contract_multiplier != position.contract_multiplier):
-        return False
-    expected_currency = {'HK': 'HKD', 'US': 'USD', 'SH': 'CNY', 'SZ': 'CNY', 'CN': 'CNY'}.get(position.market)
-    code = position.asset_id if position.security_type in {'DRVT', 'OPTION'} else f'{position.market}.{position.asset_id}'
-    if position.currency != expected_currency or position.raw_code != code:
-        return False
+def quantize_futu_float_cost(position: Any) -> Decimal | None:
+    """Return canonical 8dp ROUND_HALF_UP Decimal for an over-scale Futu native float cost.
+
+    Returns None (keeping the exact raw observation for strict fail-closed handling)
+    when the position is zero, the raw value is not a finite nonnegative native Python
+    `float` below 10^9, the effective decimal scale is already <= 8, or quantization
+    would collapse a positive cost to 0 or carry to >= 10^9.
+    """
     quantity = position.exact_quantity
-    if quantity is None:
-        return False
-    if position.position_side == 'SHORT':
-        quantity = -abs(quantity)
-    if quantity == 0 or current.exact_quantity != quantity:
-        return False
-    text = canonical_holding_number(old)
-    if len(text.partition('.')[2]) > 8:
-        return False
-    base = float(old)
-    if not math.isfinite(base) or Decimal(str(base)) != old:
-        return False
-    if raw not in (math.nextafter(base, math.inf), math.nextafter(base, -math.inf)):
-        return False
-    # These five actual position_list_query columns must all be valid and zero.
-    activity = position.trade_activity
-    required = {'today_buy_qty', 'today_sell_qty', 'today_buy_val', 'today_sell_val', 'today_trd_val'}
-    if not required <= activity.keys():
-        return False
-    if any(ProviderNumericFact.parse(value).decimal_value != 0 for value in activity.values()):
-        return False
-    # An application/source signal, not an invented OpenD adjustment field.
-    if position.known_cost_adjustment is not False:
-        return False
-    return True
+    if quantity is None or not quantity.is_finite() or quantity == 0:
+        return None
+    fact = position.average_cost_fact
+    if fact.state != ProviderValueState.VALID:
+        return None
+    raw = fact.raw
+    if type(raw) is not float or not math.isfinite(raw) or raw < 0:
+        return None
+    exact = position.exact_average_cost
+    if exact is None or not exact.is_finite() or exact < 0 or exact >= MAX_PRICE_OR_COST:
+        return None
+    if decimal_scale(exact) <= MAX_PRICE_OR_COST_SCALE:
+        return None
+    with localcontext(FUTU_DECIMAL_CONTEXT):
+        quantized = exact.quantize(_COST_QUANT, rounding=ROUND_HALF_UP)
+    if exact > 0 and quantized == 0:
+        return None
+    if quantized >= MAX_PRICE_OR_COST:
+        return None
+    return Decimal(canonical_holding_number(quantized))
 
 
-def adopt_position(position, current):
-    return AdoptedPosition(position, current.exact_avg_cost,
-                           holding_state_digest(current), current.record_id)
+def resolve_futu_position_costs(
+    snapshot: Any,
+    *,
+    account: str,
+    broker: str,
+    eligible_security_types: Collection[str],
+) -> Any:
+    """Pure stateless source-boundary cost quantization for official Futu snapshots."""
+    if getattr(snapshot, "source", None) != "futu-openapi" or broker != "富途":
+        return snapshot
+    positions: list[Any] = []
+    decisions: list[dict[str, Any]] = []
+    for position in snapshot.positions:
+        quantized = (
+            quantize_futu_float_cost(position)
+            if position.security_type in eligible_security_types
+            else None
+        )
+        if quantized is not None:
+            positions.append(QuantizedCostPosition(position, quantized))
+            decisions.append({
+                "account": account,
+                "broker": broker,
+                "asset_id": position.asset_id,
+                "observed_cost": canonical_holding_number(position.exact_average_cost),
+                "adopted_cost": canonical_holding_number(quantized),
+                "reason": FUTU_FLOAT_QUANTIZE_REASON,
+                "scale": MAX_PRICE_OR_COST_SCALE,
+                "rounding": "ROUND_HALF_UP",
+            })
+        else:
+            positions.append(position)
+    return CostDecisionSnapshot(snapshot, tuple(positions), tuple(decisions))

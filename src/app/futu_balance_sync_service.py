@@ -4,14 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from src.domain.holding_values import canonical_holding_number
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import hashlib
 import json
 import uuid
 from typing import Any, Dict, Optional, Sequence
 
 from src import config
-from src.domain.holding_mutations import HoldingMutationConflictError, holding_state_digest
+from src.domain.holding_mutations import HoldingMutationConflictError
+from src.storage.sqlite.connection import validate_price_or_cost
 from src.domain.holdings import (
     ProviderNumericFact,
     ProviderValueState,
@@ -36,7 +37,12 @@ from .futu_sync_evidence import (
     futu_holdings_digest,
 )
 from .futu_sync_reconciler import FutuSyncReconciler
-from .futu_cost_basis import AdoptedPosition, CostDecisionSnapshot, FutuPositionProofError, FutuPositionTarget, adopt_position, can_adopt_cost
+from .futu_cost_basis import (
+    FUTU_DECIMAL_CONTEXT,
+    FutuPositionProofError,
+    FutuPositionTarget,
+    resolve_futu_position_costs,
+)
 
 
 @dataclass(frozen=True)
@@ -81,9 +87,6 @@ class FutuPositionSnapshot:
     raw_code: str = ""
     currency_explicit: bool = True
     contract_multiplier: Optional[int] = None
-    trade_activity: dict[str, Any] = field(default_factory=dict)
-    # Explicit reliable application-source signal; not an OpenD SDK field.
-    known_cost_adjustment: bool = False
     quantity_fact: ProviderNumericFact = field(init=False, repr=False)
     average_cost_fact: ProviderNumericFact = field(init=False, repr=False)
     currency_valid: bool = field(init=False, repr=False)
@@ -637,9 +640,6 @@ class FutuOpenApiBalanceProvider:
             raw_code=raw_code,
             currency_explicit=currency_explicit,
             contract_multiplier=contract_multiplier,
-            trade_activity={key: row[key] for key in (
-                'today_buy_qty', 'today_sell_qty', 'today_buy_val', 'today_sell_val', 'today_trd_val'
-            ) if key in row},
         )
 
     def _open_trade_context(self, futu_sdk: Any) -> Any:
@@ -721,7 +721,8 @@ class FutuBalanceSyncService:
 
     @classmethod
     def quantize_money(cls, value: Any) -> float:
-        quantized = Decimal(str(value or 0)).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
+        with localcontext(FUTU_DECIMAL_CONTEXT):
+            quantized = Decimal(str(value or 0)).quantize(cls.MONEY_QUANT, rounding=ROUND_HALF_UP)
         return 0.0 if quantized == 0 else float(quantized)
 
     def sync_cash_and_mmf(
@@ -823,7 +824,7 @@ class FutuBalanceSyncService:
             return self._failure(account, broker, dry_run, "allow-empty-stock-snapshot requires confirm=True")
 
         resolved_run_id = sync_run_id or f"futu-sync-{uuid.uuid4().hex}"
-        with process_lock(account_lock_key(account)):
+        with process_lock(account_lock_key(account)), localcontext(FUTU_DECIMAL_CONTEXT):
             snapshot = None
             try:
                 if broker == "富途":
@@ -864,8 +865,6 @@ class FutuBalanceSyncService:
                 )
             except Exception as exc:
                 failure = self._failure(account, broker, dry_run, str(exc))
-                if isinstance(exc, HoldingMutationConflictError):
-                    failure.update(conflict=True, conflict_code='HOLDING_MUTATION_CONFLICT')
                 if snapshot.source == "futu-openapi" and not dry_run:
                     return self._persist_failed_attempt(
                         failure,
@@ -905,13 +904,26 @@ class FutuBalanceSyncService:
                 "securities_cash": {"status": "pending", "partial_write_possible": False},
                 "fund_mmf": {"status": "pending", "partial_write_possible": False},
             }
+            position_write_started = False
             position_read_started = False
             try:
-                if not dry_run and replacements:
-                    self.storage.upsert_holdings_bulk(replacements, mode="replace")
-                if not dry_run and snapshot.source == 'futu-openapi':
-                    position_read_started = True
-                    self._verify_position_costs(exact_targets, account=account, broker=broker)
+                if dry_run:
+                    if getattr(self.storage, "backend_name", None) == "sqlite":
+                        self._validate_sqlite_target_costs(exact_targets)
+                else:
+                    if getattr(self.storage, "backend_name", None) == "sqlite":
+                        replacement_ids = {holding.asset_id for holding in replacements}
+                        unchanged_targets = [
+                            target for target in exact_targets
+                            if target.asset_id not in replacement_ids
+                        ]
+                        self._validate_sqlite_target_costs(unchanged_targets)
+                    if replacements:
+                        position_write_started = True
+                        self.storage.upsert_holdings_bulk(replacements, mode="replace")
+                    if snapshot.source == "futu-openapi":
+                        position_read_started = True
+                        self._verify_position_costs(exact_targets, account=account, broker=broker)
                 stages["positions"]["status"] = "succeeded"
 
                 write_stage = "cash_mmf"
@@ -951,6 +963,11 @@ class FutuBalanceSyncService:
                 )
                 if write_stage != "positions":
                     stages["securities_cash"]["status"] = "failed"
+                pre_write_validation_failed = (
+                    write_stage == "positions"
+                    and not position_write_started
+                    and not position_read_started
+                )
                 failure = self._failure(account, broker, dry_run, str(exc))
                 failure.update({
                     "write_stage": write_stage,
@@ -959,11 +976,13 @@ class FutuBalanceSyncService:
                     "source_snapshot_id": snapshot.source_snapshot_id,
                     "source_metadata": self._public_source_metadata(snapshot),
                     "stages": stages,
-                    "positions": [item.__dict__ for item in items],
+                    "positions": self._public_failure_positions(items, exact_targets),
                     "summary": summary,
                 })
                 if getattr(exc, 'field', None) == 'avg_cost':
                     failure['error'] = f"{getattr(exc, 'code', 'INVALID_COST')}: avg_cost violates the exact numeric domain"
+                if pre_write_validation_failed:
+                    failure["partial_write_possible"] = False
                 if (write_stage == "positions" and getattr(self.storage, 'backend_name', None) == 'sqlite'
                         and getattr(exc, 'holdings_batch_rolled_back', False)):
                     failure['positions_transaction_rolled_back'] = True
@@ -979,6 +998,33 @@ class FutuBalanceSyncService:
                     if write_stage == "positions":
                         failure["partial_write_possible"] = False
                 self._attach_reconciliation(snapshot, failure, account=account, broker=broker)
+                if pre_write_validation_failed:
+                    failure["partial_write_possible"] = False
+                    if getattr(exc, "field", None) == "avg_cost":
+                        reconciliation = failure.get("reconciliation")
+                        if isinstance(reconciliation, dict):
+                            datasets = reconciliation.setdefault("datasets", {})
+                            cost_verdict = datasets.get("pm.cost_basis")
+                            subjects = list(getattr(exc, "invalid_cost_subjects", ()) or ())
+                            if not isinstance(cost_verdict, dict) or cost_verdict.get("status") == "trusted":
+                                datasets["pm.cost_basis"] = {
+                                    "status": "untrusted",
+                                    "reason_code": str(getattr(exc, "code", "NUMERIC_PRECISION_EXCEEDED")),
+                                    "diff_count": len(subjects),
+                                    "diff_subjects": subjects,
+                                }
+                            elif subjects:
+                                merged_subjects = sorted(
+                                    set(cost_verdict.get("diff_subjects") or ()) | set(subjects)
+                                )
+                                cost_verdict["diff_subjects"] = merged_subjects
+                                cost_verdict["diff_count"] = max(
+                                    int(cost_verdict.get("diff_count") or 0),
+                                    len(merged_subjects),
+                                )
+                            if reconciliation.get("status") == "trusted":
+                                reconciliation["status"] = "untrusted"
+                            failure["quality_status"] = reconciliation["status"]
                 self._record_position_proof_failure(
                     exc, failure, unavailable=write_stage == 'positions' and position_read_started)
                 return self._persist_receipt_if_required(snapshot, failure)
@@ -1367,9 +1413,15 @@ class FutuBalanceSyncService:
             }
         adopted = {item['asset_id'] for item in getattr(snapshot, 'cost_basis_decisions', ())}
         for difference in ((reconcile.get('datasets') or {}).get('pm.cost_basis') or {}).get('differences', ()):
-            if (difference.get('identity') or {}).get('asset_id') in adopted:
+            asset_id = (difference.get('identity') or {}).get('asset_id')
+            if asset_id in adopted:
                 difference.pop('actual', None)
                 difference.pop('requested', None)
+            else:
+                if not self._is_valid_public_cost(difference.get('actual')):
+                    difference.pop('actual', None)
+                if not self._is_valid_public_cost(difference.get('requested')):
+                    difference.pop('requested', None)
         result["reconciliation"] = reconcile
         if reconcile["status"] != "trusted":
             result["quality_status"] = reconcile["status"]
@@ -1578,7 +1630,6 @@ class FutuBalanceSyncService:
                 "currency_valid": item.currency_valid,
                 "market": str(item.market),
                 "position_side": str(item.position_side),
-                "trade_activity": {key: str(value) for key, value in sorted(item.trade_activity.items())},
             }
             for item in getattr(snapshot, "positions", ())
         ]
@@ -1616,37 +1667,66 @@ class FutuBalanceSyncService:
         )
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    def _resolve_position_costs(self, snapshot, *, account, broker):
-        if snapshot.source != 'futu-openapi':
-            return snapshot
-        fresh = self.storage.get_holdings_fresh(account=account, include_empty=True)
-        existing = {}
-        for row in fresh:
-            if row.account != account or row.broker != broker:
+    @classmethod
+    def _resolve_position_costs(cls, snapshot: Any, *, account: str, broker: str) -> Any:
+        return resolve_futu_position_costs(
+            snapshot,
+            account=account,
+            broker=broker,
+            eligible_security_types=cls.ELIGIBLE_SECURITY_TYPES,
+        )
+
+    @staticmethod
+    def _is_valid_public_cost(value: Any) -> bool:
+        if value is None:
+            return True
+        try:
+            validate_price_or_cost(value, field_name="avg_cost")
+        except Exception:
+            return False
+        return True
+
+    @classmethod
+    def _public_failure_positions(
+        cls,
+        items: Sequence[FutuHoldingSyncItem],
+        exact_targets: Sequence[FutuPositionTarget],
+    ) -> list[dict[str, Any]]:
+        targets_by_id = {target.asset_id: target for target in exact_targets}
+        sanitized: list[dict[str, Any]] = []
+        for item in items:
+            payload = dict(item.__dict__)
+            target = targets_by_id.get(item.asset_id)
+            target_invalid = (
+                (target is not None and not cls._is_valid_public_cost(target.avg_cost))
+                or not cls._is_valid_public_cost(payload.get("target_avg_cost"))
+            )
+            if target_invalid:
+                payload["target_avg_cost"] = None
+            if (
+                (target_invalid and not item.cost_changed)
+                or not cls._is_valid_public_cost(payload.get("current_avg_cost"))
+            ):
+                payload["current_avg_cost"] = None
+            sanitized.append(payload)
+        return sanitized
+
+    @staticmethod
+    def _validate_sqlite_target_costs(targets: Sequence[FutuPositionTarget]) -> None:
+        invalid_subjects: list[str] = []
+        first_error: Exception | None = None
+        for target in targets:
+            if target.avg_cost is None:
                 continue
-            if row.asset_id in existing:
-                raise ValueError('duplicate existing Futu holding')
-            existing[row.asset_id] = row
-        positions, decisions = [], []
-        for position in snapshot.positions:
-            current = existing.get(position.asset_id)
-            if (position.security_type in self.ELIGIBLE_SECURITY_TYPES
-                    and current is not None and can_adopt_cost(
-                    position, current, account=account, broker=broker,
-                    descriptor=_target_descriptor(position))):
-                positions.append(adopt_position(position, current))
-                decisions.append(dict(
-                    account=account, broker=broker, asset_id=position.asset_id,
-                    observed_cost=canonical_holding_number(position.exact_average_cost),
-                    adopted_cost=canonical_holding_number(current.exact_avg_cost),
-                    reason='native_float_adjacent_no_observed_activity',
-                    baseline_record_id=current.record_id,
-                    baseline_digest=holding_state_digest(current),
-                    activity={key: str(value) for key, value in position.trade_activity.items()},
-                ))
-            else:
-                positions.append(position)
-        return CostDecisionSnapshot(snapshot, tuple(positions), tuple(decisions))
+            try:
+                validate_price_or_cost(target.avg_cost, field_name="avg_cost")
+            except Exception as exc:
+                invalid_subjects.append(target.asset_id)
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            first_error.invalid_cost_subjects = tuple(sorted(set(invalid_subjects)))
+            raise first_error
 
     def _verify_position_costs(self, targets, *, account, broker, fresh=None):
         if fresh is None:
@@ -1742,10 +1822,6 @@ class FutuBalanceSyncService:
         replacements: list[Holding] = []
 
         def append_item(asset_id: str, current: Optional[Holding], target: Optional[FutuPositionSnapshot]) -> None:
-            if isinstance(target, AdoptedPosition) and (
-                    current is None or current.record_id != target.baseline_record_id
-                    or holding_state_digest(current) != target.baseline_digest):
-                raise HoldingMutationConflictError('Futu adopted cost baseline changed')
             current_exact_quantity = current.exact_quantity if current is not None else Decimal("0")
             target_exact_quantity = target.exact_quantity if target is not None and target.exact_quantity is not None else Decimal("0")
             if target is not None and target.security_type in OPTION_SECURITY_TYPES and target.position_side == "SHORT":
@@ -1829,23 +1905,24 @@ class FutuBalanceSyncService:
                 currency=currency,
             ))
             if action != "unchanged":
-                replacement = Holding(
-                    record_id=current.record_id if current else None,
-                    asset_id=asset_id,
-                    asset_name=asset_name,
-                    asset_type=asset_type,
-                    account=account,
-                    broker=broker,
-                    quantity=target_exact_quantity,
-                    avg_cost=target_exact_cost,
-                    contract_multiplier=multiplier,
-                    currency=currency,
-                    asset_class=current.asset_class if current else asset_class,
-                    industry=current.industry if current else None,
-                    tag=list(current.tag or []) if current else [],
-                    created_at=current.created_at if current else None,
-                    updated_at=current.updated_at if current else None,
-                )
+                with localcontext(FUTU_DECIMAL_CONTEXT):
+                    replacement = Holding(
+                        record_id=current.record_id if current else None,
+                        asset_id=asset_id,
+                        asset_name=asset_name,
+                        asset_type=asset_type,
+                        account=account,
+                        broker=broker,
+                        quantity=target_exact_quantity,
+                        avg_cost=target_exact_cost,
+                        contract_multiplier=multiplier,
+                        currency=currency,
+                        asset_class=current.asset_class if current else asset_class,
+                        industry=current.industry if current else None,
+                        tag=list(current.tag or []) if current else [],
+                        created_at=current.created_at if current else None,
+                        updated_at=current.updated_at if current else None,
+                    )
                 # Keep the provider's float provenance for the existing quantity overwrite guard.
                 # Cost remains an exact fact and never inherits the compatibility projection.
                 replacement._quantity_from_float = target is not None and isinstance(target.quantity_fact.raw, float)

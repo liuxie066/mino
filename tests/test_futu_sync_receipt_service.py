@@ -261,3 +261,11 @@ def test_failure_receipt_uses_recorded_stage_cash_mode_for_older_results():
     })
     assert 'CNY-CASH 未核验' in message
     assert '仅观测' not in message
+
+
+def test_receipt_reports_sanitized_8dp_quantization_count_without_raw_digits():
+    result = _write_result()
+    result['cost_basis_exception_count'] = 2
+    message = FutuSyncReceiptService.build_message(result)
+    assert '成本精度｜2 项富途原生浮点成本已按 8 位小数确定性量化' in message
+    assert '采用既有成本' not in message

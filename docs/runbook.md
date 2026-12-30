@@ -492,55 +492,95 @@ git diff --check
 python3 -X pycache_prefix=/tmp/pm_pycache -m compileall src skill_api.py scripts/mino.py scripts/publish_daily_report.py
 ```
 
-## Futu native-float adjacent cost exception
+## Futu native-float cost quantization boundary
 
-Futu position synchronization makes a single source decision before diffing.
-It may keep an existing cost only for an official `futu-openapi` observation
-whose original `average_cost` has exactly Python `float` type and is exactly
-one `math.nextafter` step above or below the old cost. Both costs must be finite
-and nonnegative; the old cost must round-trip through binary64 decimal text and
-have at most eight effective decimal places. The account, Futu broker, normalized
-identity, raw contract code, market/type, explicit valid currency, exact signed
-nonzero quantity and contract multiplier must agree. Missing holdings, changes
-or incompatible metadata keep the original exact path.
+Futu position synchronization applies one stateless source-boundary rule before
+diffing. Only when all of the following hold does it quantize `average_cost`
+once with `ROUND_HALF_UP` to `Decimal("0.00000001")` (8 decimal places, canonical
+trailing-zero-stripped text):
 
-All five actual `position_list_query` fields (`today_buy_qty`, `today_sell_qty`,
-`today_buy_val`, `today_sell_val`, `today_trd_val`) must be explicitly present,
-valid and individually zero. Missing/N/A, booleans, invalid/nonfinite numbers,
-nonzero activity, a reliable known cost-adjustment signal or a changed baseline
-prevents adoption. There is no invented SDK adjustment column or dependency on
-retired transaction tables. The application position contract can carry a known
-adjustment signal from a reliable caller; the official SDK adapter does not
-manufacture it. These activity fields do not prove complete cross-day trade or
-adjustment history; that remains a limitation of this narrow business exception.
+- official `futu-openapi` snapshot for the mapped `"富途"` broker;
+- eligible synced security type (`STOCK`, `ETF`, `DRVT`, `OPTION`) with a
+  finite nonzero position quantity;
+- original `average_cost` is strictly a native Python `float` (`type(raw) is
+  float`, excluding `bool`, `int`, `Decimal`, and `str`), finite, nonnegative
+  (`0 <= raw < 10^9`), and has effective decimal scale `> 8`.
 
-Original source observations and their payload hash are retained. Only the
-chosen target is used by diff, writes, reconciliation, final proof and later
-holdings captures. Source decisions are not repeated during readback. The
-existing local sync receipt records observed/adopted decimal text, reason,
-baseline and activity evidence with mode 0600; public results and messages only
-report the number of exceptions, without exposing their original cost digits.
-Dry-run keeps its no-write behavior. No tolerance or rounding is added to
-readback, quantity, multiplier or SQLite numeric limits.
+Values that already have scale `<= 8` pass through untouched with zero decision
+records. Zero positions still clear `avg_cost` to `NULL` with zero decision
+records. Quantization executes inside an isolated module-level Decimal context
+(`prec=80`, `ROUND_HALF_UP`, non-error traps such as `Inexact`/`Rounded`
+disabled) with static `Decimal("0.00000001")`, independent of caller Decimal
+context settings.
 
-SQLite bulk holdings writes verify the entire final target set on the same
+Because binary64 quantization maps each raw observation deterministically to its
+nearest 8dp `ROUND_HALF_UP` bucket:
+
+- for any positive decimal value with `<= 8` decimal places in `[1e-8, 2^22)`
+  (`≈ 4.19×10^6`, where `1.5 ULP < 5e-9` and guardrails hold, covering all
+  regular equity/ETF/option prices), a `±1 ULP` binary64 perturbation is
+  guaranteed to round back to the exact same 8dp value; `0.0` itself passes
+  through untouched (scale `<= 8`), whereas `math.nextafter(0.0, +inf)`
+  (`< 5e-9`) and `math.nextafter(0.0, -inf)` (negative) are strictly rejected
+  fail-closed;
+- for arbitrary inputs that pass the collapse-to-zero and `[0, 10^9)` range
+  guards and whose `±1 ULP` jitter remains within the same 8dp rounding bucket,
+  repeated syncs are deterministically idempotent (`unchanged`);
+- at very large magnitudes where `1.5 ULP >= 5e-9` (e.g., `20000000.01` upward
+  by 1 ULP) or across an exact `...5e-9` midpoint (e.g., `1.234567895` downward
+  by 1 ULP), quantization still deterministically yields the corresponding 8dp
+  bucket without maintaining legacy baseline-adoption state.
+
+Strict fail-closed guards reject quantization (leaving the exact raw value to
+fail numeric domain validation on both real writes and SQLite `dry_run=True`
+previews):
+
+- positive values that would collapse to `0` at 8dp (`0 < raw < 5e-9`) are never
+  silently rounded to `0`;
+- values `>= 10^9` or carrying to `>= 10^9` after quantization;
+- negative values (including `math.nextafter(0.0, -math.inf)`), `NaN`/`Inf`,
+  over-scale non-`float` inputs (`Decimal`/`str` with scale `> 8`), and
+  non-`futu-openapi` sources.
+
+Original source observations and their `payload_sha256` remain bound to the raw
+Futu observation. Only the chosen target is used by diffing, writes,
+reconciliation, final proof, and later holdings snapshots. Quantization is never
+repeated during readback. The local sync receipt (`futu_sync_receipts/<acc>/latest.json`,
+mode `0600`) records `cost_basis_decisions` (`observed_cost`, `adopted_cost`,
+`reason`, `scale`, `rounding`); public CLI, HTTP, Lynx, and Feishu receipt
+outputs expose only the sanitized count (`cost_basis_exception_count`), never
+the original over-scale cost digits — including in failure `error`, `positions`,
+and `pm.cost_basis` reconciliation `differences` payloads (out-of-domain raw
+cost values are redacted while valid `<= 8dp` costs remain intact). Dry-run
+performs no holdings database writes and writes no sync receipts while running
+`validate_price_or_cost` on all SQLite target costs; SQLite real writes also
+validate `unchanged` targets before starting `upsert_holdings_bulk` so mixed
+batches and single-row failures reject identically without leaving
+`partial_write_possible=true` or marking `pm.cost_basis=trusted`. No tolerance
+or rounding is added to readback, quantity, multiplier, or SQLite's
+`MAX_PRICE_OR_COST_SCALE = 8` limit.
+
+SQLite bulk holdings writes verify the written/mutated target batch on the same
 connection before commit, including independent expected record IDs, identity,
 exact quantity/cost (including NULL) and multiplier. A later row's trigger cannot
-change an earlier target unnoticed. A failure confirmed to have rolled back
-reports `positions_transaction_rolled_back=true`, and stops later asset writes;
-this is a holdings-transaction claim, not a claim that receipt files were unwritten.
+change an earlier written target unnoticed; untouched `unchanged` managed rows
+are verified in the post-write and final fresh readback proofs. A failure
+confirmed to have rolled back reports `positions_transaction_rolled_back=true`,
+and stops later asset writes; this is a holdings-transaction claim, not a claim
+that receipt files were unwritten.
 Commit outcome errors, failures after commit, and Feishu fresh-readback failures
 remain potentially partial. Receipt persistence failure after financial writes
 also keeps the warning. All official final sync proofs check stock/ETF and option
 costs against the chosen targets, including unchanged and cleared holdings.
 
 New successful Futu receipts use `pm.futu_holdings_digest.v3`, binding canonical
-exact costs as well as the existing quantity/identity fields. Formal new NAV
-capture requires explicit v3 plus the existing same-batch, time and asset gates.
-Historical restore verification retains explicit v2, unversioned exact-quantity
-v2 and float-exact unversioned v1 semantics; these do not prove costs. Unknown
-versions are rejected. This exception does not authorize a sync, production
-upgrade, migration or NAV write.
+exact costs as well as the existing quantity/identity fields, under unchanged
+`quality-policy-v2-exact-cost`. Formal new NAV capture requires explicit v3 plus
+the existing same-batch, time and asset gates. Historical restore verification
+retains explicit v2, unversioned exact-quantity v2 and float-exact unversioned
+v1 semantics; these do not prove costs. Unknown versions are rejected. This
+boundary rule does not authorize a sync, production upgrade, migration or NAV
+write.
 
 Final position proof uses an independent exact target for every managed diff,
 including unchanged existing zero rows absent from a complete source market.
@@ -549,8 +589,9 @@ proof collects all differing fields across the batch before rejecting the
 corresponding quantity/cost datasets; compatibility float displays do not
 short-circuit this check. Incomplete markets retain their original scope guards.
 
-Nonnegative costs are required by the adjacent-float business exception only.
-Outside that exception, the v0.2.38 source rules remain: finite negative option
-costs follow the original exact path, and zero positions clear cost to NULL.
-SQLite's existing nonnegative cost domain still rejects a negative nonzero cost;
-original invalid/nonfinite-source and nonzero-stock cost checks remain unchanged.
+Nonnegative costs are required by the source-boundary quantization rule and
+SQLite's bounded cost domain (`0 <= avg_cost < 10^9`, scale `<= 8`). Outside
+that rule, original source validation remains: finite negative option costs
+follow the exact path (rejected by SQLite's nonnegative cost domain on both
+`dry_run` and write), zero positions clear cost to `NULL`, and original
+invalid/nonfinite-source and nonzero-stock cost checks remain unchanged.
