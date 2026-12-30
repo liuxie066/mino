@@ -35,7 +35,7 @@
 | `PM-SYNC-003` | `FutuSyncReconciler` | immediate readback、30 秒只读重查、persistent mismatch、repository unavailable | 对应数据集消费者 |
 | `PM-PRICE-001` | `src/app/quality/evidence.py::valuation_quality_evidence`、`PMQualityService._valuation_and_nav_datasets` | missing/stale/fallback 分离测试 | NAV、日报 |
 | `PM-FX-001` | 同上 | 非 CNY 持仓缺少 fact-time FX 时 unavailable；不使用当前汇率补历史证据 | NAV、历史/业绩报告 |
-| `PM-NAV-001` | `src/app/quality/policy.py::nav_gate`、`assert_official_nav_write_allowed` | holdings/cash/MMF/prices/FX/finality；旧同步回执本地门禁 fail closed | 正式 NAV、日报、业绩报告 |
+| `PM-NAV-001` | `src/app/quality/policy.py::nav_gate`、`assert_official_nav_write_allowed`、`src/app/quality/nav_freshness.py::evaluate_nav_freshness` | holdings/cash/MMF/prices/FX/finality；离线 08:10+15m 窗口与 `nav.holidays` 新鲜度门禁；超期滞后仅告警 `pm.nav`（`NAV_EVIDENCE_STALE`）不连坐有效历史 `pm.prices`/`pm.fx`；旧同步回执本地门禁 fail closed | 正式 NAV、日报、业绩报告 |
 | `PM-NAV-002` | `PMQualityService._nav_history_dataset`、repository duplicate audit | duplicate/no-audit/clean；finality 保存与重启回归 | 历史 NAV、业绩报告 |
 
 ## 来源、发布和门禁边界

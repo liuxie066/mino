@@ -391,8 +391,8 @@ class SqliteStorage:
     ) -> List[NAVHistory]:
         return self._nav_history_repo.get_nav_history(account, days=days, fresh=fresh)
 
-    def get_latest_nav(self, account: str) -> Optional[NAVHistory]:
-        return self._nav_history_repo.get_latest_nav(account)
+    def get_latest_nav(self, account: str, *, fresh: bool = False) -> Optional[NAVHistory]:
+        return self._nav_history_repo.get_latest_nav(account, fresh=fresh)
 
     def get_nav_on_date(self, account: str, nav_date: Any) -> Optional[NAVHistory]:
         return self._nav_history_repo.get_nav_on_date(account, nav_date)

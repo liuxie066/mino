@@ -29,6 +29,8 @@ def nav_gate(
     *,
     finality_eligible: bool,
     finality_reason: str,
+    freshness_current: bool = True,
+    freshness_reason: str = "NAV_EVIDENCE_CURRENT",
 ) -> dict[str, Any]:
     blocked_by = [
         dataset_id
@@ -37,10 +39,35 @@ def nav_gate(
     ]
     if not finality_eligible:
         blocked_by.append(f"nav_finality:{finality_reason}")
+    freshness_blocker: str | None = None
+    if not freshness_current:
+        freshness_tag = (
+            str(freshness_reason or "stale")
+            .removeprefix("NAV_EVIDENCE_")
+            .removeprefix("NAV_")
+            .lower()
+            or "stale"
+        )
+        freshness_blocker = f"nav_freshness:{freshness_tag}"
+        blocked_by.append(freshness_blocker)
+    if not blocked_by:
+        reason_code = "NAV_EVIDENCE_COMPLETE"
+    elif freshness_reason == "NAV_CALENDAR_CONFIG_INVALID":
+        reason_code = "NAV_CALENDAR_CONFIG_INVALID"
+    elif freshness_blocker is not None and (
+        blocked_by == [freshness_blocker]
+        or (
+            freshness_reason == "NAV_EVIDENCE_CLOCK_SKEW"
+            and set(blocked_by) <= {"pm.prices", "pm.fx", freshness_blocker}
+        )
+    ):
+        reason_code = str(freshness_reason or "NAV_EVIDENCE_STALE")
+    else:
+        reason_code = "NAV_EVIDENCE_INCOMPLETE"
     return {
         "status": "trusted" if not blocked_by else "untrusted",
         "blocked_by": blocked_by,
-        "reason_code": "NAV_EVIDENCE_COMPLETE" if not blocked_by else "NAV_EVIDENCE_INCOMPLETE",
+        "reason_code": reason_code,
     }
 
 

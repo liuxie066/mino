@@ -11,6 +11,7 @@ from typing import Any
 from jsonschema import Draft202012Validator, FormatChecker
 
 from src import config
+from src.app.business_calendar_service import BusinessCalendarService
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore, FUTU_ASSET_DATASETS
 from src.app.nav_finality import evaluate_nav_finality
 
@@ -20,6 +21,13 @@ from .futu_evidence import (
     evaluate_receipt_freshness,
     resolve_account_mappings,
     source_receipt_complete,
+)
+from .nav_freshness import (
+    OfflineHolidayConfigError,
+    evaluate_nav_freshness,
+    invalid_calendar_nav_freshness,
+    load_offline_nav_calendar,
+    nav_observed_at_utc,
 )
 from .policy import nav_gate
 
@@ -71,6 +79,12 @@ class PMQualityService:
         observed_at = _iso(now)
         normalized_accounts = list(dict.fromkeys(str(item).strip().lower() for item in accounts))
         mapping_states = resolve_account_mappings(normalized_accounts)
+        nav_calendar: BusinessCalendarService | None = None
+        nav_calendar_error: str | None = None
+        try:
+            nav_calendar = load_offline_nav_calendar()
+        except OfflineHolidayConfigError as exc:
+            nav_calendar_error = str(exc)
         datasets = []
         runtime_checks = []
         for account in normalized_accounts:
@@ -81,6 +95,9 @@ class PMQualityService:
                 self._account_datasets(
                     account,
                     observed_at,
+                    now=now,
+                    nav_calendar=nav_calendar,
+                    nav_calendar_error=nav_calendar_error,
                     receipt=receipt,
                     freshness=freshness,
                     mapping_state=mapping_state,
@@ -154,6 +171,9 @@ class PMQualityService:
         account: str,
         observed_at: str,
         *,
+        now: datetime,
+        nav_calendar: BusinessCalendarService | None,
+        nav_calendar_error: str | None,
         receipt: dict[str, Any] | None,
         freshness: ReceiptFreshness,
         mapping_state: dict[str, Any],
@@ -219,6 +239,9 @@ class PMQualityService:
                 **{key: (((receipt or {}).get("reconciliation") or {}).get("datasets") or {}).get(key, {})
                    for key in FUTU_ASSET_DATASETS},
             },
+            now=now,
+            nav_calendar=nav_calendar,
+            nav_calendar_error=nav_calendar_error,
         )
         nav_history = self._nav_history_dataset(account, observed_at)
         if nav_history["status"] != "trusted" and nav_dataset["status"] == "trusted":
@@ -518,51 +541,90 @@ class PMQualityService:
             ))
         return result
 
+    def _read_latest_nav(self, account: str) -> Any:
+        return self.storage.get_latest_nav(account, fresh=True)
+
     def _valuation_and_nav_datasets(
         self,
         account: str,
         observed_at: str,
         existing: dict[str, dict[str, Any]],
+        *,
+        now: datetime,
+        nav_calendar: BusinessCalendarService | None,
+        nav_calendar_error: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         try:
-            navs = self.storage.get_nav_history(account, days=1, fresh=True)
+            latest = self._read_latest_nav(account)
         except Exception:
-            navs = []
-        latest = navs[-1] if navs else None
+            latest = None
         details = dict(_value(latest, "details", {}) or {})
         valuation_quality = details.get("valuation_quality") or {}
+        if nav_calendar_error is not None:
+            nav_freshness = invalid_calendar_nav_freshness(
+                _value(latest, "date") if latest else None,
+                now=now,
+                observed_at_utc=nav_observed_at_utc(details),
+            )
+        else:
+            nav_freshness = evaluate_nav_freshness(
+                _value(latest, "date") if latest else None,
+                now=now,
+                observed_at_utc=nav_observed_at_utc(details),
+                calendar=nav_calendar,
+            )
+        clock_skew = nav_freshness.reason_code == "NAV_EVIDENCE_CLOCK_SKEW"
+        nav_date_label = (
+            nav_freshness.latest_nav_date.isoformat()
+            if nav_freshness.latest_nav_date is not None
+            else _value(latest, "date")
+        )
         evidence = (
-            [self._evidence(f"pm-nav-{account}-{_value(latest, 'date')}", "nav-details", observed_at)]
-            if latest
+            [self._evidence(f"pm-nav-{account}-{nav_date_label}", "nav-details", observed_at)]
+            if latest and nav_freshness.latest_nav_date is not None
             else []
         )
-        price_status = (valuation_quality.get("prices") or {}).get("status", "unavailable")
-        if price_status == "partial":
-            price_status = "partial"
-        elif price_status != "trusted":
+        valuation_evidence = [] if clock_skew else evidence
+        valuation_freshness = (
+            nav_freshness.as_payload(fallback_observed_at_utc=observed_at)
+            if latest is None or clock_skew
+            else None
+        )
+        if clock_skew:
             price_status = "unavailable"
-        fx_status = (valuation_quality.get("fx") or {}).get("status", "unavailable")
-        if fx_status != "trusted":
             fx_status = "unavailable"
+            valuation_observed_at = observed_at
+        else:
+            price_status = (valuation_quality.get("prices") or {}).get("status", "unavailable")
+            if price_status == "partial":
+                price_status = "partial"
+            elif price_status != "trusted":
+                price_status = "unavailable"
+            fx_status = (valuation_quality.get("fx") or {}).get("status", "unavailable")
+            if fx_status != "trusted":
+                fx_status = "unavailable"
+            valuation_observed_at = valuation_quality.get("observed_at_utc") or observed_at
         prices = self._dataset(
             dataset_id="pm.prices",
             account=account,
             status=price_status,
-            observed_at=valuation_quality.get("observed_at_utc") or observed_at,
+            observed_at=valuation_observed_at,
             reason_code="PRICE_EVIDENCE_COMPLETE" if price_status == "trusted" else "PRICE_EVIDENCE_INCOMPLETE",
-            evidence_refs=evidence,
+            evidence_refs=valuation_evidence,
             blocked_consumers=[] if price_status == "trusted" else ["official_nav"],
             usable_for=["official_nav"] if price_status == "trusted" else [],
+            freshness=valuation_freshness,
         )
         fx = self._dataset(
             dataset_id="pm.fx",
             account=account,
             status=fx_status,
-            observed_at=valuation_quality.get("observed_at_utc") or observed_at,
+            observed_at=valuation_observed_at,
             reason_code="FX_EVIDENCE_COMPLETE" if fx_status == "trusted" else "FX_EVIDENCE_INCOMPLETE",
-            evidence_refs=evidence,
+            evidence_refs=valuation_evidence,
             blocked_consumers=[] if fx_status == "trusted" else ["official_nav"],
             usable_for=["official_nav"] if fx_status == "trusted" else [],
+            freshness=valuation_freshness,
         )
         target_date = _value(latest, "date", observed_at[:10])
         finality = evaluate_nav_finality(details, target_date=target_date)
@@ -570,6 +632,8 @@ class PMQualityService:
             {**existing, "pm.prices": prices, "pm.fx": fx},
             finality_eligible=finality.eligible,
             finality_reason=finality.reason,
+            freshness_current=nav_freshness.current,
+            freshness_reason=nav_freshness.reason_code,
         )
         nav = self._dataset(
             dataset_id="pm.nav",
@@ -581,7 +645,38 @@ class PMQualityService:
             blocked_consumers=[] if gate["status"] == "trusted" else ["official_nav"],
             blocked_by=gate["blocked_by"],
             usable_for=["official_nav"] if gate["status"] == "trusted" else [],
+            freshness=nav_freshness.as_payload(fallback_observed_at_utc=observed_at),
         )
+        if gate["reason_code"] == "NAV_EVIDENCE_STALE" and nav_freshness.latest_nav_date is not None and nav_freshness.expected_nav_date is not None:
+            nav["checks"][0]["message"] = (
+                f"pm.nav is stale: latest NAV date {nav_freshness.latest_nav_date.isoformat()} "
+                f"precedes expected business day {nav_freshness.expected_nav_date.isoformat()}."
+            )
+        elif gate["reason_code"] == "NAV_EVIDENCE_CLOCK_SKEW" and nav_freshness.latest_nav_date is not None:
+            nav["checks"][0]["message"] = (
+                f"pm.nav clock skew: latest NAV date {nav_freshness.latest_nav_date.isoformat()} "
+                "is strictly after today's Asia/Shanghai date."
+            )
+        elif gate["reason_code"] == "NAV_CALENDAR_CONFIG_INVALID" and nav_calendar_error:
+            nav["checks"][0]["message"] = (
+                f"pm.nav offline holiday calendar config is invalid: {nav_calendar_error}"
+            )
+        pm_extensions: dict[str, Any] = {
+            "latest_nav_date": (
+                nav_freshness.latest_nav_date.isoformat()
+                if nav_freshness.latest_nav_date is not None
+                else None
+            ),
+            "expected_nav_date": (
+                nav_freshness.expected_nav_date.isoformat()
+                if nav_freshness.expected_nav_date is not None
+                else None
+            ),
+            "required_trigger_at_utc": _iso(nav_freshness.required_trigger_at_utc),
+        }
+        if nav_calendar_error is not None:
+            pm_extensions["calendar_error"] = nav_calendar_error
+        nav["extensions"] = {"pm": pm_extensions}
         return [prices, fx], nav
 
     def _nav_history_dataset(self, account: str, observed_at: str) -> dict[str, Any]:

@@ -22,10 +22,7 @@ Quality Hub 只读取 PM 发布的脱敏状态，不读取 PM 数据库，也不
 `investment.quality_status.v1` artifact。它不得修改持仓、cash、MMF、NAV
 或 Feishu 业务记录。
 
-每次 producer 刷新会重新读取账户的 NAV 事实和估值证据，来源失败时输出不可用，
-不把进程缓存标成最新事实。带有明确未完成持仓快照标记的 NAV 不能发布为 trusted；
-需先完成已有快照恢复。重复 NAV 审计仍独立执行，`quality status` 和 HTTP reader
-仍只读取已发布产物，不触发上述来源读取。
+每次 producer 刷新会通过 `get_latest_nav(..., fresh=True)` 重新读取账户的最新 NAV 事实与估值证据（无自然日截断、不以进程缓存冒充最新事实），并按周一至周六 `08:10 Asia/Shanghai`（+15 分钟宽限至 `08:25`）与本地 `nav.holidays` 离线判定 NAV 新鲜度：来源失败输出不可用，超期漏跑时仅将 `pm.nav` 标为 `untrusted`（`NAV_EVIDENCE_STALE`）而不冤枉已落库的有效历史 `pm.prices`/`pm.fx`。带有明确未完成持仓快照标记的 NAV 不能发布为 trusted；需先完成已有快照恢复。重复 NAV 审计仍独立执行，`quality status` 和 HTTP reader 仍只读取已发布产物，不触发上述来源读取。
 
 ## 生产边界
 
