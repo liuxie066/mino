@@ -13,6 +13,31 @@ from .runtime import CliError
 VALID_PERIODS: tuple[str, ...] = ("1d", "1m", "3m", "6m", "1y", "mtd", "ytd", "all")
 
 
+class StrictChoiceAction(argparse.Action):
+    """Store a choice option while rejecting conflicting repeated values."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        seen_attr = f"_strict_seen_{self.dest}"
+        if getattr(namespace, seen_attr, False):
+            previous = getattr(namespace, self.dest, None)
+            if previous != values:
+                flag = option_string or (
+                    self.option_strings[0] if self.option_strings else self.dest
+                )
+                raise argparse.ArgumentError(
+                    self,
+                    f"conflicting {flag} values: {previous!r} vs {values!r}",
+                )
+        setattr(namespace, seen_attr, True)
+        setattr(namespace, self.dest, values)
+
+
 @dataclass(frozen=True)
 class AccountScope:
     """Resolved account selection scope."""

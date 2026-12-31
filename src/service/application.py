@@ -844,10 +844,45 @@ class PortfolioService:
         confirm: bool = False,
         allow_empty_stock_snapshot: bool = False,
     ) -> Dict[str, Any]:
+        from src import config
         from src.app import FutuBalanceSyncService
         from src.process_lock import futu_full_sync_lock_key, process_lock
 
         resolved_account = self._resolve_account(account)
+        if allow_empty_stock_snapshot and (dry_run or not confirm):
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "EMPTY_SNAPSHOT_OVERWRITE_FORBIDDEN",
+                "account": resolved_account,
+                "broker": "富途",
+                "dry_run": dry_run,
+                "error": "allow-empty-stock-snapshot is only permitted on confirmed write (dry_run=False, confirm=True)",
+            }
+        raw_profiles = config.get("futu.profiles")
+        if isinstance(raw_profiles, dict) and raw_profiles:
+            try:
+                config.validate_unique_futu_profile(resolved_account, require_real_env=False)
+            except config.FutuProfileConflictError as exc:
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "FUTU_PROFILE_CONFLICT",
+                    "account": resolved_account,
+                    "broker": "富途",
+                    "dry_run": dry_run,
+                    "error": str(exc),
+                }
+            except (ValueError, TypeError) as exc:
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "FUTU_PROFILE_NOT_CONFIGURED",
+                    "account": resolved_account,
+                    "broker": "富途",
+                    "dry_run": dry_run,
+                    "error": str(exc),
+                }
         try:
             with process_lock(futu_full_sync_lock_key(resolved_account)):
                 result = FutuBalanceSyncService(self.storage).sync_portfolio(
@@ -867,23 +902,13 @@ class PortfolioService:
             }
         return dict(result)
 
-    def sync_futu_holdings(
+    def _attach_futu_sync_receipt(
         self,
-        *,
-        account: Optional[str] = None,
-        dry_run: bool = True,
-        confirm: bool = False,
-        allow_empty_stock_snapshot: bool = False,
+        result: Dict[str, Any],
     ) -> Dict[str, Any]:
         from src import config
         from src.app.futu_sync_receipt_service import FutuSyncReceiptService
 
-        result = self._run_futu_holdings_sync(
-            account=account,
-            dry_run=dry_run,
-            confirm=confirm,
-            allow_empty_stock_snapshot=allow_empty_stock_snapshot,
-        )
         if bool(result.get("dry_run", True)):
             result["receipt"] = {
                 "success": True,
@@ -916,6 +941,126 @@ class PortfolioService:
         result["receipt"] = receipt_service.send(result)
         return result
 
+    def _run_futu_cash_mmf_sync(
+        self,
+        *,
+        account: Optional[str] = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        from src import config
+        from src.app import FutuBalanceSyncService
+        from src.process_lock import futu_full_sync_lock_key, process_lock
+
+        resolved_account = self._resolve_account(account)
+        if not dry_run and not confirm:
+            return {
+                "success": False,
+                "status": "failed",
+                "account": resolved_account,
+                "broker": "富途",
+                "scope": "cash-mmf",
+                "dry_run": dry_run,
+                "error": "Futu cash/MMF write requires confirm=True",
+            }
+        raw_profiles = config.get("futu.profiles")
+        if isinstance(raw_profiles, dict) and raw_profiles:
+            try:
+                config.validate_unique_futu_profile(resolved_account, require_real_env=False)
+            except config.FutuProfileConflictError as exc:
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "FUTU_PROFILE_CONFLICT",
+                    "account": resolved_account,
+                    "broker": "富途",
+                    "scope": "cash-mmf",
+                    "dry_run": dry_run,
+                    "error": str(exc),
+                }
+            except (ValueError, TypeError) as exc:
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "FUTU_PROFILE_NOT_CONFIGURED",
+                    "account": resolved_account,
+                    "broker": "富途",
+                    "scope": "cash-mmf",
+                    "dry_run": dry_run,
+                    "error": str(exc),
+                }
+        try:
+            with process_lock(futu_full_sync_lock_key(resolved_account)):
+                result = FutuBalanceSyncService(self.storage).sync_cash_and_mmf(
+                    account=resolved_account,
+                    dry_run=dry_run,
+                )
+        except Exception as exc:
+            return {
+                "success": False,
+                "status": "failed",
+                "account": resolved_account,
+                "broker": "富途",
+                "scope": "cash-mmf",
+                "dry_run": dry_run,
+                "error": str(exc),
+            }
+        payload = dict(result)
+        payload["scope"] = "cash-mmf"
+        payload.setdefault(
+            "status",
+            "dry_run" if dry_run else ("written" if payload.get("success") else "failed"),
+        )
+        return payload
+
+    def sync_futu_cash_mmf(
+        self,
+        *,
+        account: Optional[str] = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+    ) -> Dict[str, Any]:
+        if not dry_run and not confirm:
+            resolved_account = self._resolve_account(account)
+            return {
+                "success": False,
+                "status": "failed",
+                "account": resolved_account,
+                "broker": "富途",
+                "scope": "cash-mmf",
+                "dry_run": dry_run,
+                "error": "Futu cash/MMF write requires confirm=True",
+                "receipt": {
+                    "success": True,
+                    "status": "skipped",
+                    "channel": "feishu",
+                    "bot": "mino",
+                    "reason": "confirmation_required",
+                },
+            }
+        result = self._run_futu_cash_mmf_sync(
+            account=account,
+            dry_run=dry_run,
+            confirm=confirm,
+        )
+        return self._attach_futu_sync_receipt(result)
+
+    def sync_futu_holdings(
+        self,
+        *,
+        account: Optional[str] = None,
+        dry_run: bool = True,
+        confirm: bool = False,
+        allow_empty_stock_snapshot: bool = False,
+    ) -> Dict[str, Any]:
+        result = self._run_futu_holdings_sync(
+            account=account,
+            dry_run=dry_run,
+            confirm=confirm,
+            allow_empty_stock_snapshot=allow_empty_stock_snapshot,
+        )
+        return self._attach_futu_sync_receipt(result)
+
     @property
     def operation_state_store(self):
         if self._operation_state_store is None:
@@ -926,13 +1071,24 @@ class PortfolioService:
 
     def accept_futu_holdings_refresh(self, *, account: str, request_id: str, source: str = "om_durable") -> dict[str, Any]:
         from src import config
+        from src.app.operation_state._futu_refresh_mixin import FutuRefreshInflightConflictError
 
         try:
-            config.get_futu_profile(account)
+            config.validate_unique_futu_profile(account, require_real_env=(source == "manual_cli"))
+        except config.FutuProfileConflictError as exc:
+            return {"success": False, "error_code": "FUTU_PROFILE_CONFLICT", "error": str(exc)}
         except (ValueError, TypeError) as exc:
             return {"success": False, "error_code": "INPUT_ERROR", "error": str(exc)}
         try:
             self.operation_state_store.accept_futu_refresh(account=account, request_id=request_id, source=source)
+        except FutuRefreshInflightConflictError as exc:
+            return {
+                "success": False,
+                "error_code": "SYNC_INFLIGHT_CONFLICT",
+                "error": str(exc),
+                "inflight_request_id": exc.inflight_request_id,
+                "inflight_status": exc.inflight_state,
+            }
         except Exception:
             LOGGER.exception("pm_futu_refresh_admission_failed")
             return {"success": False, "error_code": "PM_SERVICE_UNAVAILABLE",
@@ -1011,17 +1167,38 @@ class PortfolioService:
         run_id: Optional[str] = None,
         nav_date: Optional[Any] = None,
         snapshot: Optional[Dict[str, Any]] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         from src.app import AccountNavRecorderService
         from src.run_id import new_run_id
 
+        if overwrite_existing:
+            raw_acct = str(account or "").strip()
+            raw_date = str(nav_date or "").strip() if nav_date is not None else ""
+            if not raw_acct or "," in raw_acct or not raw_date or raw_date == "auto":
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                    "error": "NAV overwrite requires one explicit account and one explicit nav_date",
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                }
+
         resolved_account = self._resolve_account(account)
         resolved_run_id = run_id or new_run_id("nav", resolved_account)
+        extra: dict[str, Any] = {}
+        if reason is not None:
+            extra["reason"] = reason
+        if expected_plan_sha256 is not None:
+            extra["expected_plan_sha256"] = expected_plan_sha256
         result = AccountNavRecorderService(
             account=resolved_account,
             storage=self.storage,
             portfolio=self.portfolio,
             read_service=self._read_service(resolved_account),
+            now_utc_factory=self._now_utc_factory,
         ).record(
             nav_date=nav_date,
             price_timeout=price_timeout,
@@ -1031,6 +1208,7 @@ class PortfolioService:
             overwrite_existing=overwrite_existing,
             use_bulk_persist=use_bulk_persist,
             run_id=resolved_run_id,
+            **extra,
         )
         nav_result = result.get("nav_result")
         if isinstance(nav_result, dict):
@@ -1170,15 +1348,35 @@ class PortfolioService:
         sync_futu_dry_run: Optional[bool] = None,
         run_id: Optional[str] = None,
         nav_date: Optional[Any] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if overwrite_existing:
+            raw_acct = str(account or "").strip()
+            raw_date = str(nav_date or "").strip() if nav_date is not None else ""
+            if not raw_acct or "," in raw_acct or not raw_date or raw_date == "auto":
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                    "error": "NAV overwrite requires one explicit account and one explicit nav_date",
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                }
         resolved_account = self._resolve_account(account)
         from src.app import DailyAccountNavService
 
+        extra: dict[str, Any] = {}
+        if reason is not None:
+            extra["reason"] = reason
+        if expected_plan_sha256 is not None:
+            extra["expected_plan_sha256"] = expected_plan_sha256
         return DailyAccountNavService(
             account=resolved_account,
             storage=self.storage,
             portfolio=self.portfolio,
             read_service=self._read_service(resolved_account),
+            now_utc_factory=self._now_utc_factory,
         ).run(
             nav_date=nav_date,
             price_timeout=price_timeout,
@@ -1189,6 +1387,7 @@ class PortfolioService:
             sync_futu_cash_mmf=sync_futu_cash_mmf,
             sync_futu_dry_run=sync_futu_dry_run,
             run_id=run_id,
+            **extra,
         )
 
     def prepare_historical_nav_valuation_evidence(
@@ -1271,6 +1470,9 @@ class PortfolioService:
         futu_sync_accounts: Any = None,
         pre_failed_futu_accounts: Any = None,
         now_utc: Optional[Any] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        allow_named_nav_disabled: bool = False,
     ) -> Dict[str, Any]:
         from src.app.nav_account_scope import resolve_nav_accounts
 
@@ -1303,6 +1505,13 @@ class PortfolioService:
             job_calendar = BusinessCalendarService.from_static_exchange_calendar()
         else:
             job_calendar = BusinessCalendarService.from_config()
+        extra_job_kwargs: dict[str, Any] = {}
+        if reason is not None:
+            extra_job_kwargs["reason"] = reason
+        if expected_plan_sha256 is not None:
+            extra_job_kwargs["expected_plan_sha256"] = expected_plan_sha256
+        if allow_named_nav_disabled:
+            extra_job_kwargs["allow_named_nav_disabled"] = True
         try:
             result = self.run_daily_nav_job(
                 nav_date=nav_date,
@@ -1325,6 +1534,7 @@ class PortfolioService:
                 pre_failed_futu_accounts=pre_failed_futu_accounts,
                 now_utc=now_utc,
                 calendar=job_calendar,
+                **extra_job_kwargs,
             )
         except Exception as exc:
             error = str(exc) or exc.__class__.__name__
@@ -1567,6 +1777,9 @@ class PortfolioService:
                 and not futu_profiles
             ):
                 calendar = BusinessCalendarService.from_static_exchange_calendar()
+        now_utc_factory = kwargs.pop("now_utc_factory", self._now_utc_factory)
+        if now_utc_factory is not None:
+            kwargs["now_utc_factory"] = now_utc_factory
         return SyncStatusService(
             storage=self.storage,
             operation_store=kwargs.pop("operation_store", self._operation_state_store),

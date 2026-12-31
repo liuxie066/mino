@@ -216,3 +216,17 @@
 - **错误原因**：v0.2.53 在 ECS 实测中，安装器将 `/etc/mino/mino.env` 写入为 `root:root 0600`，而 `mino-api.service` 与 `mino-nav-daily.service` 以 `User=liuxie` 运行（由 systemd 以 root 注入环境变量）；探针直接读取 `mino.env` 触发 `PermissionError`，导致线上健康实例误报 `unknown` 并回滚至 v0.2.52。既有测试使用同用户可读临时文件，未覆盖真实的权限拒绝路径。
 - **下次检查方式**：保持 `0600` 且不提权、不读受保护内容；仅 `SystemdSystemReadOnlyBackend` 在 `EnvironmentFile` 报 `PermissionError` 时，经既有只读 runner 执行 `systemctl cat mino-nav-daily.service`、`systemctl cat mino-api.service` 与 `systemctl show mino-api.service`，核验两单元含 drop-in 的静态归一化 `EnvironmentFile` 列表（顺序、可选 `-`、数量、路径，拒 `%`/通配符）、已知安装器 `ExecStart`/环境继承形式与 `app_dir`（支持 `current` 软链、拒断链）、独立核对 NAV 内联配置/数据无矛盾，且在三项期望路径齐全前提下证明当前调用进程确为该活跃受管 `mino-api.service` 并与期望配置/数据同源（防外部进程冒用）；明确 NAV 或内联冲突仍优先报 `registered_broken`，且不改变全可读或 `systemd --user` 行为。测试须用安装器真实渲染单元与确认触发 `PermissionError` 的无权限 `mino.env` 夹具（兼顾 root CI），运行 `python3 -m pytest tests/test_nav_schedule_197_envfile_permission.py -q`。
 - **证据**：v0.2.53 ECS 实测回滚 v0.2.52（`#197`）、[调度探针实现](src/maintenance/schedule_manager.py)、[无权限 EnvironmentFile 回归](tests/test_nav_schedule_197_envfile_permission.py)。
+
+### CLI 投影字段与服务时钟透传必须以真实持久化存储和注入时钟端到端验证
+
+- **触发条件**：在 `src/cli/` 新增/整合业务输出投影、或通过 `PortfolioService` 工厂方法装配下游只读质量/状态服务时。
+- **错误原因**：整合 Mino CLI 28 项时检出两类跨层脱节：（1）`src/cli/commands/cash_flow.py` 从 `CashFlowEffectStore` 记录读取 `source.get("amount")`，而持久化层实际写入键名为 `signed_amount`（`source.signed_amount` 与顶层 `signed_amount`），导致真实 SQLite 效果预览的 `delta` / `source_amount` 静默返回 `None`；（2）`PortfolioService.sync_status_service()` 构造 `SyncStatusService` 时未透传 `self._now_utc_factory`，导致 `#204` 的 08:10 窗口在注入时钟场景下退回系统实时时间。
+- **下次检查方式**：CLI 格式化层读取持久化对象字段前核对实际 repository/store 写入结构并用真实 SQLite 持久化记录端到端断言；`PortfolioService` 工厂装配带时间窗口判定的下游服务时必须显式透传 `now_utc_factory`；运行 [test_cli_optimization_22.py](tests/test_cli_optimization_22.py) 与 [test_cli_28_cross_regressions.py](tests/test_cli_28_cross_regressions.py)。
+- **证据**：Mino CLI 28 项整合实测修复（[cash_flow.py](src/cli/commands/cash_flow.py)、[application.py](src/service/application.py)）、[test_cli_optimization_22.py](tests/test_cli_optimization_22.py) 与 [test_cli_28_cross_regressions.py](tests/test_cli_28_cross_regressions.py)。
+
+### 飞书事件错误采用固定白名单摘要并全量封闭旁路，且不向无前检入口透传官方回放参数
+
+- **触发条件**：在飞书事件订阅/监听链路（CLI、适配器、后台线程）输出错误或日志，或在普通应用入口扩展历史回放参数时。
+- **错误原因**：R2–R4 复核检出：（1）对上游自由异常文本做正则清洗与占位还原存在结构化/片段/嵌套字段绕过风险，且 `lark-oapi`/`Lark` logger、CLI `--debug` traceback/异常链、以及三个后台事件线程的 `print(..., file=sys.stderr)` 均为高危旁路；（2）向不持有官方 `HoldingsNavPreflightService` 契约的 `PortfolioService.record_nav`/`daily_report_bundle` 透传 `valuation_ref` 会与官方 `DailyNavJobService`/`nav-close --valuation-ref` 形成双入口分叉。
+- **下次检查方式**：飞书事件链路禁止透传上游异常原文与 `response.msg`，统一输出分阶段固定安全原因、固定错误码与安全异常类名，仅对明确响应字段 `code`（严格 `int` 非 `bool` 非嵌套）与 `log_id`（严格标量字符集、拒令牌形态及已知密钥 `>=4` 位切片）做白名单保留，存疑即省略；全程隔离接管 `lark-oapi`/`Lark` logger、封堵 `--debug` traceback 与三个后台线程原文输出；历史估值回放参数仅保留在官方 `DailyNavJobService`/`nav-close --valuation-ref`；运行 [test_cli_28_r1_counterexamples.py](tests/test_cli_28_r1_counterexamples.py)。
+- **证据**：Mino CLI 28 项 R4/R5 收口修复（[feishu_events_ops.py](src/app/feishu_events_ops.py)、[bitable_event_adapter.py](src/feishu/bitable_event_adapter.py)、[holdings_event_adapter.py](src/feishu/holdings_event_adapter.py)、[admin_ops.py](src/cli/admin_ops.py)、[admin.py](src/cli/commands/admin.py)、[main.py](src/cli/main.py)）与 [test_cli_28_r1_counterexamples.py](tests/test_cli_28_r1_counterexamples.py)。

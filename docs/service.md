@@ -362,8 +362,24 @@ Behavior:
 7. Run a fresh Cash Flow effect scan and block unresolved holding effects plus
    any historical broker reconciliation effects for every affected account;
    Futu sync no longer creates new broker reconciliation effects.
-8. Build one priced snapshot per account and write NAV. The embedded Futu path
-   observes CASH and synchronizes MMF; full holdings sync is a separate endpoint.
+8. Build one priced snapshot per account and write NAV. When the legacy
+   `sync_futu_cash_mmf=true` flag is used in `daily-nav-job` (where
+   `sync_futu_dry_run` defaults to `null` and `holdings_preflight` is active):
+   dry-run runs `sync_cash_and_mmf(dry_run=True)` (cash, MMF, and pending_asset
+   preview only); formal write (`dry_run=false, confirm=true`) rejects explicit
+   `sync_futu_dry_run=true`, and when writing (`sync_futu_dry_run` omitted or
+   `false`) runs **full** `sync_portfolio` (securities, cash, MMF, and
+   pending_asset) for accounts configured in `futu.profiles`, or attempts
+   `sync_cash_and_mmf(dry_run=False)` otherwise (failing closed on real OpenD
+   without a profile). For standalone Futu sync, use
+   `mino admin audit futu sync --account <id> --scope all|cash-mmf` (async `mino sync submit` /
+   `mino sync run` supports `--scope all` only).
+9. Explicit overwrite (`overwrite_existing=true`) is restricted to one explicit
+   account and one explicit `nav_date`; writes require `expected_plan_sha256`
+   from the overwrite preview plus a non-empty `reason` when revising an
+   existing historical row. Local `POST /nav/record`, `POST /report/daily-bundle`,
+   and `POST /daily-nav-job` accept optional `reason`, `expected_plan_sha256`
+   (and `allow_named_nav_disabled` on `/daily-nav-job`) without changing route paths.
 
 Top-level response includes:
 
@@ -411,8 +427,29 @@ Internal boundaries:
   aggregate holding.
 - `CashFlowEffectService`: discovery, preview hashing, explicit multi-target
   CASH confirmation, direct-edit detection, compensation, and NAV gate.
-- `AccountNavRecorderService`: priced snapshot and NAV write; its embedded
-  Futu path observes CASH and synchronizes MMF.
+- `AccountNavRecorderService`: priced snapshot and NAV write. When the legacy
+  `sync_futu_cash_mmf=true` flag is enabled, the actual Futu call depends on
+  the resolved `sync_futu_dry_run` flag and caller path:
+  - In `daily-nav-job` (`holdings_preflight` enabled, `sync_futu_dry_run`
+    defaults to `null`), dry-run previews via `sync_cash_and_mmf(dry_run=True)`;
+    formal write (`dry_run=false, confirm=true`) rejects `sync_futu_dry_run=true`
+    and otherwise runs full `sync_portfolio` for accounts in `futu.profiles`
+    (or attempts `sync_cash_and_mmf(dry_run=False)` when unprofiled, which
+    still fails closed on real OpenD without a configured profile).
+  - In raw `daily_report_bundle` (no `holdings_preflight`; omitted
+    `sync_futu_dry_run` defaults to `null`), `dry_run=false, confirm=true`
+    with `sync_futu_dry_run=true` previews via `sync_cash_and_mmf(dry_run=True)`,
+    while `sync_futu_dry_run=false` or `null` runs full `sync_portfolio` for
+    accounts in `futu.profiles` (or attempts `sync_cash_and_mmf(dry_run=False)`
+    when unprofiled).
+  - In `scripts/publish_daily_report.py`, when neither `--sync-futu-dry-run`
+    nor `--sync-futu-write` is passed, `sync_futu_dry_run` reads
+    `report.sync_futu_dry_run` / `MINO_SYNC_FUTU_DRY_RUN` (defaulting to
+    `true`); explicit `--sync-futu-dry-run` forces preview via
+    `sync_cash_and_mmf(dry_run=True)`, whereas `--write-nav --confirm` with
+    `sync_futu_dry_run` resolved to `false` (via `--sync-futu-write` or
+    config/env) runs full `sync_portfolio` for accounts in `futu.profiles`
+    (or attempts `sync_cash_and_mmf(dry_run=False)` when unprofiled).
 - `DailyReportPayloadService`: report/distribution/recent-NAV payload from the
   existing snapshot and NAV fact.
 - `DailyAccountNavService`: response-shape orchestrator for the two services.

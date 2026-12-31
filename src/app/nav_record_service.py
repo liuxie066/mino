@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, Optional
 from src import config
 from src.app.compensation_service import PartialWriteError
 from src.app.nav_finality import NavWriteContext
+from src.app.nav_overwrite_plan import build_nav_overwrite_plan, build_nav_revision_record
 from src.app.quality.evidence import valuation_quality_evidence
 from src.app.quality.policy import assert_official_nav_write_allowed
 from src.domain.nav_calculator import ClosedNavTarget, NavCalculator
@@ -184,6 +185,9 @@ class NavRecordService:
         overwrite_existing: bool,
         dry_run: bool,
         use_bulk_persist: bool,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        enforce_overwrite_guard: bool = False,
     ) -> NAVHistory:
         """Run the fsync-prepared NAV + exact snapshot-set state machine."""
 
@@ -234,6 +238,54 @@ class NavRecordService:
             )
 
         base_details = dict(nav_record.details or {})
+        overwrite_plan: Optional[dict[str, Any]] = None
+        if overwrite_existing:
+            existing_nav = self._fresh_nav_on_date(account=account, nav_date=nav_date)
+            cf_details = base_details.get("cash_flow_dataset")
+            cf_fingerprint = (
+                str(cf_details.get("financial_fingerprint") or "") or None
+                if isinstance(cf_details, Mapping)
+                else None
+            )
+            overwrite_plan = build_nav_overwrite_plan(
+                account=account,
+                nav_date=nav_date,
+                writer=effective_issuer or "nav-record",
+                finality_status=str(finality.get("status") or "manual"),
+                existing=existing_nav,
+                proposed_nav_record=nav_record,
+                snapshot_plan_digest=plan.plan_digest,
+                cash_flow_fingerprint=cf_fingerprint,
+            )
+            if not dry_run:
+                if enforce_overwrite_guard or expected_plan_sha256 is not None:
+                    supplied_hash = str(expected_plan_sha256 or "").strip()
+                    if not supplied_hash:
+                        raise ValueError(
+                            "NAV overwrite write requires --expected-plan-sha256 from overwrite preview"
+                        )
+                    if supplied_hash != overwrite_plan["plan_sha256"]:
+                        raise ValueError(
+                            "NAV overwrite plan hash mismatch (material state changed); "
+                            "re-run --overwrite preview and confirm with the updated plan_sha256"
+                        )
+                if existing_nav is not None:
+                    cleaned_reason = str(reason or "").strip()
+                    if enforce_overwrite_guard and not cleaned_reason:
+                        raise ValueError(
+                            "modifying an existing historical NAV record requires a non-empty --reason"
+                        )
+                    if cleaned_reason:
+                        base_details["revision"] = build_nav_revision_record(
+                            reason=cleaned_reason,
+                            writer=effective_issuer or "nav-record",
+                            finality_status=str(finality.get("status") or "manual"),
+                            existing=existing_nav,
+                            proposed_nav_record=nav_record,
+                            plan_sha256=overwrite_plan["plan_sha256"],
+                        )
+            base_details["plan_sha256"] = overwrite_plan["plan_sha256"]
+
         planned_status = "planned" if dry_run else "prepared"
         planned_evidence = self.manager.snapshot_service.evidence(
             normalized_valuation=normalized_valuation,
@@ -259,6 +311,14 @@ class NavRecordService:
             nav_record.details = {
                 **planned_details,
                 "snapshot_preview": preview,
+                **(
+                    {
+                        "overwrite_plan": overwrite_plan,
+                        "plan_sha256": overwrite_plan["plan_sha256"],
+                    }
+                    if overwrite_plan is not None
+                    else {}
+                ),
             }
             return nav_record
 
@@ -607,6 +667,9 @@ class NavRecordService:
         nav_history_snapshot: Optional[tuple[NAVHistory, ...]] = None,
         normalized_valuation: Optional[NormalizedValuationSnapshot] = None,
         snapshot_write_authority: Optional[SnapshotWriteAuthority] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        enforce_overwrite_guard: bool = False,
     ) -> NAVHistory:
         """Serialize history-dependent calculation through durable persistence."""
 
@@ -625,6 +688,9 @@ class NavRecordService:
                 nav_history_snapshot=nav_history_snapshot,
                 normalized_valuation=normalized_valuation,
                 snapshot_write_authority=snapshot_write_authority,
+                reason=reason,
+                expected_plan_sha256=expected_plan_sha256,
+                enforce_overwrite_guard=enforce_overwrite_guard,
             )
         with self._nav_write_locks(account):
             return self._record_nav_impl(
@@ -641,6 +707,9 @@ class NavRecordService:
                 nav_history_snapshot=nav_history_snapshot,
                 normalized_valuation=normalized_valuation,
                 snapshot_write_authority=snapshot_write_authority,
+                reason=reason,
+                expected_plan_sha256=expected_plan_sha256,
+                enforce_overwrite_guard=enforce_overwrite_guard,
             )
 
     def _record_nav_impl(
@@ -658,6 +727,9 @@ class NavRecordService:
         nav_history_snapshot: Optional[tuple[NAVHistory, ...]] = None,
         normalized_valuation: Optional[NormalizedValuationSnapshot] = None,
         snapshot_write_authority: Optional[SnapshotWriteAuthority] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        enforce_overwrite_guard: bool = False,
     ) -> NAVHistory:
         today_value = nav_date or bj_today()
         today = today_value.date() if isinstance(today_value, datetime) else today_value
@@ -948,6 +1020,9 @@ class NavRecordService:
                 overwrite_existing=overwrite_existing,
                 dry_run=dry_run,
                 use_bulk_persist=use_bulk_persist,
+                reason=reason,
+                expected_plan_sha256=expected_plan_sha256,
+                enforce_overwrite_guard=enforce_overwrite_guard,
             )
 
         if persist and not dry_run:

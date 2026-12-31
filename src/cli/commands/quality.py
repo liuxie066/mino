@@ -1,4 +1,4 @@
-"""`mino quality` resource commands (strictly read-only status & local self-check)."""
+"""`mino quality` resource commands (read-only status/check and full-set local refresh)."""
 from __future__ import annotations
 
 import argparse
@@ -8,10 +8,10 @@ from typing import Any, Mapping, Optional
 from src import config
 from src.app.quality.nav_freshness import latest_required_nav_window
 
-from ..formatting import render_csv, render_table
+from ..formatting import render_csv, render_key_values, render_table
 from ..runtime import CliError, build_offline_calendar
 from ..schema import CommandSchema, ParameterSpec, SchemaRegistry
-from ..scope import add_read_account_scope_args, parse_iso_date, resolve_read_account_scope
+from ..scope import AccountScope
 from . import CommandResult
 
 
@@ -24,6 +24,8 @@ VALID_QUALITY_DOMAINS: tuple[str, ...] = (
     "cash_flows",
 )
 
+_QUALITY_SEVERITY_ORDER: tuple[str, ...] = ("blocked", "unavailable", "stale", "ok")
+
 _DOMAIN_AFFECTED_METRICS: dict[str, list[str]] = {
     "holdings": ["valuation.overview", "valuation.allocation", "snapshot"],
     "cash": ["cash.balance", "valuation.overview"],
@@ -34,15 +36,36 @@ _DOMAIN_AFFECTED_METRICS: dict[str, list[str]] = {
 }
 
 
-def _parse_domains_filter(raw: Optional[str]) -> list[str]:
+def _parse_domains_filter(
+    raw_domain: Optional[str],
+    raw_domains: Optional[str],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    warnings: list[dict[str, Any]] = []
+    if raw_domain is not None and raw_domains is not None:
+        raise CliError(
+            "INVALID_ARGUMENTS",
+            "--domain and legacy --domains are mutually exclusive; use --domain",
+            exit_code=2,
+        )
+    raw = raw_domain
+    flag_used = "--domain"
+    if raw_domains is not None:
+        raw = raw_domains
+        flag_used = "--domains"
+        warnings.append({
+            "code": "DEPRECATED_FLAG",
+            "flag": "--domains",
+            "replacement": "--domain",
+            "message": "--domains is a compatibility alias; migrate to --domain",
+        })
     if raw is None:
-        return list(VALID_QUALITY_DOMAINS)
+        return list(VALID_QUALITY_DOMAINS), warnings
     text = str(raw).strip()
     parts = [part.strip().lower() for part in text.split(",") if part.strip()]
     if not parts:
         raise CliError(
             "INVALID_ARGUMENTS",
-            f"--domains must specify at least one domain from {', '.join(VALID_QUALITY_DOMAINS)}",
+            f"{flag_used} must specify at least one domain from {', '.join(VALID_QUALITY_DOMAINS)}",
             exit_code=2,
         )
     deduped = list(dict.fromkeys(parts))
@@ -50,10 +73,194 @@ def _parse_domains_filter(raw: Optional[str]) -> list[str]:
     if invalid:
         raise CliError(
             "INVALID_ARGUMENTS",
-            f"unsupported --domains value(s): {', '.join(invalid)}; expected subset of {', '.join(VALID_QUALITY_DOMAINS)}",
+            f"unsupported {flag_used} value(s): {', '.join(invalid)}; expected subset of {', '.join(VALID_QUALITY_DOMAINS)}",
             exit_code=2,
         )
-    return deduped
+    return deduped, warnings
+
+
+def _add_quality_scope_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("account scope (mutually exclusive)")
+    group.add_argument(
+        "--account",
+        default=None,
+        help="One or more comma-separated account IDs (e.g. demo or alice,bob).",
+    )
+    group.add_argument(
+        "--accounts",
+        default=None,
+        help="Legacy alias for --account (comma-separated account IDs).",
+    )
+    group.add_argument("--group", default=None, help="Account group ID.")
+    group.add_argument(
+        "--all",
+        dest="all_accounts",
+        action="store_true",
+        default=False,
+        help="Include all active (non-archived) accounts (default).",
+    )
+
+
+def _known_account_ids(service: Any) -> set[str]:
+    storage = service.storage
+    if getattr(storage, "backend_name", None) == "sqlite" and hasattr(storage, "accounts"):
+        rows = storage.accounts.list_accounts(include_archived=True)
+        return {str(row["account_id"]) for row in rows}
+    if hasattr(storage, "list_account_sources"):
+        discovery = storage.list_account_sources()
+        return {str(acc) for accs in discovery.sources.values() for acc in accs}
+    return set()
+
+
+def _resolve_quality_scope(
+    args: Any,
+    service: Any,
+) -> tuple[AccountScope, list[dict[str, Any]]]:
+    warnings: list[dict[str, Any]] = []
+    single_or_multi = getattr(args, "account", None)
+    legacy_multi = getattr(args, "accounts", None)
+    group_id = getattr(args, "group", None)
+    all_flag = bool(getattr(args, "all_accounts", False))
+
+    provided = [
+        flag
+        for flag, active in (
+            ("--account", single_or_multi is not None),
+            ("--accounts", legacy_multi is not None),
+            ("--group", group_id is not None),
+            ("--all", all_flag),
+        )
+        if active
+    ]
+    if len(provided) > 1:
+        raise CliError(
+            "INVALID_SCOPE",
+            f"account scope flags are mutually exclusive; got {', '.join(provided)}",
+            exit_code=2,
+            details={"flags": provided},
+        )
+
+    if legacy_multi is not None:
+        warnings.append({
+            "code": "DEPRECATED_FLAG",
+            "flag": "--accounts",
+            "replacement": "--account",
+            "message": "--accounts is a compatibility alias; migrate to --account ID[,ID...]",
+        })
+        raw_accounts = legacy_multi
+        flag_name = "--accounts"
+    else:
+        raw_accounts = single_or_multi
+        flag_name = "--account"
+
+    if raw_accounts is not None:
+        parts = [item.strip() for item in str(raw_accounts).split(",") if item.strip()]
+        deduped = tuple(dict.fromkeys(parts))
+        if not deduped:
+            raise CliError("INVALID_SCOPE", f"{flag_name} must contain at least one account ID", exit_code=2)
+        known = _known_account_ids(service)
+        missing = [acc for acc in deduped if acc not in known]
+        if missing:
+            raise CliError(
+                "ACCOUNT_NOT_FOUND",
+                f"account(s) not found: {', '.join(missing)}",
+                exit_code=1,
+                details={"missing_accounts": missing},
+            )
+        mode = "account" if len(deduped) == 1 else "accounts"
+        return AccountScope(mode=mode, accounts=deduped), warnings
+
+    if group_id is not None:
+        cleaned_group = str(group_id).strip()
+        if not cleaned_group:
+            raise CliError("INVALID_SCOPE", "--group must be non-empty", exit_code=2)
+        group = service.account_group_service(price_fetcher=None).get_group(cleaned_group)["group"]
+        members = tuple(str(acc) for acc in group.get("account_ids") or ())
+        return AccountScope(mode="group", accounts=members, group_id=cleaned_group), warnings
+
+    storage = service.storage
+    if getattr(storage, "backend_name", None) == "sqlite" and hasattr(storage, "accounts"):
+        rows = storage.accounts.list_accounts(include_archived=False)
+        account_ids = tuple(str(row["account_id"]) for row in rows)
+        return AccountScope(mode="all", accounts=account_ids), warnings
+    if hasattr(storage, "list_account_sources"):
+        discovery = storage.list_account_sources()
+        account_ids = tuple(sorted({str(acc) for accs in discovery.sources.values() for acc in accs}))
+        return AccountScope(mode="all", accounts=account_ids), warnings
+    raise CliError(
+        "UNSUPPORTED_STORAGE_BACKEND",
+        "listing accounts requires a supported storage backend",
+        exit_code=1,
+        status="unavailable",
+    )
+
+
+def _reject_removed_as_of(args: Any) -> None:
+    if getattr(args, "as_of", None) is not None:
+        raise CliError(
+            "UNSUPPORTED_OPTION",
+            "--as-of is no longer supported; quality status and check evaluate current state only",
+            exit_code=2,
+            details={"flag": "--as-of"},
+        )
+
+
+def _compute_quality_verdict(
+    checks: list[dict[str, Any]],
+    *,
+    storage_ok: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    counts = {level: 0 for level in _QUALITY_SEVERITY_ORDER}
+    total_gaps = 0
+    total_blockers = 0
+    per_account_statuses: dict[str, set[str]] = {}
+    for check in checks:
+        acc_id = str(check["account_id"])
+        st = str(check.get("status") or "unavailable")
+        per_account_statuses.setdefault(acc_id, set()).add(st)
+        if st in counts:
+            counts[st] += 1
+        total_gaps += len(check.get("gaps") or ())
+        total_blockers += len(check.get("blockers") or ())
+
+    blocked_account_count = 0
+    unavailable_account_count = 0
+    stale_account_count = 0
+    fresh_account_count = 0
+    for acc_statuses in per_account_statuses.values():
+        if "blocked" in acc_statuses:
+            blocked_account_count += 1
+        elif "unavailable" in acc_statuses:
+            unavailable_account_count += 1
+        elif "stale" in acc_statuses:
+            stale_account_count += 1
+        else:
+            fresh_account_count += 1
+
+    if not storage_ok:
+        verdict = "blocked"
+    elif not checks:
+        verdict = "empty"
+    else:
+        verdict = "ok"
+        for level in _QUALITY_SEVERITY_ORDER:
+            if counts[level] > 0:
+                verdict = level
+                break
+
+    summary = {
+        "quality": verdict,
+        "account_count": len(per_account_statuses),
+        "check_count": len(checks),
+        "status_counts": counts,
+        "fresh_account_count": fresh_account_count,
+        "stale_account_count": stale_account_count,
+        "blocked_account_count": blocked_account_count,
+        "unavailable_account_count": unavailable_account_count,
+        "total_gaps": total_gaps,
+        "total_blockers": total_blockers + (0 if storage_ok else 1),
+    }
+    return verdict, summary
 
 
 def _classify_gap_domain(gap_code: str) -> str:
@@ -385,12 +592,12 @@ def _build_domain_checks(
 
         if blockers:
             status = "blocked"
-        elif warnings:
-            status = "stale"
         elif dom == "nav" and acc_report.get("latest_nav_date") is None:
             status = "unavailable"
         elif dom in {"prices", "fx"} and last_ok is None:
             status = "unavailable"
+        elif warnings:
+            status = "stale"
         else:
             status = "ok"
 
@@ -510,8 +717,9 @@ def _configured_local_accounts() -> list[str]:
     return candidates
 
 
-def _resolve_non_sqlite_scope(args: argparse.Namespace) -> tuple[str, tuple[str, ...]]:
+def _resolve_non_sqlite_scope(args: argparse.Namespace) -> tuple[str, tuple[str, ...], list[dict[str, Any]]]:
     """Validate read account scope purely from CLI flags without touching service.storage."""
+    warnings: list[dict[str, Any]] = []
     single = getattr(args, "account", None)
     multi = getattr(args, "accounts", None)
     group_id = getattr(args, "group", None)
@@ -541,12 +749,13 @@ def _resolve_non_sqlite_scope(args: argparse.Namespace) -> tuple[str, tuple[str,
             exit_code=1,
             status="unavailable",
         )
-    if single is not None:
-        cleaned = str(single).strip()
-        if not cleaned:
-            raise CliError("INVALID_SCOPE", "--account must be non-empty", exit_code=2)
-        return "account", (cleaned,)
     if multi is not None:
+        warnings.append({
+            "code": "DEPRECATED_FLAG",
+            "flag": "--accounts",
+            "replacement": "--account",
+            "message": "--accounts is a compatibility alias; migrate to --account ID[,ID...]",
+        })
         parts = [item.strip() for item in str(multi).split(",") if item.strip()]
         deduped = tuple(dict.fromkeys(parts))
         if not deduped:
@@ -555,8 +764,14 @@ def _resolve_non_sqlite_scope(args: argparse.Namespace) -> tuple[str, tuple[str,
                 "--accounts must contain at least one account ID",
                 exit_code=2,
             )
-        return "accounts", deduped
-    return "all", ()
+        return ("account" if len(deduped) == 1 else "accounts"), deduped, warnings
+    if single is not None:
+        parts = [item.strip() for item in str(single).split(",") if item.strip()]
+        deduped = tuple(dict.fromkeys(parts))
+        if not deduped:
+            raise CliError("INVALID_SCOPE", "--account must be non-empty", exit_code=2)
+        return ("account" if len(deduped) == 1 else "accounts"), deduped, warnings
+    return "all", (), warnings
 
 
 def _build_artifact_fallback_checks(
@@ -593,11 +808,21 @@ def _build_artifact_fallback_checks(
             artifact_accounts.append(acc)
 
     explicit_accounts = bool(accounts)
-    target_accounts = (
-        list(accounts)
-        if explicit_accounts
-        else (artifact_accounts or _configured_local_accounts())
-    )
+    configured_local = _configured_local_accounts()
+    if explicit_accounts:
+        if configured_local:
+            known_local = set(artifact_accounts) | set(configured_local)
+            unknown_requested = [acc for acc in accounts if acc not in known_local]
+            if unknown_requested:
+                raise CliError(
+                    "ACCOUNT_NOT_FOUND",
+                    f"account(s) not found in local configuration or quality artifact: {', '.join(unknown_requested)}",
+                    exit_code=1,
+                    details={"missing_accounts": unknown_requested},
+                )
+        target_accounts = list(accounts)
+    else:
+        target_accounts = list(dict.fromkeys([*artifact_accounts, *configured_local]))
     allowed_accounts = set(target_accounts)
 
     grouped: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
@@ -734,14 +959,14 @@ def _run_non_sqlite_artifact_quality(
     args: argparse.Namespace,
     service: Any,
     domains: list[str],
-    run_date: Any,
     cal_meta: Mapping[str, Any],
     storage_backend: str,
     command_name: str,
     fallback_warning_code: str,
+    extra_cli_warnings: list[dict[str, Any]] | None = None,
     include_storage_meta: bool = False,
 ) -> CommandResult:
-    scope_mode, requested_accounts = _resolve_non_sqlite_scope(args)
+    scope_mode, requested_accounts, scope_warnings = _resolve_non_sqlite_scope(args)
     quality_artifact = service.quality_status()
     if not isinstance(quality_artifact, Mapping):
         raise CliError(
@@ -765,45 +990,36 @@ def _run_non_sqlite_artifact_quality(
         )
 
     warnings: list[dict[str, Any]] = [
+        *(extra_cli_warnings or ()),
+        *scope_warnings,
         {
             "code": fallback_warning_code,
             "message": "Read quality data strictly from local quality/status.v1.json without remote Feishu calls.",
         },
         *extra_warnings,
     ]
-    if run_date is not None:
-        artifact_date = checked_at[:10] if len(checked_at) >= 10 else ""
-        if artifact_date and artifact_date != run_date.isoformat():
-            warnings.append({
-                "code": "QUALITY_ARTIFACT_AS_OF_MISMATCH",
-                "requested_as_of": run_date.isoformat(),
-                "artifact_observed_date": artifact_date,
-                "message": (
-                    f"Local quality artifact was observed on {artifact_date}, "
-                    f"which differs from requested --as-of {run_date.isoformat()}."
-                ),
-            })
 
     all_blockers = [
         {"account_id": c["account_id"], "domain": c["domain"], **b}
         for c in checks
         for b in c["blockers"]
     ]
-    any_blocked = any(c["status"] == "blocked" for c in checks)
-    any_degraded = any(c["status"] in {"stale", "unavailable"} for c in checks)
-    overall_status = "partial" if (any_blocked or any_degraded) else "ok"
+    quality_verdict, scoped_summary = _compute_quality_verdict(checks, storage_ok=True)
+    overall_status = "ok" if quality_verdict in {"ok", "empty"} else "partial"
+    summary_payload = scoped_summary
 
     data: dict[str, Any] = {
         "read_only": True,
+        "quality": quality_verdict,
         "calendar_basis": cal_meta["calendar_basis"],
         "calendar_verified": False,
         "accounts": resolved_accounts,
         "domains": domains,
-        "expected_nav_date": run_date.isoformat() if run_date is not None else None,
+        "expected_nav_date": None,
         "checked_at_utc": checked_at,
         "quality_artifact_present": True,
         "checks": checks,
-        "summary": quality_artifact.get("summary"),
+        "summary": summary_payload,
     }
     if include_storage_meta:
         data["storage"] = {
@@ -834,8 +1050,11 @@ def _run_non_sqlite_artifact_quality(
 
 
 def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult:
-    domains = _parse_domains_filter(args.domains)
-    run_date = parse_iso_date(args.as_of, flag_name="--as-of") if args.as_of else None
+    _reject_removed_as_of(args)
+    domains, domain_warnings = _parse_domains_filter(
+        getattr(args, "domain", None),
+        getattr(args, "domains", None),
+    )
 
     # Strictly read-only & offline: uses local configured holidays only, NEVER connects OpenD
     # and NEVER calls refresh_quality_status().
@@ -848,27 +1067,24 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
             args=args,
             service=service,
             domains=domains,
-            run_date=run_date,
             cal_meta=cal_meta,
             storage_backend=storage_backend,
             command_name="mino quality status",
             fallback_warning_code="QUALITY_STATUS_ARTIFACT_FALLBACK",
+            extra_cli_warnings=domain_warnings,
             include_storage_meta=False,
         )
 
+    scope, scope_warnings = _resolve_quality_scope(args, service)
     quality_artifact = service.quality_status()
-    warnings: list[dict[str, Any]] = []
-    scope = resolve_read_account_scope(args, service)
+    warnings: list[dict[str, Any]] = [*scope_warnings, *domain_warnings]
     sync_svc = service.sync_status_service(calendar=offline_cal)
-    if run_date is not None:
-        effective_run_date = run_date
-    else:
-        now_utc = sync_svc.now_utc_factory()
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.replace(tzinfo=UTC)
-        effective_run_date = latest_required_nav_window(now_utc).run_day
+    now_utc = sync_svc.now_utc_factory()
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=UTC)
+    effective_run_date = latest_required_nav_window(now_utc).run_day
     sync_report = sync_svc.get_status(
-        accounts=list(scope.accounts) if scope.accounts else None,
+        accounts=list(scope.accounts),
         run_date=effective_run_date,
     )
 
@@ -878,10 +1094,8 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
     expected_nav_date = sync_report.get("expected_nav_date")
     summary_payload = sync_report.get("summary")
 
-    returned_accounts: set[str] = set()
     account_states: list[dict[str, Any]] = []
     for acc_rep in sync_report.get("accounts") or []:
-        returned_accounts.add(str(acc_rep["account_id"]))
         acc_checks, acc_unverified, acc_state = _build_domain_checks(
             acc_rep,
             domains=domains,
@@ -894,42 +1108,28 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
         checks.extend(acc_checks)
         account_states.append(acc_state)
         any_unverified_gap = any_unverified_gap or acc_unverified
-    summary_payload = _reconcile_summary_with_merged_accounts(
+    reconciled_summary = _reconcile_summary_with_merged_accounts(
         summary_payload,
         account_states=account_states,
     )
 
-    # Never report silent ok/empty when explicitly requested accounts do not exist in storage.
-    if scope.mode in {"account", "accounts"}:
-        for req_acc in scope.accounts:
-            if req_acc not in returned_accounts:
-                warnings.append({
-                    "code": "ACCOUNT_NOT_FOUND",
-                    "account_id": req_acc,
-                    "message": f"Requested account {req_acc!r} was not found in local portfolio storage.",
-                })
-                checks.extend(
-                    _build_missing_account_checks(
-                        req_acc,
-                        domains=domains,
-                        observed_at=checked_at,
-                        code="ACCOUNT_NOT_FOUND_IN_STORAGE",
-                        message=f"Account {req_acc!r} was not found in local portfolio storage.",
-                    )
-                )
+    quality_verdict, scoped_summary = _compute_quality_verdict(checks, storage_ok=True)
+    merged_summary = (
+        {**reconciled_summary, **scoped_summary}
+        if isinstance(reconciled_summary, Mapping)
+        else scoped_summary
+    )
 
-    if not checks:
+    if not checks and scope.mode == "all":
         warnings.append({
             "code": "NO_ACCOUNTS_IN_STORAGE",
             "message": "No accounts found in local portfolio storage.",
         })
         overall_status = "unavailable"
     else:
-        any_blocked = any(c["status"] == "blocked" for c in checks)
-        any_degraded = any(c["status"] in {"stale", "unavailable"} for c in checks)
-        overall_status = "partial" if (any_blocked or any_degraded) else "ok"
+        overall_status = "ok" if quality_verdict in {"ok", "empty"} else "partial"
 
-    if any_unverified_gap:
+    if any_unverified_gap and "nav" in domains:
         warnings.append({
             "code": "OFFLINE_CALENDAR_UNVERIFIED",
             "calendar_basis": cal_meta["calendar_basis"],
@@ -940,6 +1140,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
     return CommandResult(
         data={
             "read_only": True,
+            "quality": quality_verdict,
             "calendar_basis": cal_meta["calendar_basis"],
             "calendar_verified": False,
             "accounts": list(scope.accounts),
@@ -948,7 +1149,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
             "checked_at_utc": checked_at,
             "quality_artifact_present": quality_artifact is not None,
             "checks": checks,
-            "summary": summary_payload,
+            "summary": merged_summary,
         },
         meta={
             "command": "mino quality status",
@@ -966,7 +1167,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
 
 def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     """Pure read-only local storage & freshness self-check (zero writes, zero network/OpenD)."""
-    run_date = parse_iso_date(args.as_of, flag_name="--as-of") if args.as_of else None
+    _reject_removed_as_of(args)
     offline_cal, cal_meta = build_offline_calendar()
     storage_backend = _detect_storage_backend_without_init(service)
 
@@ -975,7 +1176,6 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             args=args,
             service=service,
             domains=list(VALID_QUALITY_DOMAINS),
-            run_date=run_date,
             cal_meta=cal_meta,
             storage_backend=storage_backend,
             command_name="mino quality check",
@@ -983,100 +1183,115 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             include_storage_meta=True,
         )
 
-    scope = resolve_read_account_scope(args, service)
+    scope, scope_warnings = _resolve_quality_scope(args, service)
     storage = service.storage
     backend = str(getattr(storage, "backend_name", "unknown"))
     db_readable = False
     quick_check = "not_applicable"
     schema_version = None
     write_seq = None
+    storage_error: Optional[str] = None
 
     if backend == "sqlite" and hasattr(storage, "connection_manager"):
-        with storage.connection_manager.read_connection() as conn:
-            qc_row = conn.execute("PRAGMA quick_check").fetchone()
-            quick_check = str(qc_row[0]) if qc_row else "unknown"
-            ver_row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
-            seq_row = conn.execute("SELECT value FROM db_meta WHERE key = 'write_seq'").fetchone()
-            schema_version = int(ver_row["v"]) if ver_row and ver_row["v"] is not None else None
-            write_seq = int(seq_row["value"]) if seq_row and seq_row["value"] is not None else None
-            db_readable = quick_check == "ok"
+        try:
+            with storage.connection_manager.read_connection() as conn:
+                qc_row = conn.execute("PRAGMA quick_check").fetchone()
+                quick_check = str(qc_row[0]) if qc_row else "unknown"
+                ver_row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+                seq_row = conn.execute("SELECT value FROM db_meta WHERE key = 'write_seq'").fetchone()
+                schema_version = int(ver_row["v"]) if ver_row and ver_row["v"] is not None else None
+                write_seq = int(seq_row["value"]) if seq_row and seq_row["value"] is not None else None
+                if quick_check != "ok":
+                    db_readable = False
+                    storage_error = f"SQLite quick_check failed: {quick_check}"
+                elif schema_version is None:
+                    db_readable = False
+                    storage_error = "SQLite schema_migrations is empty (uninitialized or corrupted schema)"
+                elif write_seq is None:
+                    db_readable = False
+                    storage_error = "SQLite db_meta is missing required 'write_seq' row"
+                else:
+                    db_readable = True
+        except Exception as exc:
+            db_readable = False
+            quick_check = "error"
+            storage_error = str(exc) or exc.__class__.__name__
+    else:
+        db_readable = True
 
     quality_artifact = service.quality_status()
-    sync_svc = service.sync_status_service(calendar=offline_cal)
-    if run_date is not None:
-        effective_run_date = run_date
-    else:
+    checked_at = ""
+    expected_nav_date = None
+    checks: list[dict[str, Any]] = []
+    any_unverified_gap = False
+    reconciled_summary: Any = None
+    try:
+        sync_svc = service.sync_status_service(calendar=offline_cal)
         now_utc = sync_svc.now_utc_factory()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=UTC)
         effective_run_date = latest_required_nav_window(now_utc).run_day
-    sync_report = sync_svc.get_status(
-        accounts=list(scope.accounts) if scope.accounts else None,
-        run_date=effective_run_date,
-    )
-    checked_at = str(sync_report.get("checked_at_utc") or "")
-    expected_nav_date = sync_report.get("expected_nav_date")
-    checks: list[dict[str, Any]] = []
-    any_unverified_gap = False
-    returned_accounts: set[str] = set()
-    account_states: list[dict[str, Any]] = []
-    for acc_rep in sync_report.get("accounts") or []:
-        returned_accounts.add(str(acc_rep["account_id"]))
-        acc_checks, acc_unverified, acc_state = _build_domain_checks(
-            acc_rep,
-            domains=list(VALID_QUALITY_DOMAINS),
-            checked_at_utc=checked_at,
-            quality_artifact=quality_artifact,
-            cal_meta=cal_meta,
-            query_expected_nav_date=expected_nav_date,
-            offline_cal=offline_cal,
+        sync_report = sync_svc.get_status(
+            accounts=list(scope.accounts),
+            run_date=effective_run_date,
         )
-        checks.extend(acc_checks)
-        account_states.append(acc_state)
-        any_unverified_gap = any_unverified_gap or acc_unverified
-    summary_payload = _reconcile_summary_with_merged_accounts(
-        sync_report.get("summary"),
-        account_states=account_states,
-    )
-
-    warnings: list[dict[str, Any]] = []
-    if scope.mode in {"account", "accounts"}:
-        for req_acc in scope.accounts:
-            if req_acc not in returned_accounts:
-                warnings.append({
-                    "code": "ACCOUNT_NOT_FOUND",
-                    "account_id": req_acc,
-                    "message": f"Requested account {req_acc!r} was not found in local portfolio storage.",
-                })
-                checks.extend(
-                    _build_missing_account_checks(
-                        req_acc,
-                        domains=list(VALID_QUALITY_DOMAINS),
-                        observed_at=checked_at,
-                        code="ACCOUNT_NOT_FOUND_IN_STORAGE",
-                        message=f"Account {req_acc!r} was not found in local portfolio storage.",
-                    )
-                )
+        checked_at = str(sync_report.get("checked_at_utc") or "")
+        expected_nav_date = sync_report.get("expected_nav_date")
+        account_states: list[dict[str, Any]] = []
+        for acc_rep in sync_report.get("accounts") or []:
+            acc_checks, acc_unverified, acc_state = _build_domain_checks(
+                acc_rep,
+                domains=list(VALID_QUALITY_DOMAINS),
+                checked_at_utc=checked_at,
+                quality_artifact=quality_artifact,
+                cal_meta=cal_meta,
+                query_expected_nav_date=expected_nav_date,
+                offline_cal=offline_cal,
+            )
+            checks.extend(acc_checks)
+            account_states.append(acc_state)
+            any_unverified_gap = any_unverified_gap or acc_unverified
+        reconciled_summary = _reconcile_summary_with_merged_accounts(
+            sync_report.get("summary"),
+            account_states=account_states,
+        )
+    except Exception as exc:
+        db_readable = False
+        storage_error = storage_error or (str(exc) or exc.__class__.__name__)
 
     all_blockers = [
         {"account_id": c["account_id"], "domain": c["domain"], **b}
         for c in checks
         for b in c["blockers"]
     ]
-    if not checks:
+    if not db_readable:
+        all_blockers.insert(
+            0,
+            {
+                "account_id": None,
+                "domain": "storage",
+                "code": "STORAGE_UNREADABLE",
+                "severity": "blocker",
+                "message": storage_error or "local storage readability or integrity check failed",
+            },
+        )
+
+    quality_verdict, scoped_summary = _compute_quality_verdict(checks, storage_ok=db_readable)
+    merged_summary = (
+        {**reconciled_summary, **scoped_summary}
+        if isinstance(reconciled_summary, Mapping)
+        else scoped_summary
+    )
+
+    warnings: list[dict[str, Any]] = [*scope_warnings]
+    if not checks and db_readable and scope.mode == "all":
         warnings.append({
             "code": "NO_ACCOUNTS_IN_STORAGE",
             "message": "No accounts found in local portfolio storage.",
         })
         status = "unavailable"
     else:
-        any_blocked = any(c["status"] == "blocked" for c in checks)
-        any_degraded = any(c["status"] in {"stale", "unavailable"} for c in checks)
-        status = (
-            "ok"
-            if (db_readable and not all_blockers and not any_blocked and not any_degraded)
-            else "partial"
-        )
+        status = "ok" if quality_verdict in {"ok", "empty"} else "partial"
 
     if any_unverified_gap:
         warnings.append({
@@ -1089,6 +1304,7 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     return CommandResult(
         data={
             "read_only": True,
+            "quality": quality_verdict,
             "calendar_basis": cal_meta["calendar_basis"],
             "calendar_verified": False,
             "storage": {
@@ -1097,13 +1313,14 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
                 "quick_check": quick_check,
                 "schema_version": schema_version,
                 "write_seq": write_seq,
+                **({"error": storage_error} if storage_error else {}),
             },
             "accounts": list(scope.accounts),
             "expected_nav_date": expected_nav_date,
             "checked_at_utc": checked_at,
             "blockers": all_blockers,
             "checks": checks,
-            "summary": summary_payload,
+            "summary": merged_summary,
         },
         meta={
             "command": "mino quality check",
@@ -1119,8 +1336,48 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     )
 
 
+def _cmd_quality_refresh(args: argparse.Namespace, service: Any) -> CommandResult:
+    """Build and atomically replace the local quality artifact for the full configured account set."""
+    try:
+        accounts, accounts_source = config.resolve_quality_accounts_with_source()
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        raise CliError(
+            "INVALID_QUALITY_CONFIG",
+            str(exc),
+            exit_code=1,
+            details={"key": "quality.accounts"},
+        ) from exc
+    payload = service.refresh_quality_status(accounts=accounts)
+    if isinstance(payload, Mapping) and payload.get("success") is False:
+        raise CliError(
+            str(payload.get("code") or payload.get("error_code") or "QUALITY_REFRESH_FAILED"),
+            str(payload.get("error") or "failed to refresh quality status artifact"),
+            exit_code=1,
+        )
+    data = {
+        "refreshed": True,
+        "accounts": accounts,
+        "accounts_source": accounts_source,
+        **(dict(payload) if isinstance(payload, Mapping) else {"result": payload}),
+    }
+    return CommandResult(
+        data=data,
+        meta={
+            "command": "mino quality refresh",
+            "accounts_source": accounts_source,
+        },
+        table_renderer=lambda env: render_key_values([
+            ("refreshed", (env.get("data") or {}).get("refreshed")),
+            ("accounts", ",".join((env.get("data") or {}).get("accounts") or ())),
+            ("accounts_source", (env.get("data") or {}).get("accounts_source")),
+            ("observed_at_utc", (env.get("data") or {}).get("observed_at_utc")),
+            ("runtime_status", ((env.get("data") or {}).get("runtime") or {}).get("status")),
+        ]),
+    )
+
+
 def _register_schemas(registry: SchemaRegistry) -> None:
-    registry.register_resource("quality", "Strictly read-only data quality status and local freshness/integrity self-checks.")
+    registry.register_resource("quality", "Data quality status, local self-check, and full-set artifact refresh.")
     registry.register_command(
         CommandSchema(
             resource="quality",
@@ -1129,33 +1386,44 @@ def _register_schemas(registry: SchemaRegistry) -> None:
             mutating=False,
             requires_confirmation=False,
             parameters=(
-                ParameterSpec("account", ("--account",), "string", description="Single account ID.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("accounts", ("--accounts",), "string", description="Comma-separated account IDs.", mutually_exclusive_group="account_scope"),
+                ParameterSpec("account", ("--account",), "string", description="One or more comma-separated account IDs.", mutually_exclusive_group="account_scope"),
+                ParameterSpec("accounts", ("--accounts",), "string", description="Legacy alias for --account.", mutually_exclusive_group="account_scope"),
                 ParameterSpec("group", ("--group",), "string", description="Account group ID.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("all", ("--all",), "boolean", default=False, description="Include all active accounts.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("as_of", ("--as-of",), "date", description="Evaluation date (YYYY-MM-DD)."),
-                ParameterSpec("domains", ("--domains",), "string", description="Comma-separated domains subset of holdings,cash,prices,fx,nav,cash_flows."),
+                ParameterSpec("all", ("--all",), "boolean", default=False, description="Include all active accounts (default).", mutually_exclusive_group="account_scope"),
+                ParameterSpec("domain", ("--domain",), "string", description="Comma-separated domains subset of holdings,cash,prices,fx,nav,cash_flows."),
+                ParameterSpec("domains", ("--domains",), "string", description="Legacy alias for --domain."),
             ),
-            response_schema={"type": "object", "required": ["read_only", "calendar_basis", "calendar_verified", "accounts", "domains", "checks"]},
-            examples=("mino quality status --all --json", "mino quality status --account demo --domains holdings,nav --json"),
+            response_schema={"type": "object", "required": ["read_only", "quality", "calendar_basis", "calendar_verified", "accounts", "domains", "checks", "summary"]},
+            examples=("mino quality status --all --json", "mino quality status --account demo --domain holdings,nav --json"),
         )
     )
     registry.register_command(
         CommandSchema(
             resource="quality",
             action="check",
-            description="Pure read-only local SQLite readability, freshness, and gap self-check using offline local calendar (zero writes, zero network/OpenD).",
+            description="Pure read-only local storage readability, freshness, and full-domain gap self-check using offline local calendar (zero writes, zero network/OpenD).",
             mutating=False,
             requires_confirmation=False,
             parameters=(
-                ParameterSpec("account", ("--account",), "string", description="Single account ID.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("accounts", ("--accounts",), "string", description="Comma-separated account IDs.", mutually_exclusive_group="account_scope"),
+                ParameterSpec("account", ("--account",), "string", description="One or more comma-separated account IDs.", mutually_exclusive_group="account_scope"),
+                ParameterSpec("accounts", ("--accounts",), "string", description="Legacy alias for --account.", mutually_exclusive_group="account_scope"),
                 ParameterSpec("group", ("--group",), "string", description="Account group ID.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("all", ("--all",), "boolean", default=False, description="Include all active accounts.", mutually_exclusive_group="account_scope"),
-                ParameterSpec("as_of", ("--as-of",), "date", description="Evaluation date (YYYY-MM-DD)."),
+                ParameterSpec("all", ("--all",), "boolean", default=False, description="Include all active accounts (default).", mutually_exclusive_group="account_scope"),
             ),
-            response_schema={"type": "object", "required": ["read_only", "calendar_basis", "calendar_verified", "storage", "accounts", "checks", "blockers"]},
+            response_schema={"type": "object", "required": ["read_only", "quality", "calendar_basis", "calendar_verified", "storage", "accounts", "checks", "blockers", "summary"]},
             examples=("mino quality check --all --json",),
+        )
+    )
+    registry.register_command(
+        CommandSchema(
+            resource="quality",
+            action="refresh",
+            description="Rebuild and atomically publish the local quality artifact for the complete configured quality.accounts set (no account/domain filter; does not mutate business data).",
+            mutating=False,
+            requires_confirmation=False,
+            parameters=(),
+            response_schema={"type": "object", "required": ["refreshed", "accounts", "accounts_source"]},
+            examples=("mino quality refresh --json",),
         )
     )
 
@@ -1169,17 +1437,21 @@ def register_quality_resource(
     parser = subparsers.add_parser(
         "quality",
         parents=[shared_parent],
-        help="Read-only data quality status and local self-check.",
+        help="Data quality status, local self-check, and full-set artifact refresh.",
     )
     sub = parser.add_subparsers(dest="action", title="actions", metavar="<action>")
 
     p_st = sub.add_parser("status", parents=[shared_parent], help="Show read-only data quality status.")
-    add_read_account_scope_args(p_st)
-    p_st.add_argument("--as-of", default=None, help="Evaluation date (YYYY-MM-DD).")
-    p_st.add_argument("--domains", default=None, help="Comma-separated domains filter.")
+    _add_quality_scope_args(p_st)
+    p_st.add_argument("--domain", default=None, help="Comma-separated domains filter.")
+    p_st.add_argument("--domains", default=None, help="Legacy alias for --domain.")
+    p_st.add_argument("--as-of", default=None, help=argparse.SUPPRESS)
     p_st.set_defaults(handler=_cmd_quality_status)
 
     p_ck = sub.add_parser("check", parents=[shared_parent], help="Run read-only local storage and gap self-check.")
-    add_read_account_scope_args(p_ck)
-    p_ck.add_argument("--as-of", default=None, help="Evaluation date (YYYY-MM-DD).")
+    _add_quality_scope_args(p_ck)
+    p_ck.add_argument("--as-of", default=None, help=argparse.SUPPRESS)
     p_ck.set_defaults(handler=_cmd_quality_check)
+
+    p_rf = sub.add_parser("refresh", parents=[shared_parent], help="Rebuild and atomically publish local quality artifact for full configured scope.")
+    p_rf.set_defaults(handler=_cmd_quality_refresh)

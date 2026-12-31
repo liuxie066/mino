@@ -246,18 +246,32 @@ _CANONICAL_FOR_ALIAS = {
 
 OPERATOR_CONFIG_KEYS = (
     "account",
+    "initial_value",
+    "start_year",
     "data.dir",
+    "operation_state.db_path",
     "storage.backend",
     "storage.sqlite.path",
     "notifications.feishu.enabled",
+    "nav.accounts",
+    "nav.holidays",
     "cash_flow.effects.cutover_date",
     "cash_flow.effects.db_path",
     "service.host",
     "service.port",
     "service.url",
+    "service.timeout",
+    "service.execution",
+    "cli.execution",
+    "service.backup_quiesce.enabled",
     "service.lynx_api.enabled",
     "service.lynx_api.bind_host",
     "service.lynx_api.bind_port",
+    "service.lynx_api.allowed_cidrs",
+    "service.lynx_api.token",
+    "service.lynx_api.secondary_token",
+    "service.lynx_api.read_token",
+    "service.lynx_api.read_secondary_token",
     "quality.read_token",
     "quality.instance_id",
     "quality.accounts",
@@ -265,9 +279,12 @@ OPERATOR_CONFIG_KEYS = (
     "report.reports_dir",
     "report.publish_root",
     "report.sync_futu_cash_mmf",
+    "futu.listener.mode",
     "futu.opend.host",
     "futu.opend.port",
     "futu.profiles",
+    "holdings.change_monitor.enabled",
+    "holdings.change_monitor.accounts",
     "feishu.agent.app_id",
     "feishu.agent.app_secret",
     "feishu.agent.open_id",
@@ -361,23 +378,36 @@ NON_DISCLOSABLE_KEYS = {
 
 OPERATOR_DEFAULTS: Dict[str, Any] = {
     "account": "default",
+    "initial_value": 0,
+    "start_year": 2024,
     "data.dir": str(Path.home() / ".mino" / "data"),
     "storage.backend": "feishu",
     "storage.sqlite.path": "",
     "notifications.feishu.enabled": True,
+    "nav.accounts": None,
+    "nav.holidays": [],
     "service.host": "127.0.0.1",
     "service.port": 8765,
     "service.url": "",
+    "service.timeout": 0.5,
+    "service.execution": None,
+    "cli.execution": None,
+    "service.backup_quiesce.enabled": False,
     "service.lynx_api.enabled": False,
+    "service.lynx_api.bind_port": 8766,
+    "service.lynx_api.allowed_cidrs": ["127.0.0.1/32", "::1/128", "100.64.0.0/10"],
     "quality.instance_id": "mino-local",
     "quality.accounts": [],
     "quality.onboarded": False,
     "report.reports_dir": "reports",
     "report.publish_root": "../prototypes",
     "report.sync_futu_cash_mmf": False,
+    "futu.listener.mode": "off",
     "futu.opend.host": "127.0.0.1",
     "futu.opend.port": 11111,
     "futu.profiles": {},
+    "holdings.change_monitor.enabled": False,
+    "holdings.change_monitor.accounts": [],
     "feishu.connect_timeout": 5.0,
     "feishu.read_timeout": 30.0,
 }
@@ -842,6 +872,38 @@ def parse_explicit_nav_accounts(raw: Any) -> tuple[list[str], Optional[str]]:
     return [], "invalid"
 
 
+_VALID_FUTU_TRD_ENVS: frozenset[str] = frozenset({"REAL", "SIMULATE"})
+_SUPPORTED_FUTU_SYNC_TRD_MARKETS: frozenset[str] = frozenset({"HK", "US"})
+_VALID_FUTU_TRD_MARKETS: frozenset[str] = frozenset(
+    {
+        "HK",
+        "US",
+        "CN",
+        "HKCC",
+        "SG",
+        "JP",
+        "AU",
+        "MY",
+        "CA",
+        "FX",
+        "FUTURES",
+        "FUTURES_SIMULATE_HK",
+        "FUTURES_SIMULATE_US",
+        "FUTURES_SIMULATE_SG",
+        "FUTURES_SIMULATE_JP",
+    }
+)
+
+
+class FutuProfileConflictError(ValueError):
+    """Raised when futu.profiles contains case-variant duplicate keys or duplicate broker acc_id."""
+
+    def __init__(self, message: str, *, account: str, conflicting_account: str):
+        self.account = account
+        self.conflicting_account = conflicting_account
+        super().__init__(message)
+
+
 def get_futu_profile(account: str) -> Dict[str, Any]:
     """Return one explicit PM-account -> OpenD profile mapping.
 
@@ -851,11 +913,25 @@ def get_futu_profile(account: str) -> Dict[str, Any]:
     profiles = get("futu.profiles", {})
     if not isinstance(profiles, dict):
         raise ValueError("futu.profiles must be a mapping keyed by PM account")
-    raw = profiles.get(str(account))
+    target_key = str(account)
+    target_norm = target_key.strip().lower()
+    case_matches = [str(k) for k in profiles if str(k).strip().lower() == target_norm]
+    if len(case_matches) > 1:
+        other = next((k for k in sorted(case_matches) if k != target_key), sorted(case_matches)[0])
+        raise FutuProfileConflictError(
+            f"conflicting case-variant futu.profiles keys for account={account}: {', '.join(sorted(case_matches))}",
+            account=target_key,
+            conflicting_account=other,
+        )
+    raw = profiles.get(target_key)
     if not isinstance(raw, dict):
         raise ValueError(f"missing futu.profiles mapping for account={account}")
     required = ("host", "port", "acc_id", "trd_env", "trd_market")
-    missing = [key for key in required if raw.get(key) in (None, "")]
+    missing = [
+        key
+        for key in required
+        if raw.get(key) is None or (isinstance(raw.get(key), str) and not raw.get(key).strip())
+    ]
     if missing:
         raise ValueError(
             f"incomplete futu.profiles.{account}: missing {', '.join(missing)}"
@@ -866,16 +942,80 @@ def get_futu_profile(account: str) -> Dict[str, Any]:
     acc_id = _parse_strict_positive_int(raw["acc_id"])
     if acc_id is None:
         raise ValueError(f"futu.profiles.{account}.acc_id must be a positive integer")
+    trd_env = str(raw["trd_env"]).strip().upper()
+    if trd_env not in _VALID_FUTU_TRD_ENVS:
+        raise ValueError(
+            f"futu.profiles.{account}.trd_env must be one of {sorted(_VALID_FUTU_TRD_ENVS)}, got {raw['trd_env']!r}"
+        )
+    trd_market = str(raw["trd_market"]).strip().upper()
+    if trd_market not in _VALID_FUTU_TRD_MARKETS:
+        raise ValueError(
+            f"futu.profiles.{account}.trd_market is invalid: {raw['trd_market']!r}"
+        )
     profile = {
         "host": str(raw["host"]).strip(),
         "port": port,
         "acc_id": acc_id,
-        "trd_env": str(raw["trd_env"]).upper(),
-        "trd_market": str(raw["trd_market"]).upper(),
+        "trd_env": trd_env,
+        "trd_market": trd_market,
     }
     if not profile["host"]:
         raise ValueError(f"futu.profiles.{account}.host must be explicit")
     return profile
+
+
+def validate_unique_futu_profile(
+    account: str,
+    *,
+    require_real_env: bool = True,
+    require_supported_sync_market: bool = True,
+) -> Dict[str, Any]:
+    """Validate that account has one valid, unambiguous, non-conflicting explicit Futu profile."""
+    if require_real_env:
+        settings = get_futu_account_settings(account)
+    else:
+        profile = get_futu_profile(account)
+        settings = {
+            "account": str(account).strip().lower(),
+            "acc_id": int(profile["acc_id"]),
+            "host": profile["host"],
+            "port": profile["port"],
+            "trd_env": profile["trd_env"],
+            "trd_market": profile["trd_market"],
+        }
+
+    raw_profiles = get("futu.profiles", {})
+    if isinstance(raw_profiles, dict):
+        target_key = str(account)
+        target_norm = target_key.strip().lower()
+        target_acc_id = settings["acc_id"]
+        for other_key in sorted(str(k) for k in raw_profiles):
+            if other_key == target_key:
+                continue
+            if other_key.strip().lower() == target_norm:
+                raise FutuProfileConflictError(
+                    f"Futu profile for account {account!r} conflicts with case-variant key {other_key!r}",
+                    account=target_key,
+                    conflicting_account=other_key,
+                )
+            raw_other = raw_profiles.get(other_key)
+            if not isinstance(raw_other, dict):
+                continue
+            other_acc_id = _parse_strict_positive_int(raw_other.get("acc_id"))
+            if other_acc_id is not None and other_acc_id == target_acc_id:
+                raise FutuProfileConflictError(
+                    f"Futu profile for account {account!r} conflicts with {other_key!r} (duplicate broker acc_id)",
+                    account=target_key,
+                    conflicting_account=other_key,
+                )
+    if require_supported_sync_market:
+        trd_market = str(settings.get("trd_market") or "").strip().upper()
+        if trd_market not in _SUPPORTED_FUTU_SYNC_TRD_MARKETS:
+            raise ValueError(
+                f"unsupported Futu sync trade market for account={account}: {settings.get('trd_market')!r} "
+                f"(supported sync markets: {', '.join(sorted(_SUPPORTED_FUTU_SYNC_TRD_MARKETS))})"
+            )
+    return settings
 
 
 def _futu_profile_fingerprint(profile: Dict[str, Any]) -> str:
@@ -896,14 +1036,11 @@ def _futu_profile_fingerprint(profile: Dict[str, Any]) -> str:
 
 def _redact_value(key: str, value: Any) -> Any:
     if value in (None, ""):
-        return value
+        return None if key in SECRET_KEYS else value
     if key == "futu.profiles":
         return sorted(str(account) for account in value) if isinstance(value, dict) else "***"
     if key in SECRET_KEYS:
-        text = str(value)
-        if len(text) <= 6:
-            return "***"
-        return f"{text[:3]}...{text[-3:]}"
+        return "***"
     return value
 
 
@@ -986,9 +1123,154 @@ def _source_warnings(key: str, source: str) -> list[Dict[str, Any]]:
     return warnings
 
 
-def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True) -> Dict[str, Any]:
-    """Return operator-facing effective configuration with source metadata."""
-    selected_keys = tuple(keys or OPERATOR_CONFIG_KEYS)
+_KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        *OPERATOR_CONFIG_KEYS,
+        *ENV_MAP.keys(),
+        *OPERATOR_DEFAULTS.keys(),
+        *SECRET_KEYS,
+        *NON_DISCLOSABLE_KEYS,
+    }
+)
+
+
+def _overridden_sources_for_key(key: str, winning_source: str) -> list[str]:
+    """Collect configured sources for key other than the winning source."""
+    canonical_key = _CANONICAL_FOR_ALIAS.get(key, key)
+    sources: list[str] = []
+    candidate_keys = (
+        canonical_key,
+        *CANONICAL_CONFIG_ALIASES.get(canonical_key, ()),
+    )
+    for idx, cand_key in enumerate(candidate_keys):
+        legacy = idx > 0
+        env_key = ENV_MAP.get(cand_key)
+        if env_key and os.environ.get(env_key) not in (None, ""):
+            sources.append(f"{'legacy-' if legacy else ''}env:{env_key}")
+        for leg_env in LEGACY_ENV_ALIASES.get(cand_key, ()):
+            if os.environ.get(leg_env) not in (None, ""):
+                sources.append(f"legacy-env:{leg_env}")
+        for fb_env in ENV_FALLBACKS.get(cand_key, ()):
+            if os.environ.get(fb_env) not in (None, ""):
+                sources.append(f"legacy-env:{fb_env}")
+        file_val, found = _raw_file_value(cand_key)
+        if found and file_val not in (None, ""):
+            prefix = "legacy-file" if legacy else "file"
+            sources.append(f"{prefix}:{get_config_file()}")
+    if canonical_key in FEISHU_SECRET_CREDENTIALS and winning_source.startswith("credential:"):
+        for shadow in _plaintext_shadow_sources(canonical_key):
+            sources.append(shadow)
+    return [src for src in dict.fromkeys(sources) if src != winning_source]
+
+
+def _key_explicitly_set(key: str) -> bool:
+    """Return True if key is explicitly specified in env, credentials, or config file (preserving False and 0)."""
+    canonical_key = _CANONICAL_FOR_ALIAS.get(key, key)
+    for cand_key in (canonical_key, *CANONICAL_CONFIG_ALIASES.get(canonical_key, ())):
+        env_key = ENV_MAP.get(cand_key)
+        if env_key and env_key in os.environ and os.environ[env_key] != "":
+            return True
+        for leg_env in LEGACY_ENV_ALIASES.get(cand_key, ()):
+            if leg_env in os.environ and os.environ[leg_env] != "":
+                return True
+        for fb_env in ENV_FALLBACKS.get(cand_key, ()):
+            if fb_env in os.environ and os.environ[fb_env] != "":
+                return True
+        file_val, found = _raw_file_value(cand_key)
+        if found and file_val not in (None, ""):
+            return True
+    return False
+
+
+def inspect_config(
+    *,
+    keys: Optional[Iterable[str]] = None,
+    include_all: bool = False,
+    redact: bool = True,
+) -> Dict[str, Any]:
+    """Return operator-facing effective configuration with source metadata.
+
+    - Default (keys=None, include_all=False): lists explicitly configured keys only
+      (preserving False and 0) plus any errored/conflicting keys.
+    - include_all=True: lists all supported OPERATOR_CONFIG_KEYS.
+    - keys=[...]: exact match; unknown keys fail with UNKNOWN_CONFIG_KEY.
+    - Corrupt config files fail overall; missing config files resolve defaults.
+    - Sensitive keys never disclose plaintext or value fragments even if redact=False.
+    """
+    try:
+        config_file = get_config_file()
+    except ConfigEnvConflictError as exc:
+        return {
+            "success": False,
+            "code": exc.code,
+            "error": str(exc),
+            "config_file": None,
+            "config_format": None,
+            "config_file_exists": False,
+            "config_file_env": CONFIG_FILE_ENV,
+            "values": {},
+            "issues": [exc.as_issue()],
+            "warnings": [],
+        }
+
+    config_file_exists = config_file.exists()
+    if config_file_exists:
+        try:
+            _load_structured_config(config_file)
+        except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError):
+            return {
+                "success": False,
+                "code": "INVALID_CONFIG_FILE",
+                "error": "config file is unreadable or invalid",
+                "config_file": str(config_file),
+                "config_format": config_file.suffix.lower().lstrip(".") or "yaml",
+                "config_file_exists": True,
+                "config_file_env": CONFIG_FILE_ENV,
+                "values": {},
+                "issues": [{"key": "config.file", "error": "config file is unreadable or invalid"}],
+                "warnings": [],
+            }
+
+    requested_keys: Optional[list[str]] = None
+    if keys is not None:
+        requested_keys = [str(k).strip() for k in keys if str(k).strip()]
+        if not requested_keys:
+            return {
+                "success": False,
+                "code": "INVALID_ARGUMENTS",
+                "error": "--key must specify at least one config key",
+                "config_file": str(config_file),
+                "config_format": config_file.suffix.lower().lstrip(".") or "yaml",
+                "config_file_exists": config_file_exists,
+                "config_file_env": CONFIG_FILE_ENV,
+                "values": {},
+                "issues": [{"key": "--key", "error": "empty key list"}],
+                "warnings": [],
+            }
+        unknown_keys = [k for k in requested_keys if k not in _KNOWN_CONFIG_KEYS]
+        if unknown_keys:
+            return {
+                "success": False,
+                "code": "UNKNOWN_CONFIG_KEY",
+                "error": f"unknown config key(s): {', '.join(unknown_keys)}",
+                "unknown_keys": unknown_keys,
+                "config_file": str(config_file),
+                "config_format": config_file.suffix.lower().lstrip(".") or "yaml",
+                "config_file_exists": config_file_exists,
+                "config_file_env": CONFIG_FILE_ENV,
+                "values": {},
+                "issues": [{"key": k, "error": "unknown config key"} for k in unknown_keys],
+                "warnings": [],
+            }
+        scope = "keys"
+        selected_keys = tuple(dict.fromkeys(requested_keys))
+    elif include_all:
+        scope = "all"
+        selected_keys = OPERATOR_CONFIG_KEYS
+    else:
+        scope = "explicit"
+        selected_keys = OPERATOR_CONFIG_KEYS
+
     values: Dict[str, Dict[str, Any]] = {}
     issues: list[Dict[str, Any]] = []
     warnings: list[Dict[str, Any]] = []
@@ -996,11 +1278,70 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
     try:
         effective_backend = get_storage_backend()
         backend_error: Optional[str] = None
+        backend_error_status = "invalid"
+    except ConfigEnvConflictError as exc:
+        effective_backend = None
+        backend_error = exc.code
+        backend_error_status = "conflict"
     except ValueError as exc:
-        effective_backend = "feishu"
+        effective_backend = None
         backend_error = str(exc)
+        backend_error_status = "invalid"
+
+    default_data_dir_value = (
+        str(Path(os.environ[DEFAULT_DATA_DIR_ENV]).expanduser())
+        if os.environ.get(DEFAULT_DATA_DIR_ENV)
+        else str(default_data_dir())
+    )
+    data_dir_error: Optional[str] = None
+    try:
+        _dd_val, _dd_src = get_with_source("data.dir", default_data_dir_value)
+        resolved_data_dir = Path(str(_dd_val)).expanduser() if _dd_val else Path(default_data_dir_value)
+        if not resolved_data_dir.is_absolute():
+            resolved_data_dir = _PROJECT_ROOT / resolved_data_dir
+    except ConfigEnvConflictError as exc:
+        data_dir_error = exc.code
+        resolved_data_dir = None
+
+    service_host_error: Optional[str] = None
+    service_port_error: Optional[str] = None
+    try:
+        resolved_host, _ = get_with_source("service.host", OPERATOR_DEFAULTS["service.host"])
+    except ConfigEnvConflictError as exc:
+        service_host_error = exc.code
+        resolved_host = None
+    service_port_zero_fallback = False
+    try:
+        raw_port, _ = get_with_source("service.port", OPERATOR_DEFAULTS["service.port"])
+        if raw_port not in (None, ""):
+            if isinstance(raw_port, bool):
+                service_port_error = f"invalid service.port: {raw_port!r}"
+                resolved_port = None
+            else:
+                try:
+                    resolved_port = int(raw_port)
+                except (TypeError, ValueError):
+                    service_port_error = f"invalid service.port: {raw_port!r}"
+                    resolved_port = None
+                else:
+                    if resolved_port == 0:
+                        service_port_zero_fallback = True
+                    elif resolved_port < 0 or resolved_port > 65535:
+                        service_port_error = f"service.port must be between 1 and 65535, got {resolved_port!r}"
+                        resolved_port = None
+        else:
+            resolved_port = OPERATOR_DEFAULTS["service.port"]
+    except ConfigEnvConflictError as exc:
+        service_port_error = exc.code
+        resolved_port = None
+    effective_service_port = (
+        OPERATOR_DEFAULTS["service.port"]
+        if service_port_zero_fallback
+        else resolved_port
+    )
 
     for key in selected_keys:
+        is_sensitive = key in SECRET_KEYS
         if key == "storage.backend" and backend_error is not None:
             issues.append(
                 {
@@ -1011,23 +1352,193 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
             )
             values[key] = {
                 "value": None,
+                "default": OPERATOR_DEFAULTS.get(key),
                 "source": "error",
+                "overridden_sources": [],
                 "env": ENV_MAP.get(key),
                 "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
                 "set": False,
+                "configured": False,
+                "sensitive": False,
+                "status": backend_error_status,
                 "error": backend_error,
             }
             continue
-        effective_default = (
+
+        if key == "notifications.feishu.enabled":
+            _, explicit_notif = _notifications_explicitly_configured()
+            if not explicit_notif and backend_error is not None:
+                if scope != "explicit":
+                    values[key] = {
+                        "value": "unknown",
+                        "default": "unknown",
+                        "source": "unknown",
+                        "overridden_sources": [],
+                        "env": ENV_MAP.get(key),
+                        "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                        "set": False,
+                        "configured": False,
+                        "sensitive": False,
+                        "status": "unknown",
+                        "reason": "depends on invalid storage.backend",
+                    }
+                continue
+
+        if key == "storage.sqlite.path":
+            explicit_sqlite_path = _key_explicitly_set("storage.sqlite.path")
+            if not explicit_sqlite_path and (backend_error is not None or data_dir_error is not None):
+                if scope != "explicit":
+                    values[key] = {
+                        "value": "unknown",
+                        "default": "unknown",
+                        "source": "unknown",
+                        "overridden_sources": [],
+                        "env": ENV_MAP.get(key),
+                        "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                        "set": False,
+                        "configured": False,
+                        "sensitive": False,
+                        "status": "unknown",
+                        "reason": "depends on invalid storage.backend or data.dir",
+                    }
+                continue
+
+        if key == "service.url":
+            explicit_svc_url = _key_explicitly_set("service.url")
+            if not explicit_svc_url and (service_host_error is not None or service_port_error is not None):
+                if scope != "explicit":
+                    values[key] = {
+                        "value": "unknown",
+                        "default": "unknown",
+                        "source": "unknown",
+                        "overridden_sources": [],
+                        "env": ENV_MAP.get(key),
+                        "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                        "set": False,
+                        "configured": False,
+                        "sensitive": False,
+                        "status": "unknown",
+                        "reason": "depends on invalid service.host or service.port",
+                    }
+                continue
+
+        if key == "quality.accounts":
+            try:
+                qa_list, qa_source = resolve_quality_accounts_with_source()
+            except ConfigEnvConflictError as exc:
+                issues.append(exc.as_issue())
+                values[key] = {
+                    "value": None,
+                    "default": None,
+                    "source": "error",
+                    "overridden_sources": [],
+                    "env": ENV_MAP.get(key),
+                    "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                    "set": False,
+                    "configured": False,
+                    "sensitive": False,
+                    "status": "conflict",
+                    "error": exc.code,
+                }
+                continue
+            except ValueError as exc:
+                issues.append({"key": key, "error": str(exc), "env": ENV_MAP.get(key)})
+                values[key] = {
+                    "value": None,
+                    "default": None,
+                    "source": "error",
+                    "overridden_sources": [],
+                    "env": ENV_MAP.get(key),
+                    "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                    "set": False,
+                    "configured": False,
+                    "sensitive": False,
+                    "status": "invalid",
+                    "error": str(exc),
+                }
+                continue
+            is_fallback = qa_source.startswith("fallback:")
+            if scope == "explicit" and is_fallback:
+                continue
+            values[key] = {
+                "value": qa_list,
+                "default": qa_list if is_fallback else None,
+                "source": qa_source,
+                "overridden_sources": _overridden_sources_for_key(key, qa_source) if not is_fallback else [],
+                "env": ENV_MAP.get(key),
+                "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                "set": not is_fallback,
+                "configured": not is_fallback,
+                "sensitive": False,
+                "status": "default" if is_fallback else "configured",
+            }
+            continue
+
+        if key == "nav.accounts":
+            raw_nav, found_nav = _raw_file_value("nav.accounts")
+            if not found_nav:
+                if scope == "explicit":
+                    continue
+                values[key] = {
+                    "value": None,
+                    "default": None,
+                    "source": "default",
+                    "overridden_sources": [],
+                    "env": ENV_MAP.get(key),
+                    "env_fallbacks": [],
+                    "set": False,
+                    "configured": False,
+                    "sensitive": False,
+                    "status": "unset",
+                }
+                continue
+            nav_list, nav_err = parse_explicit_nav_accounts(raw_nav)
+            if nav_err is not None:
+                err_msg = "nav.accounts must be a non-empty list of non-blank account strings"
+                issues.append({"key": key, "error": err_msg, "env": None})
+                values[key] = {
+                    "value": None,
+                    "default": None,
+                    "source": "error",
+                    "overridden_sources": [],
+                    "env": None,
+                    "env_fallbacks": [],
+                    "set": False,
+                    "configured": False,
+                    "sensitive": False,
+                    "status": "invalid",
+                    "error": err_msg,
+                }
+                continue
+            src = f"file:{config_file}"
+            values[key] = {
+                "value": nav_list,
+                "default": None,
+                "source": src,
+                "overridden_sources": [],
+                "env": None,
+                "env_fallbacks": [],
+                "set": True,
+                "configured": True,
+                "sensitive": False,
+                "status": "configured",
+            }
+            continue
+
+        effective_default: Any = (
             effective_backend == "feishu"
             if key == "notifications.feishu.enabled"
             else (
-                str(Path(os.environ[DEFAULT_DATA_DIR_ENV]).expanduser())
-                if (key == "data.dir" and os.environ.get(DEFAULT_DATA_DIR_ENV))
+                default_data_dir_value
+                if key == "data.dir"
                 else (
-                    str(default_data_dir())
-                    if key == "data.dir"
-                    else OPERATOR_DEFAULTS.get(key)
+                    str(resolved_data_dir / "portfolio.sqlite3")
+                    if key == "storage.sqlite.path" and resolved_data_dir is not None
+                    else (
+                        f"http://{resolved_host}:{effective_service_port}"
+                        if key == "service.url" and resolved_host is not None and effective_service_port is not None
+                        else OPERATOR_DEFAULTS.get(key)
+                    )
                 )
             )
         )
@@ -1035,18 +1546,26 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
             value, source = get_with_source(key, effective_default)
         except (FeishuCredentialConfigError, ConfigEnvConflictError) as exc:
             issues.append(exc.as_issue())
+            status_label = "conflict" if isinstance(exc, ConfigEnvConflictError) or "conflict" in exc.code else "invalid"
             values[key] = {
                 "value": None,
+                "default": None if is_sensitive else effective_default,
                 "source": "error",
+                "overridden_sources": [],
                 "env": ENV_MAP.get(key),
                 "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
                 "set": False,
+                "configured": False,
+                "sensitive": is_sensitive,
+                **({"verified": False} if is_sensitive else {}),
+                "status": status_label,
                 "error": exc.code,
             }
             continue
+
         if key == "notifications.feishu.enabled":
             try:
-                value = feishu_notifications_enabled(backend=effective_backend)
+                value = feishu_notifications_enabled(backend=effective_backend or "feishu")
             except ValueError as exc:
                 issues.append(
                     {
@@ -1057,35 +1576,123 @@ def inspect_config(*, keys: Optional[Iterable[str]] = None, redact: bool = True)
                 )
                 values[key] = {
                     "value": None,
+                    "default": effective_default,
                     "source": "error",
+                    "overridden_sources": [],
                     "env": ENV_MAP.get(key),
                     "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
                     "set": False,
+                    "configured": False,
+                    "sensitive": False,
+                    "status": "invalid",
                     "error": str(exc),
                 }
                 continue
         elif key == "storage.backend":
             value = effective_backend
+        elif key == "service.port" and service_port_error is not None:
+            issues.append({"key": key, "error": service_port_error, "env": ENV_MAP.get(key)})
+            values[key] = {
+                "value": None,
+                "default": effective_default,
+                "source": "error",
+                "overridden_sources": [],
+                "env": ENV_MAP.get(key),
+                "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                "set": False,
+                "configured": False,
+                "sensitive": False,
+                "status": "invalid",
+                "error": service_port_error,
+            }
+            continue
+        elif key == "futu.profiles" and source != "default" and not isinstance(value, dict):
+            err_msg = "futu.profiles must be a mapping keyed by PM account"
+            issues.append({"key": key, "error": err_msg, "env": None})
+            values[key] = {
+                "value": None,
+                "default": {},
+                "source": "error",
+                "overridden_sources": [],
+                "env": None,
+                "env_fallbacks": [],
+                "set": False,
+                "configured": False,
+                "sensitive": False,
+                "status": "invalid",
+                "error": err_msg,
+            }
+            continue
+
+        is_configured = source != "default" and value not in (None, "")
+        if scope == "explicit" and not is_configured:
+            continue
+
         warnings.extend(_source_warnings(key, source))
-        must_redact = redact or key in NON_DISCLOSABLE_KEYS
-        displayed = (
-            "***" if value else value
-        ) if source.startswith("credential:keychain:") else (
-            _redact_value(key, value) if must_redact else value
-        )
-        values[key] = {
-            "value": displayed,
-            "source": source,
-            "env": ENV_MAP.get(key),
-            "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
-            "set": source != "default" and value not in (None, ""),
-        }
+        overridden = _overridden_sources_for_key(key, source) if source != "default" else []
+        if is_sensitive:
+            displayed = "***" if is_configured else None
+            values[key] = {
+                "value": displayed,
+                "source": source,
+                "overridden_sources": overridden,
+                "env": ENV_MAP.get(key),
+                "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                "set": is_configured,
+                "configured": is_configured,
+                "sensitive": True,
+                "verified": False,
+                "status": "configured" if is_configured else "unset",
+            }
+        else:
+            displayed = _redact_value(key, value)
+            entry_status = (
+                "configured"
+                if is_configured
+                else ("default" if effective_default not in (None, "") else "unset")
+            )
+            extra_port_meta: Dict[str, Any] = {}
+            if key == "service.port" and service_port_zero_fallback:
+                extra_port_meta = {
+                    "effective_value": effective_service_port,
+                    "note": f"service.port=0 is preserved as configured; runtime effective port falls back to {effective_service_port}",
+                }
+                warnings.append(
+                    {
+                        "key": "service.port",
+                        "warning": "service_port_zero_fallback",
+                        "configured_value": 0,
+                        "effective_value": effective_service_port,
+                    }
+                )
+            values[key] = {
+                "value": displayed,
+                "default": effective_default,
+                "source": source,
+                "overridden_sources": overridden,
+                "env": ENV_MAP.get(key),
+                "env_fallbacks": list(ENV_FALLBACKS.get(key, ())),
+                "set": is_configured,
+                "configured": is_configured,
+                "sensitive": False,
+                **extra_port_meta,
+                "status": entry_status,
+            }
+
     warnings.extend(detect_legacy_env_vars())
+    if scope == "explicit":
+        warnings.append(
+            {
+                "code": "CONFIG_INSPECT_DEFAULT_SCOPE",
+                "message": "default config inspect shows explicitly configured keys only; pass --all to view all supported keys",
+            }
+        )
     return {
         "success": not issues,
-        "config_file": str(get_config_file()),
-        "config_format": get_config_file().suffix.lower().lstrip(".") or "yaml",
-        "config_file_exists": get_config_file().exists(),
+        "scope": scope,
+        "config_file": str(config_file),
+        "config_format": config_file.suffix.lower().lstrip(".") or "yaml",
+        "config_file_exists": config_file_exists,
         "config_file_env": CONFIG_FILE_ENV,
         "values": values,
         "issues": issues,
@@ -1468,12 +2075,21 @@ def validate_deploy_config(
                 "error": "missing quality read token",
                 "env": ENV_MAP.get("quality.read_token"),
             })
-        if not resolved("quality.accounts"):
+        try:
+            _qa_list, qa_source = resolve_quality_accounts_with_source()
+        except (ValueError, ConfigEnvConflictError) as exc:
             issues.append({
                 "key": "quality.accounts",
-                "error": "at least one quality account is required",
+                "error": str(exc),
                 "env": ENV_MAP.get("quality.accounts"),
             })
+        else:
+            if qa_source.startswith("fallback:") or not _qa_list:
+                issues.append({
+                    "key": "quality.accounts",
+                    "error": "at least one quality account is required",
+                    "env": ENV_MAP.get("quality.accounts"),
+                })
 
     _nav_accounts_list, nav_accounts_err = parse_explicit_nav_accounts(get("nav.accounts"))
     if nav_accounts_err == "invalid":
@@ -1691,20 +2307,87 @@ def get_account() -> str:
     return get("account", "default")
 
 
+def _parse_strict_quality_accounts(raw: Any) -> list[str]:
+    """Parse an explicitly configured quality.accounts value; reject empty, delimiter-only, or invalid types."""
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError("quality.accounts must be a non-empty list of account strings")
+    if isinstance(raw, str):
+        parts = [part.strip().lower() for part in raw.split(",") if part.strip()]
+        if not parts:
+            raise ValueError("quality.accounts cannot be empty or delimiter-only")
+        return list(dict.fromkeys(parts))
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            raise ValueError("quality.accounts cannot be an empty list")
+        cleaned: list[str] = []
+        for entry in raw:
+            if not isinstance(entry, str) or not entry.strip():
+                raise ValueError("quality.accounts must contain only non-empty account strings")
+            if "," in entry:
+                raise ValueError(
+                    "quality.accounts list elements cannot contain commas or delimiter-only tokens"
+                )
+            cleaned.append(entry.strip().lower())
+        return list(dict.fromkeys(cleaned))
+    raise ValueError("quality.accounts must be a non-empty list of account strings")
+
+
+def resolve_quality_accounts_with_source() -> tuple[list[str], str]:
+    """Resolve quality.accounts with explicit source; fall back to default account ONLY when truly missing."""
+    config_file = get_config_file()
+    if config_file.exists():
+        try:
+            _load_structured_config(config_file)
+        except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(
+                f"config file is unreadable or invalid: {type(exc).__name__}"
+            ) from exc
+
+    canonical_env = ENV_MAP["quality.accounts"]
+    legacy_envs = LEGACY_ENV_ALIASES.get("quality.accounts", ())
+    canonical_present = canonical_env in os.environ
+    canonical_val = os.environ.get(canonical_env) if canonical_present else None
+    legacy_present = [(env_name, os.environ[env_name]) for env_name in legacy_envs if env_name in os.environ]
+
+    if canonical_present:
+        for legacy_env, legacy_val in legacy_present:
+            if legacy_val != canonical_val:
+                raise ConfigEnvConflictError(
+                    key="quality.accounts",
+                    canonical_env=canonical_env,
+                    legacy_env=legacy_env,
+                )
+        return _parse_strict_quality_accounts(canonical_val), f"env:{canonical_env}"
+
+    if len(legacy_present) > 1:
+        first_env, first_val = legacy_present[0]
+        for other_env, other_val in legacy_present[1:]:
+            if other_val != first_val:
+                raise ConfigEnvConflictError(
+                    key="quality.accounts",
+                    canonical_env=canonical_env,
+                    legacy_env=other_env,
+                )
+    if legacy_present:
+        legacy_env, legacy_val = legacy_present[0]
+        return _parse_strict_quality_accounts(legacy_val), f"legacy-env:{legacy_env}"
+
+    file_val, found = _raw_file_value("quality.accounts")
+    if found:
+        return _parse_strict_quality_accounts(file_val), f"file:{config_file}"
+
+    override_val = get("quality.accounts")
+    if override_val is not None:
+        return _parse_strict_quality_accounts(override_val), "config:override"
+
+    default_acct, acct_source = get_with_source("account", "default")
+    normalized_default = str(default_acct or "default").strip().lower() or "default"
+    return [normalized_default], f"fallback:account({acct_source})"
+
+
 def get_quality_accounts() -> list[str]:
-    value = get("quality.accounts")
-    if isinstance(value, str):
-        raw = value.split(",")
-    elif isinstance(value, (list, tuple, set)):
-        raw = value
-    else:
-        raw = []
-    accounts = [
-        str(item or "").strip().lower()
-        for item in raw
-        if str(item or "").strip()
-    ]
-    return list(dict.fromkeys(accounts)) or [get_account().strip().lower()]
+    accounts, _source = resolve_quality_accounts_with_source()
+    return accounts
 
 
 def get_initial_value() -> float:

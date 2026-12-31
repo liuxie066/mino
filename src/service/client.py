@@ -283,6 +283,8 @@ class PortfolioServiceClient:
         overwrite_existing: bool = False,
         use_bulk_persist: bool = False,
         run_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         body = {
             "account": account,
@@ -296,6 +298,10 @@ class PortfolioServiceClient:
             body["nav_date"] = _body_value(nav_date)
         if run_id is not None:
             body["run_id"] = run_id
+        if reason is not None:
+            body["reason"] = reason
+        if expected_plan_sha256 is not None:
+            body["expected_plan_sha256"] = expected_plan_sha256
         return self._post("/nav/record", body)
 
     def audit_nav_history_duplicates(self, *, account: Optional[str] = None) -> Dict[str, Any]:
@@ -343,6 +349,8 @@ class PortfolioServiceClient:
         sync_futu_cash_mmf: bool = False,
         sync_futu_dry_run: Optional[bool] = None,
         run_id: Optional[str] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         body = {
             "account": account,
@@ -359,6 +367,10 @@ class PortfolioServiceClient:
             body["nav_date"] = _body_value(nav_date)
         if run_id is not None:
             body["run_id"] = run_id
+        if reason is not None:
+            body["reason"] = reason
+        if expected_plan_sha256 is not None:
+            body["expected_plan_sha256"] = expected_plan_sha256
         return self._post("/report/daily-bundle", body)
 
     def daily_nav_job(
@@ -383,6 +395,9 @@ class PortfolioServiceClient:
         futu_sync_accounts: Any = None,
         pre_failed_futu_accounts: Any = None,
         now_utc: Optional[Any] = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        allow_named_nav_disabled: bool = False,
     ) -> Dict[str, Any]:
         body = {
             "price_timeout": price_timeout,
@@ -395,6 +410,8 @@ class PortfolioServiceClient:
         }
         if include_disabled_accounts:
             body["include_disabled_accounts"] = True
+        if allow_named_nav_disabled:
+            body["allow_named_nav_disabled"] = True
         if sync_futu_dry_run is not None:
             body["sync_futu_dry_run"] = sync_futu_dry_run
         if scheduled_morning:
@@ -412,6 +429,8 @@ class PortfolioServiceClient:
             "run_date": _body_value(run_date),
             "run_id": run_id,
             "valuation_ref": valuation_ref,
+            "reason": reason,
+            "expected_plan_sha256": expected_plan_sha256,
         }
         body.update({key: value for key, value in optional.items() if value is not None})
         return self._post("/daily-nav-job", body)

@@ -16,13 +16,13 @@
 - `mino valuation {overview,allocation,detail}`：总览（多户/组严禁合并单位净值）、仓位分布、逐行估值证据
 - `mino performance {nav,return,drawdown,attribution}`：日/月净值曲线、任意区间收益与回撤、证据不足时显式标记不可归因
 - `mino snapshot {list,get,compare}`：历史估值快照检索与前后差异对比
-- `mino sync {run,status}`：已配置直连券商同步预览、受理与状态查询
-- `mino quality {status,check}`：纯本地只读质量状态与自检（零外连）
+- `mino sync {submit,run,status}`：已配置直连券商同步预览、受理与状态查询（`submit` 为主入口，`run` 兼容保留；`--broker` 在唯一显式富途映射下可省）
+- `mino quality {status,check,refresh}`：纯本地只读质量状态与自检（零外连）及完整配置集合原子刷新
 - `mino incidents list`：纯只读、脱敏的后台运行故障增量拉取接口（支持 `--since <cursor>` 游标分页与去重指纹）
 
 独立运维命令组（`admin_only: true`）：
 
-- `mino admin {ls,config,storage,backup,restore,migration,migrate-legacy,service,job,audit,auth}`
+- `mino admin {instance,ls,config,storage,backup,restore,migration,migrate-legacy,service,job,events,audit,nav-recovery,schedule,auth}`
 
 ## 入口
 
@@ -130,10 +130,11 @@ credential `mino-feishu-agent-app-secret` 和
 检查配置：
 
 ```bash
-./mino admin ls --json                   # 配置、账户映射与环境摘要；不连接外部服务
+./mino admin instance --json             # 离线实例版本、主机、路径、后端、库路径与默认账户
+./mino admin ls --json                   # 配置、账户映射与环境摘要（兼容入口）；不连接外部服务
 ./mino admin config init --account main --manual-only --json  # 个人参数化配置预览（无参时预览复制 config.example.yaml）
 ./mino admin config init --account main --cutover-date 2026-07-01 --manual-only --apply --confirm --json  # 仅首次创建；不会覆盖已有配置
-./mino admin config inspect --json
+./mino admin config inspect --json       # 默认仅显示显式配置项；--all 查看全部支持键；--key K1,K2 精确查询
 ./mino admin config doctor --json
 ```
 
@@ -177,10 +178,11 @@ artifact，不会触发 OpenD 刷新、飞书写入或重新计算；它使用�
 日净值记录（运维命令组）：
 
 ```bash
-# 手工单账户入口默认不覆盖；只有明确修订时才加 --overwrite
+# 正式结算与手工净值记录（单日覆盖须单户单日，先 --overwrite 预览并传 --expected-plan-sha256 与修订 --reason）
+./mino admin job nav-summary --account demo --json
 ./mino admin job nav-record --account demo --write --confirm --json
+./mino admin job nav-close --account demo --write --confirm --json
 ./mino admin job daily --account demo --write --confirm --json
-./mino admin job nav-record --account demo --write --confirm --overwrite --json
 
 # dry-run，默认取运行日前最近业务日
 ./mino admin job daily-job --json
@@ -188,8 +190,9 @@ artifact，不会触发 OpenD 刷新、飞书写入或重新计算；它使用�
 # 多账户真实写入
 ./mino admin job daily-job --accounts acct-a,acct-b --write --confirm --json
 
-# 先核对并同步富途现金、货币基金和证券持仓，再估值并写 NAV
+# 先核对并同步富途现金、货币基金和证券持仓（默认 --scope all；仅现金/货基/在途可加 --scope cash-mmf），再估值并写 NAV
 ./mino admin audit futu sync --account demo --write --confirm --json
+./mino admin audit futu sync --account demo --scope cash-mmf --json
 ./mino admin job daily-job --account demo --write --confirm --json
 
 # 手工指定 NAV 日期

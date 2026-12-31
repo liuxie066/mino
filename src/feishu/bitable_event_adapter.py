@@ -145,100 +145,135 @@ class FeishuBitableEventAdapter:
 
     def start(self, callback: Callable[[Dict[str, Any]], Any]) -> None:
         """Start one blocking official long-connection client."""
+        from src.app.feishu_events_ops import suppress_lark_sdk_loggers
 
-        lark = self._sdk()
+        with suppress_lark_sdk_loggers(sdk_module=self._sdk_module):
+            lark = self._sdk()
+            with suppress_lark_sdk_loggers(sdk_module=lark):
+                def on_event(data: Any) -> None:
+                    try:
+                        marshalled = lark.JSON.marshal(data)
+                    except Exception as exc:
+                        _log_stage_failure("sdk_marshal", exc)
+                        raise
+                    try:
+                        payload = json.loads(marshalled)
+                    except Exception as exc:
+                        _log_stage_failure("json_decode", exc)
+                        raise
+                    try:
+                        outcome = callback(payload)
+                    except Exception as exc:
+                        _log_callback(payload, None, exc)
+                        raise
+                    _log_callback(payload, outcome)
 
-        def on_event(data: Any) -> None:
-            try:
-                marshalled = lark.JSON.marshal(data)
-            except Exception as exc:
-                _log_stage_failure("sdk_marshal", exc)
-                raise
-            try:
-                payload = json.loads(marshalled)
-            except Exception as exc:
-                _log_stage_failure("json_decode", exc)
-                raise
-            try:
-                outcome = callback(payload)
-            except Exception as exc:
-                _log_callback(payload, None, exc)
-                raise
-            _log_callback(payload, outcome)
-
-        handler = (
-            lark.EventDispatcherHandler.builder("", "")
-            .register_p2_customized_event(BITABLE_RECORD_CHANGED_EVENT_TYPE, on_event)
-            .build()
-        )
-        client = lark.ws.Client(
-            self.app_id,
-            self.app_secret,
-            event_handler=handler,
-            log_level=lark.LogLevel.INFO,
-        )
-        client.start()
+                handler = (
+                    lark.EventDispatcherHandler.builder("", "")
+                    .register_p2_customized_event(BITABLE_RECORD_CHANGED_EVENT_TYPE, on_event)
+                    .build()
+                )
+                client = lark.ws.Client(
+                    self.app_id,
+                    self.app_secret,
+                    event_handler=handler,
+                    log_level=lark.LogLevel.INFO,
+                )
+                client.start()
 
     def subscribe(self) -> Dict[str, Any]:
         """Subscribe every unique configured Base file and report per-token state."""
-
-        lark = self._sdk()
-        if self._subscribe_request_class is None:
-            from lark_oapi.api.drive.v1 import SubscribeFileRequest
-        else:
-            SubscribeFileRequest = self._subscribe_request_class
-
-        client = (
-            lark.Client.builder()
-            .app_id(self.app_id)
-            .app_secret(self.app_secret)
-            .build()
+        from src.app.feishu_events_ops import (
+            format_event_failure_summary,
+            redact_target_payload,
+            suppress_lark_sdk_loggers,
         )
-        results = []
-        for file_token in sorted({str(target.file_token) for target in self.targets}):
-            request = (
-                SubscribeFileRequest.builder()
-                .file_token(file_token)
-                .file_type(BITABLE_FILE_TYPE)
-                .build()
-            )
-            try:
-                response = client.drive.v1.file.subscribe(request)
-                if response.success():
-                    results.append(
-                        {
-                            "success": True,
-                            "file_token": file_token,
-                            "response": json.loads(lark.JSON.marshal(response.data)),
-                        }
-                    )
+
+        with suppress_lark_sdk_loggers(sdk_module=self._sdk_module):
+            lark = self._sdk()
+            with suppress_lark_sdk_loggers(sdk_module=lark):
+                if self._subscribe_request_class is None:
+                    from lark_oapi.api.drive.v1 import SubscribeFileRequest
                 else:
-                    results.append(
-                        {
-                            "success": False,
-                            "file_token": file_token,
-                            "error": (
-                                "Feishu Bitable document subscription failed: "
-                                f"code={response.code}, msg={response.msg}, "
-                                f"log_id={response.get_log_id()}"
-                            ),
-                        }
-                    )
-            except Exception as exc:
-                results.append(
-                    {
-                        "success": False,
-                        "file_token": file_token,
-                        "error": str(exc) or exc.__class__.__name__,
-                    }
+                    SubscribeFileRequest = self._subscribe_request_class
+
+                client = (
+                    lark.Client.builder()
+                    .app_id(self.app_id)
+                    .app_secret(self.app_secret)
+                    .build()
                 )
-        return {
-            "success": all(item["success"] for item in results),
-            "targets": [target.as_dict() for target in self.targets],
-            "file_type": BITABLE_FILE_TYPE,
-            "subscription_event_type": BITABLE_SUBSCRIPTION_EVENT_TYPE,
-            "results": results,
-        }
+                results = []
+                for file_token in sorted({str(target.file_token) for target in self.targets}):
+                    request = (
+                        SubscribeFileRequest.builder()
+                        .file_token(file_token)
+                        .file_type(BITABLE_FILE_TYPE)
+                        .build()
+                    )
+                    try:
+                        response = client.drive.v1.file.subscribe(request)
+                        if response.success():
+                            results.append(
+                                {
+                                    "success": True,
+                                    "file_token": file_token,
+                                    "response": json.loads(lark.JSON.marshal(response.data)),
+                                }
+                            )
+                        else:
+                            raw_code = getattr(response, "code", None)
+                            get_log_id = getattr(response, "get_log_id", None)
+                            raw_log_id = get_log_id() if callable(get_log_id) else getattr(response, "log_id", None)
+                            summary = format_event_failure_summary(
+                                stage="subscribe_response",
+                                error_code="SUBSCRIPTION_FAILED",
+                                response_code=raw_code,
+                                log_id=raw_log_id,
+                                targets=self.targets,
+                                extra_secrets=(self.app_id, self.app_secret),
+                            )
+                            item: Dict[str, Any] = {
+                                "success": False,
+                                "file_token": file_token,
+                                "code": summary["code"],
+                                "reason": summary["reason"],
+                                "error": summary["error"],
+                            }
+                            if "response_code" in summary:
+                                item["response_code"] = summary["response_code"]
+                            if "log_id" in summary:
+                                item["log_id"] = summary["log_id"]
+                            results.append(item)
+                    except Exception as exc:
+                        summary = format_event_failure_summary(
+                            stage="subscribe_runtime",
+                            error_code="SUBSCRIPTION_FAILED",
+                            exc=exc,
+                            targets=self.targets,
+                            extra_secrets=(self.app_id, self.app_secret),
+                        )
+                        results.append(
+                            {
+                                "success": False,
+                                "file_token": file_token,
+                                "code": summary["code"],
+                                "reason": summary["reason"],
+                                "exception_class": summary["exception_class"],
+                                "error": summary["error"],
+                            }
+                        )
+                return {
+                    "success": all(item["success"] for item in results),
+                    "targets": redact_target_payload(
+                        [target.as_dict() for target in self.targets],
+                        targets=self.targets,
+                        extra_secrets=(self.app_id, self.app_secret),
+                    ),
+                    "file_type": BITABLE_FILE_TYPE,
+                    "subscription_event_type": BITABLE_SUBSCRIPTION_EVENT_TYPE,
+                    "results": results,
+                }
 
 
 __all__ = ["FeishuBitableEventAdapter", "validate_bitable_targets"]

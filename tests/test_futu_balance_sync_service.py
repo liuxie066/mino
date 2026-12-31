@@ -1287,10 +1287,26 @@ def test_sync_portfolio_empty_snapshot_guard_and_confirmed_override():
     assert blocked["success"] is False
     assert "empty eligible Futu stock snapshot" in blocked["error"]
 
-    preview = service.sync_portfolio(account="lx", dry_run=True, allow_empty_stock_snapshot=True, confirm=True)
-    assert preview["success"] is True
-    assert preview["positions"][0]["action"] == "zero"
-    assert preview["positions"][0]["target_avg_cost"] is None
+    # Item 25 / S3: preview (dry_run=True) MUST reject allow_empty_stock_snapshot even with confirm=True.
+    preview_blocked = service.sync_portfolio(
+        account="lx",
+        dry_run=True,
+        allow_empty_stock_snapshot=True,
+        confirm=True,
+    )
+    assert preview_blocked["success"] is False
+    assert "confirmed write" in preview_blocked["error"]
+
+    # Confirmed write (dry_run=False, confirm=True) allows explicit empty-snapshot override.
+    written = service.sync_portfolio(
+        account="lx",
+        dry_run=False,
+        allow_empty_stock_snapshot=True,
+        confirm=True,
+    )
+    assert written["success"] is True
+    assert written["positions"][0]["action"] == "zero"
+    assert written["positions"][0]["target_avg_cost"] is None
 
 
 def test_futu_code_normalization_preserves_us_dot_symbol_and_hk_leading_zero():

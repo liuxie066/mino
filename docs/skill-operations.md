@@ -71,6 +71,7 @@
 
   ```bash
   ./mino --version
+  ./mino admin instance --json
   ./mino admin ls --json
   ./mino admin config doctor --json
   ./mino admin storage backup --mode consistent-recovery --out /tmp/mino-backup-demo --quiesce-mode maintenance --json
@@ -87,11 +88,13 @@
 
 - **验收与回退**。核对升级回执、实际运行版本、配置检查、对应预检、服务健康、只读业务结果和原调度状态。中断先查回执。按部署流程核验回退条件和恢复结果，代码回退不会撤销业务写入或已发消息。补偿未通过时保留现场，报告缺口，不宣称已恢复。
 
-- **净值与历史证据维护**。只在获准的维护范围内使用 `admin job nav-record` 预演；历史修订先展示原值、拟变更值及依据并确认。实际写入用 `--write --confirm`，已有同日记录默认不覆盖，明确修订且流程允许才用 `--overwrite`。不得绕过日历、估值证据及未解决现金影响的阻断；完整富途同步独立于 `admin job daily-job`。旧失败记录准备历史估值证据严格遵循 [NAV 估值证据恢复](nav-valuation-evidence-replay.md) 与根 `SKILL.md` 中的 `nav-evidence` 写入边界：
+- **净值与历史证据维护**。只读核对用 `admin job nav-summary`，正式结算用 `admin job nav-close`（或兼容入口 `daily-job`），手工补录/修订用 `admin job nav-record`；历史修订先用 `--overwrite` 预演展示原值、拟变更值及 `plan_sha256` 并确认。实际写入用 `--write --confirm`，已有同日记录默认不覆盖；显式覆盖限明确单户单日，必须保留原范围并追加 `--expected-plan-sha256` 与非空 `--reason`。不得绕过日历、估值证据及未解决现金影响的阻断；完整富途同步独立于 `admin job nav-close` / `daily-job`。旧失败记录准备历史估值证据严格遵循 [NAV 估值证据恢复](nav-valuation-evidence-replay.md) 与根 `SKILL.md` 中的 `nav-evidence` 写入边界：
 
   ```bash
+  ./mino admin job nav-summary --account demo --json
   ./mino admin job nav-record --account demo --nav-date 2026-07-31 --json
   ./mino admin job nav-record --account demo --nav-date 2026-07-31 --write --confirm --json
+  ./mino admin job nav-close --account demo --nav-date 2026-07-31 --json
   ```
 
 ## 旧 Python 调用方

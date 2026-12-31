@@ -2336,6 +2336,7 @@ class CashFlowEffectService:
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
         require_explicit_manual_action: bool = False,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         if effect["state"] == "scheduled":
             raise ValueError("scheduled effect cannot be previewed")
@@ -2524,7 +2525,9 @@ class CashFlowEffectService:
                 "hash_contract_version": HASH_CONTRACT_VERSION,
                 "effect_id": effect["effect_id"], "version": effect["version"],
                 "source_hash": effect["source_hash"], "mode": "record_only",
+                "historical_apply": bool(historical_apply),
                 "futu_posting": futu_proof, "targets": [],
+                **({"entry_surface": entry_surface} if entry_surface is not None else {}),
             }
             return {
                 "effect_id": effect["effect_id"], "mode": "record_only",
@@ -2532,6 +2535,7 @@ class CashFlowEffectService:
                 "target_source": "futu_posting_record_only",
                 "preview_hash": sha256_json(payload), "hash_payload": payload,
                 "futu_posting": futu_proof,
+                **({"entry_surface": entry_surface} if entry_surface is not None else {}),
             }
         if effect["mode"] == "record_only" and not historical_apply:
             payload = {
@@ -2540,9 +2544,11 @@ class CashFlowEffectService:
                 "version": effect["version"],
                 "source_hash": effect["source_hash"],
                 "mode": "record_only",
+                "historical_apply": bool(historical_apply),
                 "targets": [],
                 **({"external_action": external_action} if external_action is not None else {}),
                 **({"futu_posting": futu_proof} if futu_proof else {}),
+                **({"entry_surface": entry_surface} if entry_surface is not None else {}),
             }
             return {
                 "effect_id": effect["effect_id"],
@@ -2554,6 +2560,7 @@ class CashFlowEffectService:
                 "warnings": [],
                 **({"futu_posting": futu_proof} if futu_proof else {}),
                 **({"compound_cross_broker": True} if is_compound_cross_broker else {}),
+                **({"entry_surface": entry_surface} if entry_surface is not None else {}),
                 "preview_hash": sha256_json(payload),
                 "hash_payload": payload,
             }
@@ -2666,10 +2673,12 @@ class CashFlowEffectService:
                         "version": effect["version"],
                         "source_hash": effect["source_hash"],
                         "mode": "record_only",
+                        "historical_apply": bool(historical_apply),
                         "external_action": external_action,
                         "before": before_payload,
                         "befores": [before_payload],
                         "targets": [],
+                        **({"entry_surface": entry_surface} if entry_surface is not None else {}),
                     }
                     return {
                         "effect_id": effect["effect_id"],
@@ -2681,6 +2690,7 @@ class CashFlowEffectService:
                         "target_source": "accepted_external_baseline",
                         "target_sources": [],
                         "warnings": [],
+                        **({"entry_surface": entry_surface} if entry_surface is not None else {}),
                         "preview_hash": sha256_json(payload),
                         "hash_payload": payload,
                     }
@@ -2809,6 +2819,7 @@ class CashFlowEffectService:
             "target_source": target_source,
             "target_rows": target_rows,
             **({"futu_posting": futu_proof} if futu_proof else {}),
+            **({"entry_surface": entry_surface} if entry_surface is not None else {}),
             **(
                 {
                     "storage_backend": "sqlite",
@@ -2831,6 +2842,7 @@ class CashFlowEffectService:
             "warnings": warnings,
             "futu_evidence": futu_evidence,
             **({"futu_posting": futu_proof} if futu_proof else {}),
+            **({"entry_surface": entry_surface} if entry_surface is not None else {}),
             **(
                 {
                     "storage_backend": "sqlite",
@@ -2852,6 +2864,7 @@ class CashFlowEffectService:
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
         require_explicit_manual_action: bool = False,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._nav_history_cache.clear()
         effect = self.store.get_effect(effect_id)
@@ -2888,6 +2901,7 @@ class CashFlowEffectService:
                 historical_apply=historical_apply,
                 futu_posting=futu_posting,
                 require_explicit_manual_action=require_explicit_manual_action,
+                entry_surface=entry_surface,
             )
         except Exception as exc:
             if effect["state"] in {"pending", "previewed", "stale", "blocked"}:
@@ -2940,11 +2954,15 @@ class CashFlowEffectService:
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]],
         require_explicit_manual_action: bool = False,
+        entry_surface: Optional[str] = None,
     ) -> bool:
         stored_hash = str(effect.get("preview_hash") or "")
         if not stored_hash or stored_hash != str(preview_hash or ""):
             return False
         conf = effect.get("confirmation") or {}
+        if entry_surface is not None or conf.get("entry_surface") is not None:
+            if conf.get("entry_surface") != entry_surface:
+                return False
         stored_exec_action = conf.get("external_action")
         req_action = external_action if external_action is not None else None
         if "requested_external_action" in conf:
@@ -3004,6 +3022,7 @@ class CashFlowEffectService:
         run_id: Optional[str] = None,
         futu_posting: Optional[Dict[str, str]] = None,
         require_explicit_manual_action: bool = False,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         if not confirm:
             raise ValueError("cash-flow effect write requires confirm=True")
@@ -3029,6 +3048,7 @@ class CashFlowEffectService:
                     locked_accounts=set(locked_accounts),
                     futu_posting=futu_posting,
                     require_explicit_manual_action=require_explicit_manual_action,
+                    entry_surface=entry_surface,
                 )
 
     def _confirm_under_locks(
@@ -3042,6 +3062,7 @@ class CashFlowEffectService:
         locked_accounts: set[str],
         futu_posting: Optional[Dict[str, str]] = None,
         require_explicit_manual_action: bool = False,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         effect = self.store.get_effect(effect_id)
         if not effect:
@@ -3056,6 +3077,7 @@ class CashFlowEffectService:
                 historical_apply=historical_apply,
                 futu_posting=futu_posting,
                 require_explicit_manual_action=require_explicit_manual_action,
+                entry_surface=entry_surface,
             ):
                 return {
                     "success": True,
@@ -3100,6 +3122,7 @@ class CashFlowEffectService:
             historical_apply=historical_apply,
             futu_posting=futu_posting,
             require_explicit_manual_action=require_explicit_manual_action,
+            entry_surface=entry_surface,
         )
         if recomputed["preview_hash"] != preview_hash:
             self.store.update_effect(
@@ -3147,6 +3170,8 @@ class CashFlowEffectService:
         confirmation["external_action"] = recomputed.get("external_action")
         confirmation["requested_external_action"] = external_action
         confirmation["historical_apply"] = bool(historical_apply)
+        if entry_surface is not None:
+            confirmation["entry_surface"] = entry_surface
         account = effect["account"]
         if recomputed.get("futu_posting"):
             confirmation["futu_posting"] = recomputed["futu_posting"]

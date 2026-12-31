@@ -660,7 +660,10 @@ def test_mino_combined_listener_fans_out_and_joins_both_workers():
 
     env, data = _parse_mino_envelope(stdout.getvalue())
     assert env["success"] is True
-    assert data == {"status": "stopped"}
+    assert data["status"] == "stopped"
+    assert data["lifecycle"] == "stopped"
+    assert data["scope"] == "holdings-and-cash-flow"
+    assert data["events_received_verified"] is False
     assert ("adapter", ["holdings", "cash_flow"]) in calls
     assert ("fanout", "holdings", ["holdings"]) in calls
     assert ("fanout", "cash_flow", ["cash_flow"]) in calls
@@ -845,7 +848,10 @@ def test_cash_receipt_dispatch_rejects_corrupt_existing_database(tmp_path, monke
     assert branch["success"] is False and branch["error"]
 
 
-def test_mino_quality_refresh_publishes_for_explicit_accounts():
+def test_mino_quality_refresh_publishes_for_explicit_accounts(monkeypatch):
+    monkeypatch.setenv("MINO_QUALITY_ACCOUNTS", "sy,lx")
+    monkeypatch.delenv("PM_QUALITY_ACCOUNTS", raising=False)
+
     class FakePortfolioService:
         def refresh_quality_status(self, **kwargs):
             return {
@@ -1379,7 +1385,6 @@ def test_mino_daily_job_prefers_service_client(nav_scope_config):
                 "--accounts", "alice,bob",
                 "--nav-date", "2026-05-22",
                 "--timeout", "9",
-                "--overwrite",
                 "--force-non-business-day",
                 "--run-id", "run-job-1",
                 "--service-url", "http://local",
@@ -1398,7 +1403,7 @@ def test_mino_daily_job_prefers_service_client(nav_scope_config):
             "price_timeout": 9,
             "dry_run": True,
             "confirm": False,
-            "overwrite_existing": True,
+            "overwrite_existing": False,
             "use_bulk_persist": False,
             "sync_futu_cash_mmf": False,
             "force_non_business_day": True,
@@ -1522,7 +1527,9 @@ feishu:
     assert env["success"] is True
     assert out["config_format"] == "yaml"
     assert out["values"]["account"]["value"] == "lx"
-    assert out["values"]["feishu.app_secret"]["value"] == "sec...456"
+    assert out["values"]["feishu.app_secret"]["value"] == "***"
+    assert out["values"]["feishu.app_secret"]["configured"] is True
+    assert "sec...456" not in stdout.getvalue()
     assert out["values"]["feishu.app_secret"]["source"] == f"legacy-file:{config_file}"
 
 
@@ -1554,10 +1561,14 @@ def test_mino_admin_ls_shows_configured_accounts_without_broker_account_ids():
 
             stdout = io.StringIO()
             with redirect_stdout(stdout):
-                assert mino.main(["admin", "config", "inspect", "--keys", "futu.profiles", "--show-secrets", "--json"]) == 0
+                assert mino.main(["admin", "config", "inspect", "--key", "futu.profiles", "--json"]) == 0
             _, insp = _parse_mino_envelope(stdout.getvalue())
             assert insp["values"]["futu.profiles"]["value"] == ["lx"]
             assert "123456789" not in stdout.getvalue()
+
+            stdout_removed = io.StringIO()
+            with redirect_stdout(stdout_removed):
+                assert mino.main(["admin", "config", "inspect", "--key", "futu.profiles", "--show-secrets", "--json"]) == 2
         finally:
             patch.undo()
             config.reload_config()
@@ -1671,15 +1682,17 @@ def test_mino_config_inspect_never_discloses_feishu_secret_with_show_secrets():
                         "admin",
                         "config",
                         "inspect",
-                        "--keys",
+                        "--key",
                         "feishu.agent.app_id,feishu.agent.app_secret,"
                         "feishu.agent.open_id,"
                         "feishu.listener.app_id,"
                         "feishu.listener.app_secret",
-                        "--show-secrets",
                         "--json",
                     ]
                 ) == 0
+            stdout_show = io.StringIO()
+            with redirect_stdout(stdout_show):
+                assert mino.main(["admin", "config", "inspect", "--key", "feishu.agent.app_secret", "--show-secrets", "--json"]) == 2
         finally:
             patch.undo()
             config.reload_config()
@@ -1691,11 +1704,15 @@ def test_mino_config_inspect_never_discloses_feishu_secret_with_show_secrets():
         assert "cli_agent_private" not in encoded
         assert "cli_listener_private" not in encoded
         assert "ou_private_user" not in encoded
-        assert out["values"]["feishu.agent.app_id"]["value"] == "cli...ate"
-        assert out["values"]["feishu.agent.app_secret"]["value"] == "nev...ret"
-        assert out["values"]["feishu.agent.open_id"]["value"] == "ou_...ser"
-        assert out["values"]["feishu.listener.app_id"]["value"] == "cli...ate"
-        assert out["values"]["feishu.listener.app_secret"]["value"] == "nev...ret"
+        for fragment in ("cli...ate", "nev...ret", "ou_...ser"):
+            assert fragment not in encoded
+        assert out["values"]["feishu.agent.app_id"]["value"] == "***"
+        assert out["values"]["feishu.agent.app_secret"]["value"] == "***"
+        assert out["values"]["feishu.agent.open_id"]["value"] == "***"
+        assert out["values"]["feishu.listener.app_id"]["value"] == "***"
+        assert out["values"]["feishu.listener.app_secret"]["value"] == "***"
+        assert out["values"]["feishu.agent.app_secret"]["configured"] is True
+        assert out["values"]["feishu.agent.app_secret"]["verified"] is False
 
 
 def test_mino_config_doctor_rejects_invalid_secure_mode_without_secret_leak():

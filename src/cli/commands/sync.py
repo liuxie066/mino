@@ -12,7 +12,7 @@ from ..envelope import utc_timestamp_iso
 from ..formatting import render_key_values
 from ..runtime import CliError
 from ..schema import CommandSchema, ParameterSpec, SchemaRegistry
-from ..scope import add_write_account_arg, require_single_account
+from ..scope import StrictChoiceAction, add_write_account_arg, require_single_account
 from . import CommandResult
 
 
@@ -32,9 +32,13 @@ def _resolve_write_mode(args: Any) -> tuple[bool, bool]:
 
 
 def _map_refresh_status(row: Mapping[str, Any]) -> str:
+    from src.app.operation_state._futu_refresh_mixin import is_legacy_failed_manual_cli_row
+
     raw_state = str(row.get("state") or "").strip().lower()
     result = row.get("result")
     if raw_state == "pending":
+        if is_legacy_failed_manual_cli_row(row):
+            return "failed"
         return "queued"
     if raw_state == "running":
         return "running"
@@ -45,12 +49,52 @@ def _map_refresh_status(row: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def _validate_unique_futu_mapping(account_id: str) -> dict[str, Any]:
+    """Validate that account_id has one valid, non-conflicting explicit Futu profile."""
+    try:
+        return config.validate_unique_futu_profile(account_id, require_real_env=True)
+    except config.FutuProfileConflictError as exc:
+        raise CliError(
+            "FUTU_PROFILE_CONFLICT",
+            str(exc),
+            exit_code=1,
+            details={"account_id": account_id, "conflicting_account": exc.conflicting_account},
+        ) from exc
+    except (ValueError, TypeError) as exc:
+        raise CliError(
+            "FUTU_PROFILE_NOT_CONFIGURED",
+            str(exc),
+            exit_code=1,
+            details={"account_id": account_id, "broker": CANONICAL_FUTU_BROKER},
+        ) from exc
+
+
 def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
     account_id = require_single_account(args)
     dry_run, confirm = _resolve_write_mode(args)
     request_id = str(args.request_id or "").strip()
+    action_name = str(getattr(args, "action", None) or "submit")
+    command_label = f"mino sync {action_name}"
     if not request_id:
         raise CliError("INVALID_ARGUMENTS", "--request-id is required", exit_code=2)
+
+    scope = str(getattr(args, "scope", "all") or "all").strip().lower()
+    if scope != "all":
+        raise CliError(
+            "UNSUPPORTED_SYNC_SCOPE",
+            (
+                f"async durable sync (`{command_label}`) only supports --scope all, got {scope!r}; "
+                "use `mino admin audit futu sync --account <account> --scope cash-mmf` "
+                "for synchronous cash/MMF/pending-only sync"
+            ),
+            exit_code=1,
+            details={
+                "account_id": account_id,
+                "request_id": request_id,
+                "scope": scope,
+                "supported_scopes": ["all"],
+            },
+        )
 
     # Validate account exists and is active
     acc_row = service.account_group_service(price_fetcher=None).get_account(account_id)["account"]
@@ -62,15 +106,17 @@ def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
             details={"account_id": account_id},
         )
 
-    # Only configured direct brokers (currently Futu) are allowed
-    broker_ident = normalize_broker_identity(args.broker)
-    if broker_ident.scope != "futu":
-        raise CliError(
-            "UNSUPPORTED_SYNC_BROKER",
-            f"broker {args.broker!r} does not support direct online sync; use `mino holding import` for non-direct brokers",
-            exit_code=1,
-            details={"broker": args.broker, "supported_brokers": [CANONICAL_FUTU_BROKER]},
-        )
+    # Optional --broker: validate consistency when supplied; omit only when account has a unique valid Futu profile.
+    raw_broker = getattr(args, "broker", None)
+    if raw_broker is not None:
+        broker_ident = normalize_broker_identity(raw_broker)
+        if broker_ident.scope != "futu":
+            raise CliError(
+                "UNSUPPORTED_SYNC_BROKER",
+                f"broker {raw_broker!r} does not support direct online sync; use `mino holding import` for non-direct brokers",
+                exit_code=1,
+                details={"broker": raw_broker, "supported_brokers": [CANONICAL_FUTU_BROKER]},
+            )
 
     if bool(args.allow_empty_stock_snapshot):
         raise CliError(
@@ -80,26 +126,40 @@ def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
             details={"account_id": account_id, "request_id": request_id},
         )
 
-    blockers: list[dict[str, Any]] = []
-    profile_ok = True
-    try:
-        config.get_futu_profile(account_id)
-    except (ValueError, TypeError) as exc:
-        profile_ok = False
-        blockers.append({
-            "code": "FUTU_PROFILE_NOT_CONFIGURED",
-            "message": str(exc),
+    _validate_unique_futu_mapping(account_id)
+    warnings: list[dict[str, Any]] = []
+    if action_name == "run":
+        warnings.append({
+            "code": "DEPRECATED_COMMAND",
+            "command": "mino sync run",
+            "replacement": "mino sync submit",
+            "message": "`mino sync run` is a compatibility alias; migrate to `mino sync submit`",
         })
 
-    if not profile_ok:
-        raise CliError(
-            "FUTU_PROFILE_NOT_CONFIGURED",
-            blockers[0]["message"],
-            exit_code=1,
-            details={"account_id": account_id, "broker": CANONICAL_FUTU_BROKER},
-        )
-
     if dry_run:
+        preview_blockers: list[dict[str, Any]] = []
+        op_db_path = OperationStateStore.resolve_db_path_read_only()
+        if op_db_path.exists():
+            try:
+                ro_store = OperationStateStore(db_path=op_db_path, read_only=True)
+                inflight = ro_store.find_inflight_futu_refresh(
+                    account=account_id,
+                    exclude_request_id=request_id,
+                    sources=("manual_cli",),
+                )
+                if inflight is not None:
+                    preview_blockers.append({
+                        "code": "SYNC_INFLIGHT_CONFLICT",
+                        "inflight_request_id": str(inflight.get("request_id") or ""),
+                        "inflight_status": _map_refresh_status(inflight),
+                        "message": (
+                            f"account {account_id!r} already has an in-flight manual sync request "
+                            f"{inflight.get('request_id')!r} (status={_map_refresh_status(inflight)}); "
+                            f"admitting a different request_id={request_id!r} will be rejected until it finishes"
+                        ),
+                    })
+            except Exception:
+                pass
         return CommandResult(
             data={
                 "mode": "preview",
@@ -107,14 +167,17 @@ def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
                 "applied": False,
                 "account_id": account_id,
                 "broker": CANONICAL_FUTU_BROKER,
+                "broker_inferred": raw_broker is None,
                 "request_id": request_id,
+                "scope": scope,
                 "status": "preview",
                 "accepted_at": None,
                 "allow_empty_stock_snapshot": False,
                 "supported_assets": list(_SUPPORTED_FUTU_ASSETS),
-                "blockers": blockers,
+                "blockers": preview_blockers,
             },
-            meta={"command": "mino sync run", "account_id": account_id, "dry_run": True},
+            meta={"command": command_label, "account_id": account_id, "dry_run": True},
+            warnings=tuple(warnings),
             table_renderer=lambda env: render_key_values(list((env.get("data") or {}).items())),
         )
 
@@ -145,14 +208,17 @@ def _cmd_sync_run(args: argparse.Namespace, service: Any) -> CommandResult:
             "applied": True,
             "account_id": account_id,
             "broker": CANONICAL_FUTU_BROKER,
+            "broker_inferred": raw_broker is None,
             "request_id": request_id,
+            "scope": scope,
             "status": str(res.get("status") or "accepted"),
             "accepted_at": utc_timestamp_iso(),
             "allow_empty_stock_snapshot": False,
             "supported_assets": list(_SUPPORTED_FUTU_ASSETS),
             "blockers": [],
         },
-        meta={"command": "mino sync run", "account_id": account_id, "dry_run": False},
+        meta={"command": command_label, "account_id": account_id, "dry_run": False},
+        warnings=tuple(warnings),
         table_renderer=lambda env: render_key_values(list((env.get("data") or {}).items())),
     )
 
@@ -246,22 +312,47 @@ def _cmd_sync_status(args: argparse.Namespace, service: Any) -> CommandResult:
 
 def _register_schemas(registry: SchemaRegistry) -> None:
     registry.register_resource("sync", "Direct broker sync admission (Futu only) and read-only sync request status.")
+    sync_params = (
+        ParameterSpec("account", ("--account",), "string", required=True, description="Target account ID with unique valid explicit Futu profile."),
+        ParameterSpec("broker", ("--broker",), "string", required=False, description="Optional direct broker consistency check (Futu / 富途). May be omitted when the account has a unique valid Futu profile."),
+        ParameterSpec("request_id", ("--request-id",), "string", required=True, description="Idempotent sync request ID."),
+        ParameterSpec(
+            "scope",
+            ("--scope",),
+            "string",
+            required=False,
+            default="all",
+            enum=("all", "cash-mmf"),
+            description="Sync scope: async durable admission supports only 'all' (default); 'cash-mmf' is explicitly rejected.",
+        ),
+        ParameterSpec("allow_empty_stock_snapshot", ("--allow-empty-stock-snapshot",), "boolean", default=False, description="Disallowed on durable admission (defaults false)."),
+        ParameterSpec("preview", ("--preview",), "boolean", default=True, description="Preview without admitting (default).", mutually_exclusive_group="write_mode"),
+        ParameterSpec("apply", ("--apply",), "boolean", default=False, description="Admit durable sync request (requires --confirm).", mutually_exclusive_group="write_mode"),
+        ParameterSpec("confirm", ("--confirm",), "boolean", default=False, description="Explicit confirmation required with --apply."),
+    )
+    registry.register_command(
+        CommandSchema(
+            resource="sync",
+            action="submit",
+            description="Preview or submit a durable direct-broker sync request (currently Futu only). Preview by default; pass --apply --confirm to admit.",
+            mutating=True,
+            requires_confirmation=True,
+            parameters=sync_params,
+            response_schema={"type": "object", "required": ["request_id", "status", "accepted_at", "supported_assets", "blockers"]},
+            examples=(
+                "mino sync submit --account demo --request-id sync-20260801-01 --json",
+                "mino sync submit --account demo --broker 富途 --request-id sync-20260801-01 --apply --confirm --json",
+            ),
+        )
+    )
     registry.register_command(
         CommandSchema(
             resource="sync",
             action="run",
-            description="Preview or admit a durable direct-broker sync request (currently Futu only). Preview by default; pass --apply --confirm to admit.",
+            description="Compatibility alias for `mino sync submit` (shares handler and durable queue).",
             mutating=True,
             requires_confirmation=True,
-            parameters=(
-                ParameterSpec("account", ("--account",), "string", required=True, description="Target account ID with configured Futu profile."),
-                ParameterSpec("broker", ("--broker",), "string", required=True, description="Direct broker name (Futu / 富途)."),
-                ParameterSpec("request_id", ("--request-id",), "string", required=True, description="Idempotent sync request ID."),
-                ParameterSpec("allow_empty_stock_snapshot", ("--allow-empty-stock-snapshot",), "boolean", default=False, description="Disallowed on durable admission (defaults false)."),
-                ParameterSpec("preview", ("--preview",), "boolean", default=True, description="Preview without admitting (default).", mutually_exclusive_group="write_mode"),
-                ParameterSpec("apply", ("--apply",), "boolean", default=False, description="Admit durable sync request (requires --confirm).", mutually_exclusive_group="write_mode"),
-                ParameterSpec("confirm", ("--confirm",), "boolean", default=False, description="Explicit confirmation required with --apply."),
-            ),
+            parameters=sync_params,
             response_schema={"type": "object", "required": ["request_id", "status", "accepted_at", "supported_assets", "blockers"]},
             examples=(
                 "mino sync run --account demo --broker 富途 --request-id sync-20260801-01 --json",
@@ -286,6 +377,34 @@ def _register_schemas(registry: SchemaRegistry) -> None:
     )
 
 
+def _add_sync_submit_args(parser: argparse.ArgumentParser) -> None:
+    add_write_account_arg(parser, required=True)
+    parser.add_argument(
+        "--broker",
+        default=None,
+        help="Optional direct broker name (e.g. 富途); omit only when account has a unique valid Futu profile.",
+    )
+    parser.add_argument("--request-id", required=True, help="Idempotent sync request ID.")
+    parser.add_argument(
+        "--scope",
+        action=StrictChoiceAction,
+        choices=("all", "cash-mmf"),
+        default="all",
+        help="Sync scope (default: all). Async durable sync only supports 'all'; 'cash-mmf' is explicitly rejected.",
+    )
+    parser.add_argument(
+        "--allow-empty-stock-snapshot",
+        action="store_true",
+        default=False,
+        help="Forbidden on durable admission (kept for explicit guard rejection).",
+    )
+    guard = parser.add_argument_group("write safety (preview by default)")
+    guard.add_argument("--preview", action="store_true", default=False, help="Preview only (default).")
+    guard.add_argument("--apply", action="store_true", default=False, help="Admit sync request (requires --confirm).")
+    guard.add_argument("--confirm", action="store_true", default=False, help="Explicit confirmation for --apply.")
+    parser.set_defaults(handler=_cmd_sync_run)
+
+
 def register_sync_resource(
     subparsers: Any,
     registry: SchemaRegistry,
@@ -299,21 +418,11 @@ def register_sync_resource(
     )
     sub = parser.add_subparsers(dest="action", title="actions", metavar="<action>")
 
-    p_run = sub.add_parser("run", parents=[shared_parent], help="Preview or admit direct broker sync (preview by default).")
-    add_write_account_arg(p_run, required=True)
-    p_run.add_argument("--broker", required=True, help="Direct broker name (e.g. 富途).")
-    p_run.add_argument("--request-id", required=True, help="Idempotent sync request ID.")
-    p_run.add_argument(
-        "--allow-empty-stock-snapshot",
-        action="store_true",
-        default=False,
-        help="Forbidden on durable admission (kept for explicit guard rejection).",
-    )
-    guard = p_run.add_argument_group("write safety (preview by default)")
-    guard.add_argument("--preview", action="store_true", default=False, help="Preview only (default).")
-    guard.add_argument("--apply", action="store_true", default=False, help="Admit sync request (requires --confirm).")
-    guard.add_argument("--confirm", action="store_true", default=False, help="Explicit confirmation for --apply.")
-    p_run.set_defaults(handler=_cmd_sync_run)
+    p_submit = sub.add_parser("submit", parents=[shared_parent], help="Preview or submit direct broker sync (preview by default).")
+    _add_sync_submit_args(p_submit)
+
+    p_run = sub.add_parser("run", parents=[shared_parent], help="Compatibility alias for `mino sync submit`.")
+    _add_sync_submit_args(p_run)
 
     p_st = sub.add_parser("status", parents=[shared_parent], help="Query durable sync request status (read-only).")
     add_write_account_arg(p_st, required=True)

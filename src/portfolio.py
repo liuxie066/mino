@@ -261,7 +261,10 @@ class PortfolioManager:
                    cash_flow_dataset: Any = None,
                    nav_history_snapshot: Optional[tuple[NAVHistory, ...]] = None,
                    normalized_valuation: Any = None,
-                   snapshot_write_authority: Any = None) -> NAVHistory:
+                   snapshot_write_authority: Any = None,
+                   reason: Optional[str] = None,
+                   expected_plan_sha256: Optional[str] = None,
+                   enforce_overwrite_guard: bool = False) -> NAVHistory:
         """
         记录每日净值（按Excel账户净值sheet逻辑）
         计算字段：股票市值、现金结余、账户净值、占比、份额变动、涨幅、资产升值
@@ -270,6 +273,13 @@ class PortfolioManager:
         - 当日资金变动 = 当日出入金总和
         - 当日资产升值 = 今日账户净值 - 昨日账户净值 - 当日资金变动
         """
+        extra: dict[str, Any] = {}
+        if reason is not None:
+            extra["reason"] = reason
+        if expected_plan_sha256 is not None:
+            extra["expected_plan_sha256"] = expected_plan_sha256
+        if enforce_overwrite_guard:
+            extra["enforce_overwrite_guard"] = True
         return self.nav_record_service.record_nav(
             account=account,
             valuation=valuation,
@@ -284,6 +294,7 @@ class PortfolioManager:
             nav_history_snapshot=nav_history_snapshot,
             normalized_valuation=normalized_valuation,
             snapshot_write_authority=snapshot_write_authority,
+            **extra,
         )
 
     def build_cash_flow_dataset(

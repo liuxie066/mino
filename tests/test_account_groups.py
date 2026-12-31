@@ -205,7 +205,8 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
     }
     assert ran_accounts == ["active_acc"]
 
-    # Opt-in with include_disabled_accounts=True runs disabled/archived explicitly
+    # Opt-in with include_disabled_accounts=True runs active nav_enabled=False account,
+    # while archived accounts remain strictly forbidden for new formal NAV settlement (Item 01 / N3).
     ran_accounts.clear()
     res_opt_in = job.run(
         accounts=["disabled_acc", "archived_acc"],
@@ -214,8 +215,13 @@ def test_account_status_nav_scheduling_and_om_v1_discovery_isolation(tmp_path, n
         include_disabled_accounts=True,
         now_utc="2026-07-27T00:30:00Z",
     )
-    assert res_opt_in["success"] is True
-    assert set(ran_accounts) == {"disabled_acc", "archived_acc"}
+    assert res_opt_in["success"] is False
+    assert ran_accounts == ["disabled_acc"]
+    opt_statuses = {item["account"]: item["status"] for item in res_opt_in["items"]}
+    assert opt_statuses == {
+        "disabled_acc": "dry_run",
+        "archived_acc": "account_archived_nav_forbidden",
+    }
 
 
 def test_account_group_crud_dedup_order_archive_reject_and_delete_mapping_only(tmp_path):

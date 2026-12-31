@@ -43,15 +43,30 @@ class FeishuHoldingsEventAdapter:
     sdk_available = staticmethod(FeishuBitableEventAdapter.sdk_available)
 
     def start(self, callback: Callable[[Dict[str, Any]], Any]) -> None:
-        self._adapter.start(callback)
+        from src.app.feishu_events_ops import suppress_lark_sdk_loggers
+
+        with suppress_lark_sdk_loggers(sdk_module=self._adapter._sdk_module):
+            self._adapter.start(callback)
 
     def subscribe(self) -> Dict[str, Any]:
-        outcome = self._adapter.subscribe()["results"][0]
+        from src.app.feishu_events_ops import (
+            redact_target_payload,
+            suppress_lark_sdk_loggers,
+        )
+
+        with suppress_lark_sdk_loggers(sdk_module=self._adapter._sdk_module):
+            outcome = self._adapter.subscribe()["results"][0]
         if not outcome["success"]:
-            raise RuntimeError(outcome["error"])
+            err = RuntimeError(outcome["error"])
+            err.safe_outcome = dict(outcome)  # type: ignore[attr-defined]
+            raise err
         return {
             "success": True,
-            "target": self.target.as_dict(),
+            "target": redact_target_payload(
+                self.target.as_dict(),
+                targets=(self.target,),
+                extra_secrets=(self.app_secret,),
+            ),
             "file_type": HOLDINGS_FILE_TYPE,
             "subscription_event_type": HOLDINGS_SUBSCRIPTION_EVENT_TYPE,
             "response": outcome["response"],

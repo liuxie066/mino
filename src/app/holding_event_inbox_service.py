@@ -171,9 +171,10 @@ class HoldingEventInboxService:
             try:
                 self.process_due(limit=limit)
             except Exception as exc:
-                error = str(exc) or exc.__class__.__name__
+                from src.app.feishu_events_ops import safe_exception_class
+
                 print(
-                    f"holdings event worker cycle failed: {error}",
+                    f"holdings event worker cycle failed (exception={safe_exception_class(exc)})",
                     file=sys.stderr,
                     flush=True,
                 )

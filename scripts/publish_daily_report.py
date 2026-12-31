@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from src import config as app_config
+from src.time_utils import bj_today
 
 # Prefer the service bundle so NAV, report payload, and page fields share one snapshot.
 
@@ -80,25 +81,46 @@ def parse_args() -> argparse.Namespace:
         "--sync-futu-cash-mmf",
         dest="sync_futu_cash_mmf",
         action="store_true",
-        help="Observe Futu CASH and sync MMF before building the report snapshot.",
+        help=(
+            "Optional legacy pre-report Futu sync via daily_report_bundle. "
+            "When neither --sync-futu-dry-run nor --sync-futu-write is given, "
+            "reads report.sync_futu_dry_run / MINO_SYNC_FUTU_DRY_RUN (default true: "
+            "previews sync_cash_and_mmf even with --write-nav --confirm; pass "
+            "--sync-futu-dry-run to force preview). When --write-nav --confirm is set "
+            "and sync_futu_dry_run is false (via --sync-futu-write or config/env), "
+            "accounts in futu.profiles run full sync_portfolio (securities + "
+            "cash/MMF/pending), while unprofiled accounts attempt "
+            "sync_cash_and_mmf(dry_run=False) (failing closed on real OpenD without a profile)."
+        ),
     )
     parser.add_argument(
         "--no-sync-futu-cash-mmf",
         dest="sync_futu_cash_mmf",
         action="store_false",
-        help="Disable Futu CASH observation/MMF sync even if enabled in config/env.",
+        help="Disable optional legacy pre-report Futu sync even if enabled in config/env.",
     )
     parser.add_argument(
         "--sync-futu-dry-run",
         dest="sync_futu_dry_run",
         action="store_true",
-        help="Preview Futu CASH observation/MMF sync (default).",
+        help=(
+            "Force preview of optional pre-report Futu sync via sync_cash_and_mmf(dry_run=True) "
+            "(fallback default is report.sync_futu_dry_run / MINO_SYNC_FUTU_DRY_RUN, defaulting "
+            "to true; unlike daily-job, daily_report_bundle does not run holdings_preflight and "
+            "does not reject --sync-futu-dry-run with --write-nav)."
+        ),
     )
     parser.add_argument(
         "--sync-futu-write",
         dest="sync_futu_dry_run",
         action="store_false",
-        help="Write MMF changes; Futu CASH remains observe-only.",
+        help=(
+            "Force sync_futu_dry_run=False for optional pre-report Futu sync when "
+            "--write-nav --confirm is also set (same write path as setting "
+            "report.sync_futu_dry_run=false / MINO_SYNC_FUTU_DRY_RUN=false: runs full "
+            "sync_portfolio for accounts in futu.profiles; attempts "
+            "sync_cash_and_mmf(dry_run=False) otherwise, which still requires a Futu profile on real OpenD)."
+        ),
     )
     parser.set_defaults(
         write_nav=False,
@@ -205,6 +227,34 @@ def build_report_data(
     )
 
 
+def _resolve_report_request_scope(
+    *,
+    account: Optional[str],
+    nav_date: Optional[str],
+    dry_run: bool,
+) -> tuple[Optional[str], Optional[str]]:
+    """Resolve explicit account and Beijing today date for dry-run report previews.
+
+    Daily report preview sends ``overwrite_existing=True`` so read-only HTML
+    rendering succeeds even when today's NAV row already exists; resolving an
+    omitted account or omitted nav_date satisfies the shared single-account /
+    single-date overwrite scope guard without weakening service validation.
+    """
+    if not dry_run:
+        return account, nav_date
+    resolved_account = (
+        str(account).strip()
+        if account is not None and str(account).strip()
+        else app_config.get_account()
+    )
+    resolved_nav_date = (
+        str(nav_date).strip()
+        if nav_date is not None and str(nav_date).strip()
+        else bj_today().isoformat()
+    )
+    return resolved_account, resolved_nav_date
+
+
 def _build_report_data_via_service(
     *,
     price_timeout: int,
@@ -221,9 +271,14 @@ def _build_report_data_via_service(
 ) -> dict[str, Any]:
     from src.service.client import PortfolioServiceClient
 
+    effective_account, effective_nav_date = _resolve_report_request_scope(
+        account=account,
+        nav_date=nav_date,
+        dry_run=dry_run,
+    )
     client = PortfolioServiceClient(base_url=service_url, timeout=service_timeout)
     kwargs = {
-        "account": account,
+        "account": effective_account,
         "price_timeout": price_timeout,
         "dry_run": dry_run,
         "confirm": confirm,
@@ -233,8 +288,8 @@ def _build_report_data_via_service(
         "sync_futu_dry_run": sync_futu_dry_run,
         "run_id": run_id,
     }
-    if nav_date is not None:
-        kwargs["nav_date"] = nav_date
+    if effective_nav_date is not None:
+        kwargs["nav_date"] = effective_nav_date
     return client.daily_report_bundle(**kwargs)
 
 
@@ -252,8 +307,13 @@ def _build_report_data_direct(
 ) -> dict[str, Any]:
     from src.service.application import PortfolioService
 
+    effective_account, effective_nav_date = _resolve_report_request_scope(
+        account=account,
+        nav_date=nav_date,
+        dry_run=dry_run,
+    )
     kwargs = {
-        "account": account,
+        "account": effective_account,
         "price_timeout": price_timeout,
         "dry_run": dry_run,
         "confirm": confirm,
@@ -263,8 +323,8 @@ def _build_report_data_direct(
         "sync_futu_dry_run": sync_futu_dry_run,
         "run_id": run_id,
     }
-    if nav_date is not None:
-        kwargs["nav_date"] = nav_date
+    if effective_nav_date is not None:
+        kwargs["nav_date"] = effective_nav_date
     bundle = PortfolioService().daily_report_bundle(**kwargs)
     if not bundle.get("success"):
         raise RuntimeError(json.dumps(bundle, ensure_ascii=False))

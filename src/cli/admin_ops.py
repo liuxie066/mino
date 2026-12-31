@@ -243,9 +243,17 @@ def _service_or_fallback(
         )
 
         try:
+            from src import config as _svc_cfg
+
+            raw_timeout = getattr(args, "service_timeout", None)
+            effective_timeout = (
+                float(raw_timeout)
+                if raw_timeout is not None
+                else (_svc_cfg.get_float("service.timeout", 0.5) or 0.5)
+            )
             client = PortfolioServiceClient(
                 base_url=getattr(args, "service_url", None),
-                timeout=float(getattr(args, "service_timeout", 0.5)),
+                timeout=effective_timeout,
             )
             return _call_backend(args, lambda: service_call(client))
         except PortfolioServiceUnavailable as exc:
@@ -420,14 +428,14 @@ def cmd_holdings_events_status(args):
 
     require_feishu_backend("holdings event listener")
 
+    from src.app.feishu_events_ops import classify_target_config_error, target_to_dict
+
     target = None
     target_error = None
     try:
         target = HoldingsEventTarget.from_config()
-    except FeishuCredentialConfigError as exc:
-        target_error = exc.code
-    except ValueError as exc:
-        target_error = str(exc)
+    except Exception as exc:
+        target_error = classify_target_config_error(exc)
     sdk_available = FeishuHoldingsEventAdapter.sdk_available()
     credential_issues = []
 
@@ -459,6 +467,7 @@ def cmd_holdings_events_status(args):
         listener_app_id_configured and listener_app_secret_configured
     )
     agent_ready = bool(agent_app_id_configured and agent_app_secret_configured)
+
     result = {
         "success": bool(
             target_error is None
@@ -469,7 +478,7 @@ def cmd_holdings_events_status(args):
             and agent_ready
         ),
         "read_only": True,
-        "target": target.as_dict() if target else None,
+        "target": target_to_dict(target) if target else None,
         "target_status": {
             "valid": target_error is None,
             "error": target_error,
@@ -502,6 +511,12 @@ def cmd_holdings_events_status(args):
 
 
 def cmd_holdings_events_subscribe(args):
+    from src.app.feishu_events_ops import (
+        check_holdings_file_subscription_scope,
+        enrich_subscription_result,
+        format_event_failure_summary,
+        target_to_dict,
+    )
     from src.storage import require_feishu_backend
 
     require_feishu_backend("holdings event listener")
@@ -509,7 +524,86 @@ def cmd_holdings_events_subscribe(args):
         raise SystemExit("holdings events subscribe requires --confirm")
     from src.feishu.holdings_event_adapter import FeishuHoldingsEventAdapter
 
-    result = FeishuHoldingsEventAdapter().subscribe()
+    try:
+        adapter = FeishuHoldingsEventAdapter()
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="adapter_init",
+            error_code="SUBSCRIPTION_FAILED",
+            exc=exc,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings",
+            "subscription_granularity": "bitable_file",
+            "error": summary["error"],
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    shared_conflict = check_holdings_file_subscription_scope(adapter.target)
+    if shared_conflict is not None:
+        result = {
+            "success": False,
+            "code": str(shared_conflict.get("code") or "SUBSCRIPTION_SCOPE_EXCEEDS_AUTHORIZATION"),
+            "scope": "holdings",
+            "subscription_granularity": "bitable_file",
+            "error": str(
+                shared_conflict.get("error")
+                or "holdings-only subscription blocked by shared-file or target conflict"
+            ),
+            **shared_conflict,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    extra_secrets = (getattr(adapter, "app_secret", None),)
+    try:
+        raw = adapter.subscribe()
+    except Exception as exc:
+        safe_outcome = getattr(exc, "safe_outcome", None)
+        if isinstance(safe_outcome, dict):
+            summary = format_event_failure_summary(
+                stage="subscribe_response" if safe_outcome.get("response_code") is not None else "subscribe_runtime",
+                error_code="SUBSCRIPTION_FAILED",
+                exc=None if safe_outcome.get("response_code") is not None else exc,
+                response_code=safe_outcome.get("response_code"),
+                log_id=safe_outcome.get("log_id"),
+                targets=(adapter.target,),
+                extra_secrets=extra_secrets,
+            )
+        else:
+            summary = format_event_failure_summary(
+                stage="subscribe_runtime",
+                error_code="SUBSCRIPTION_FAILED",
+                exc=exc,
+                targets=(adapter.target,),
+                extra_secrets=extra_secrets,
+            )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "scope": "holdings",
+            "subscription_granularity": "bitable_file",
+            "targets": [target_to_dict(adapter.target)],
+            "error": summary["error"],
+            **({"response_code": summary["response_code"]} if "response_code" in summary else {}),
+            **({"log_id": summary["log_id"]} if "log_id" in summary else {}),
+            **({"exception_class": summary["exception_class"]} if "exception_class" in summary else {}),
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    result = enrich_subscription_result(
+        raw,
+        scope="holdings",
+        targets=(adapter.target,),
+        extra_secrets=extra_secrets,
+    )
     _dump(result, bool(getattr(args, "json", False)))
     return result
 
@@ -551,6 +645,14 @@ def _holding_monitor_worker(storage, store, stop_event, *, target=None):
 
 
 def cmd_holdings_events_listen(args):
+    from src.app.feishu_events_ops import (
+        ListenerAlreadyRunningError,
+        acquire_listener_locks,
+        emit_listener_lifecycle,
+        format_event_failure_summary,
+        target_to_dict,
+        utc_now_iso,
+    )
     from src.storage import require_feishu_backend
 
     require_feishu_backend("holdings event listener")
@@ -560,32 +662,140 @@ def cmd_holdings_events_listen(args):
     from src.feishu.holdings_event_adapter import FeishuHoldingsEventAdapter
     from src.service.application import PortfolioService
 
-    inbox = HoldingEventInboxService(storage=PortfolioService().storage)
-    adapter = FeishuHoldingsEventAdapter(target=inbox.target)
-    stop_event = threading.Event()
-    worker = threading.Thread(
-        target=inbox.run_worker_loop,
-        kwargs={
-            "stop_event": stop_event,
-            "poll_seconds": float(args.poll_seconds),
-            "limit": int(args.limit),
-        },
-        name="holdings-event-worker",
-        daemon=True,
-    )
-    worker.start()
-    monitor_worker = _holding_monitor_worker(
-        inbox.storage, inbox.store, stop_event,
-        target=(inbox.target.file_token, inbox.target.table_id),
-    )
     try:
-        adapter.start(inbox.accept)
-    finally:
-        stop_event.set()
-        worker.join(timeout=10)
-        if monitor_worker is not None:
-            monitor_worker.join()
-    return {"success": True, "status": "stopped"}
+        inbox = HoldingEventInboxService(storage=PortfolioService().storage)
+        adapter = FeishuHoldingsEventAdapter(target=inbox.target)
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="adapter_init",
+            error_code="LISTENER_INIT_FAILED",
+            exc=exc,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings",
+            "status": "failed",
+            "lifecycle": "failed",
+            "error": summary["error"],
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    started_at = utc_now_iso()
+    targets = [target_to_dict(inbox.target)]
+    failure_summary: dict[str, Any] | None = None
+    try:
+        with acquire_listener_locks((inbox.target,)):
+            stop_event = threading.Event()
+            worker = threading.Thread(
+                target=inbox.run_worker_loop,
+                kwargs={
+                    "stop_event": stop_event,
+                    "poll_seconds": float(args.poll_seconds),
+                    "limit": int(args.limit),
+                },
+                name="holdings-event-worker",
+                daemon=True,
+            )
+            worker.start()
+            monitor_worker = _holding_monitor_worker(
+                inbox.storage, inbox.store, stop_event,
+                target=(inbox.target.file_token, inbox.target.table_id),
+            )
+            emit_listener_lifecycle("started", scope="holdings", targets=targets, timestamp_utc=started_at)
+            try:
+                adapter.start(inbox.accept)
+            except Exception as exc:
+                failure_summary = format_event_failure_summary(
+                    stage="listen_runtime",
+                    error_code="LISTENER_RUNTIME_ERROR",
+                    exc=exc,
+                )
+            finally:
+                stop_event.set()
+                worker.join(timeout=10)
+                if monitor_worker is not None:
+                    monitor_worker.join()
+    except ListenerAlreadyRunningError as exc:
+        result = {
+            "success": False,
+            "code": "LISTENER_ALREADY_RUNNING",
+            "scope": "holdings",
+            "status": "failed",
+            "lifecycle": "failed",
+            "targets": targets,
+            "lock_key": exc.lock_key,
+            "error": str(exc),
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="lock",
+            error_code="LISTENER_LOCK_ERROR",
+            exc=exc,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings",
+            "status": "failed",
+            "lifecycle": "failed",
+            "targets": targets,
+            "error": summary["error"],
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    exited_at = utc_now_iso()
+    if failure_summary is not None:
+        emit_listener_lifecycle(
+            "failed",
+            scope="holdings",
+            targets=targets,
+            timestamp_utc=exited_at,
+            failure_summary=failure_summary,
+        )
+        result = {
+            "success": False,
+            "code": failure_summary["code"],
+            "reason": failure_summary["reason"],
+            "exception_class": failure_summary["exception_class"],
+            "scope": "holdings",
+            "status": "failed",
+            "lifecycle": "failed",
+            "lifecycle_events": ["started", "failed"],
+            "targets": targets,
+            "started_at_utc": started_at,
+            "exited_at_utc": exited_at,
+            "error": failure_summary["error"],
+            "events_received_verified": False,
+            "note": "holdings listener exited with an error; process start does not prove event arrival or remote subscription",
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    emit_listener_lifecycle("stopped", scope="holdings", targets=targets, timestamp_utc=exited_at)
+    result = {
+        "success": True,
+        "scope": "holdings",
+        "status": "stopped",
+        "lifecycle": "stopped",
+        "lifecycle_events": ["started", "stopped"],
+        "targets": targets,
+        "started_at_utc": started_at,
+        "exited_at_utc": exited_at,
+        "events_received_verified": False,
+        "note": "holdings listener stopped; process start does not prove event arrival or remote subscription",
+    }
+    _dump(result, bool(getattr(args, "json", False)))
+    return result
 
 
 def _combined_event_targets():
@@ -612,6 +822,8 @@ def cmd_events_status(args):
         validate_bitable_targets,
     )
 
+    from src.app.feishu_events_ops import classify_target_config_error, target_to_dict
+
     targets = []
     registry_error = None
     try:
@@ -621,7 +833,7 @@ def cmd_events_status(args):
         ]
         validate_bitable_targets(targets)
     except Exception as exc:
-        registry_error = str(exc) or exc.__class__.__name__
+        registry_error = classify_target_config_error(exc)
     sdk_available = FeishuBitableEventAdapter.sdk_available()
     credential_issues = []
 
@@ -653,6 +865,7 @@ def cmd_events_status(args):
         listener_app_id_configured and listener_app_secret_configured
     )
     agent_ready = bool(agent_app_id_configured and agent_app_secret_configured)
+
     registry_valid = registry_error is None
     result = {
         "success": bool(
@@ -666,7 +879,7 @@ def cmd_events_status(args):
         "target_registry": {
             "valid": registry_valid,
             "error": registry_error,
-            "targets": [target.as_dict() for target in targets],
+            "targets": [target_to_dict(target) for target in targets],
         },
         "credentials": {
             "listener_ingress": {
@@ -699,6 +912,12 @@ def cmd_events_status(args):
 
 
 def cmd_events_subscribe(args):
+    from src.app.feishu_events_ops import (
+        classify_target_config_error,
+        enrich_subscription_result,
+        format_event_failure_summary,
+        target_to_dict,
+    )
     from src.storage import require_feishu_backend
 
     require_feishu_backend("feishu bitable event listener")
@@ -706,20 +925,122 @@ def cmd_events_subscribe(args):
         raise SystemExit("events subscribe requires --confirm")
     from src.feishu.bitable_event_adapter import FeishuBitableEventAdapter
 
-    targets = _combined_event_targets()
-    result = FeishuBitableEventAdapter(targets=targets).subscribe()
+    try:
+        targets = _combined_event_targets()
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="target",
+            error_code="EVENT_TARGET_INVALID",
+            exc=exc,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "subscription_granularity": "bitable_file",
+            "error": classify_target_config_error(exc),
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    try:
+        adapter = FeishuBitableEventAdapter(targets=targets)
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="adapter_init",
+            error_code="SUBSCRIPTION_FAILED",
+            exc=exc,
+            targets=targets,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "subscription_granularity": "bitable_file",
+            "targets": [target_to_dict(t) for t in targets],
+            "error": summary["error"],
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    extra_secrets = (
+        getattr(adapter, "app_id", None),
+        getattr(adapter, "app_secret", None),
+    )
+    try:
+        raw = adapter.subscribe()
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="subscribe_runtime",
+            error_code="SUBSCRIPTION_FAILED",
+            exc=exc,
+            targets=targets,
+            extra_secrets=extra_secrets,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "subscription_granularity": "bitable_file",
+            "targets": [target_to_dict(t) for t in targets],
+            "error": summary["error"],
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    result = enrich_subscription_result(
+        raw,
+        scope="holdings-and-cash-flow",
+        targets=targets,
+        extra_secrets=extra_secrets,
+    )
     _dump(result, bool(getattr(args, "json", False)))
     return result
 
 
 def cmd_events_listen(args):
+    from src.app.feishu_events_ops import (
+        ListenerAlreadyRunningError,
+        acquire_listener_locks,
+        classify_target_config_error,
+        emit_listener_lifecycle,
+        format_event_failure_summary,
+        target_to_dict,
+        utc_now_iso,
+    )
     from src.storage import require_feishu_backend
 
     require_feishu_backend("feishu bitable event listener")
     if not bool(args.confirm):
         raise SystemExit("events listen requires --confirm")
 
-    targets = _combined_event_targets()
+    try:
+        targets = _combined_event_targets()
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="target",
+            error_code="EVENT_TARGET_INVALID",
+            exc=exc,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "status": "failed",
+            "lifecycle": "failed",
+            "error": classify_target_config_error(exc),
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
 
     from src.app.cash_flow_event_completion_service import (
         CashFlowEventCompletionService,
@@ -730,25 +1051,48 @@ def cmd_events_listen(args):
     from src.feishu.bitable_event_adapter import FeishuBitableEventAdapter
     from src.service.application import PortfolioService
 
-    holdings_target, cash_flow_target = targets
-    storage = PortfolioService().storage
-    store = OperationStateStore()
-    holdings_inbox = HoldingEventInboxService(
-        storage=storage,
-        store=store,
-        target=holdings_target,
-    )
-    completion = CashFlowEventCompletionService(
-        storage=storage,
-        operation_store=store,
-    )
-    cash_flow_inbox = CashFlowEventInboxService(
-        store=store,
-        record_handler=completion,
-        terminal_failure_receipt_factory=completion.terminal_failure_receipts,
-        target=cash_flow_target,
-    )
-    adapter = FeishuBitableEventAdapter(targets=targets)
+    target_dicts = [target_to_dict(t) for t in targets]
+    try:
+        holdings_target, cash_flow_target = targets
+        storage = PortfolioService().storage
+        store = OperationStateStore()
+        holdings_inbox = HoldingEventInboxService(
+            storage=storage,
+            store=store,
+            target=holdings_target,
+        )
+        completion = CashFlowEventCompletionService(
+            storage=storage,
+            operation_store=store,
+        )
+        cash_flow_inbox = CashFlowEventInboxService(
+            store=store,
+            record_handler=completion,
+            terminal_failure_receipt_factory=completion.terminal_failure_receipts,
+            target=cash_flow_target,
+        )
+        adapter = FeishuBitableEventAdapter(targets=targets)
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="adapter_init",
+            error_code="LISTENER_INIT_FAILED",
+            exc=exc,
+            targets=targets,
+        )
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "status": "failed",
+            "lifecycle": "failed",
+            "targets": target_dicts,
+            "error": summary["error"],
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
 
     def accept(payload):
         outcomes = {
@@ -770,58 +1114,293 @@ def cmd_events_listen(args):
             "outcomes": outcomes,
         }
 
-    stop_event = threading.Event()
-    workers = [
-        threading.Thread(
-            target=holdings_inbox.run_worker_loop,
-            kwargs={
-                "stop_event": stop_event,
-                "poll_seconds": float(args.poll_seconds),
-                "limit": int(args.limit),
-            },
-            name="holdings-event-worker",
-            daemon=True,
-        ),
-        threading.Thread(
-            target=cash_flow_inbox.run_worker_loop,
-            kwargs={
-                "stop_event": stop_event,
-                "poll_seconds": float(args.poll_seconds),
-                "limit": int(args.limit),
-            },
-            name="cash-flow-event-worker",
-            daemon=True,
-        ),
-    ]
-    started_workers = []
-    monitor_worker = None
+    started_at = utc_now_iso()
+    failure_summary: dict[str, Any] | None = None
     try:
-        for worker in workers:
-            worker.start()
-            started_workers.append(worker)
-        monitor_worker = _holding_monitor_worker(
-            storage, store, stop_event, target=(holdings_target.file_token, holdings_target.table_id),
+        with acquire_listener_locks(targets):
+            stop_event = threading.Event()
+            workers = [
+                threading.Thread(
+                    target=holdings_inbox.run_worker_loop,
+                    kwargs={
+                        "stop_event": stop_event,
+                        "poll_seconds": float(args.poll_seconds),
+                        "limit": int(args.limit),
+                    },
+                    name="holdings-event-worker",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=cash_flow_inbox.run_worker_loop,
+                    kwargs={
+                        "stop_event": stop_event,
+                        "poll_seconds": float(args.poll_seconds),
+                        "limit": int(args.limit),
+                    },
+                    name="cash-flow-event-worker",
+                    daemon=True,
+                ),
+            ]
+            started_workers = []
+            monitor_worker = None
+            emit_listener_lifecycle(
+                "started",
+                scope="holdings-and-cash-flow",
+                targets=target_dicts,
+                timestamp_utc=started_at,
+            )
+            try:
+                for worker in workers:
+                    worker.start()
+                    started_workers.append(worker)
+                monitor_worker = _holding_monitor_worker(
+                    storage, store, stop_event, target=(holdings_target.file_token, holdings_target.table_id),
+                )
+                adapter.start(accept)
+            except Exception as exc:
+                failure_summary = format_event_failure_summary(
+                    stage="listen_runtime",
+                    error_code="LISTENER_RUNTIME_ERROR",
+                    exc=exc,
+                )
+            finally:
+                stop_event.set()
+                for worker in started_workers:
+                    worker.join(timeout=10)
+                if monitor_worker is not None:
+                    monitor_worker.join()
+    except ListenerAlreadyRunningError as exc:
+        result = {
+            "success": False,
+            "code": "LISTENER_ALREADY_RUNNING",
+            "scope": "holdings-and-cash-flow",
+            "status": "failed",
+            "lifecycle": "failed",
+            "targets": target_dicts,
+            "lock_key": exc.lock_key,
+            "error": str(exc),
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    except Exception as exc:
+        summary = format_event_failure_summary(
+            stage="lock",
+            error_code="LISTENER_LOCK_ERROR",
+            exc=exc,
         )
-        adapter.start(accept)
-    finally:
-        stop_event.set()
-        for worker in started_workers:
-            worker.join(timeout=10)
-        if monitor_worker is not None:
-            monitor_worker.join()
-    result = {"success": True, "status": "stopped"}
+        result = {
+            "success": False,
+            "code": summary["code"],
+            "reason": summary["reason"],
+            "exception_class": summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "status": "failed",
+            "lifecycle": "failed",
+            "targets": target_dicts,
+            "error": summary["error"],
+            "events_received_verified": False,
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    exited_at = utc_now_iso()
+    if failure_summary is not None:
+        emit_listener_lifecycle(
+            "failed",
+            scope="holdings-and-cash-flow",
+            targets=target_dicts,
+            timestamp_utc=exited_at,
+            failure_summary=failure_summary,
+        )
+        result = {
+            "success": False,
+            "code": failure_summary["code"],
+            "reason": failure_summary["reason"],
+            "exception_class": failure_summary["exception_class"],
+            "scope": "holdings-and-cash-flow",
+            "status": "failed",
+            "lifecycle": "failed",
+            "lifecycle_events": ["started", "failed"],
+            "targets": target_dicts,
+            "started_at_utc": started_at,
+            "exited_at_utc": exited_at,
+            "error": failure_summary["error"],
+            "events_received_verified": False,
+            "note": "combined listener exited with an error; process start does not prove event arrival or remote subscription",
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+    emit_listener_lifecycle(
+        "stopped",
+        scope="holdings-and-cash-flow",
+        targets=target_dicts,
+        timestamp_utc=exited_at,
+    )
+    result = {
+        "success": True,
+        "scope": "holdings-and-cash-flow",
+        "status": "stopped",
+        "lifecycle": "stopped",
+        "lifecycle_events": ["started", "stopped"],
+        "targets": target_dicts,
+        "started_at_utc": started_at,
+        "exited_at_utc": exited_at,
+        "events_received_verified": False,
+        "note": "combined listener stopped; process start does not prove event arrival or remote subscription",
+    }
     _dump(result, bool(getattr(args, "json", False)))
     return result
 
 
+def cmd_admin_events_status(args):
+    from src.app.feishu_events_ops import resolve_event_scope
+
+    scope = resolve_event_scope(getattr(args, "scope", None))
+    if scope == "holdings":
+        res = cmd_holdings_events_status(args)
+    else:
+        res = cmd_events_status(args)
+    if isinstance(res, dict):
+        res = {**res, "scope": scope}
+    return res
+
+
+def cmd_admin_events_subscribe(args):
+    from src.app.feishu_events_ops import resolve_event_scope
+
+    scope = resolve_event_scope(getattr(args, "scope", None))
+    if scope == "holdings":
+        return cmd_holdings_events_subscribe(args)
+    return cmd_events_subscribe(args)
+
+
+def cmd_admin_events_listen(args):
+    from src.app.feishu_events_ops import resolve_event_scope
+
+    scope = resolve_event_scope(getattr(args, "scope", None))
+    if scope == "holdings":
+        return cmd_holdings_events_listen(args)
+    return cmd_events_listen(args)
+
+
 def cmd_futu_sync(args):
+    from src import config
+
+    raw_account = getattr(args, "account", None)
+    account = str(raw_account or "").strip()
+    if not account:
+        result = {
+            "success": False,
+            "code": "INVALID_ARGUMENTS",
+            "error": "--account is required for Futu sync",
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    scope = str(getattr(args, "scope", "all") or "all").strip().lower()
+    if scope not in {"all", "cash-mmf"}:
+        result = {
+            "success": False,
+            "code": "UNSUPPORTED_SYNC_SCOPE",
+            "error": (
+                f"unsupported Futu sync scope: {scope!r} "
+                "(supported scopes: 'all', 'cash-mmf')"
+            ),
+            "scope": scope,
+            "supported_scopes": ["all", "cash-mmf"],
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
+    raw_profiles = config.get("futu.profiles")
+    if isinstance(raw_profiles, dict) and raw_profiles:
+        try:
+            config.validate_unique_futu_profile(account, require_real_env=False)
+        except config.FutuProfileConflictError as exc:
+            result = {
+                "success": False,
+                "code": "FUTU_PROFILE_CONFLICT",
+                "error": str(exc),
+                "account": account,
+                "conflicting_account": exc.conflicting_account,
+            }
+            _dump(result, bool(getattr(args, "json", False)))
+            return result
+        except (ValueError, TypeError) as exc:
+            result = {
+                "success": False,
+                "code": "FUTU_PROFILE_NOT_CONFIGURED",
+                "error": str(exc),
+                "account": account,
+            }
+            _dump(result, bool(getattr(args, "json", False)))
+            return result
+
+    if scope == "cash-mmf":
+        if bool(getattr(args, "allow_empty_stock_snapshot", False)):
+            result = {
+                "success": False,
+                "code": "INVALID_ARGUMENTS",
+                "error": (
+                    "--allow-empty-stock-snapshot is only valid with --scope all --write --confirm; "
+                    "cash-mmf sync does not touch securities"
+                ),
+                "scope": "cash-mmf",
+            }
+            _dump(result, bool(getattr(args, "json", False)))
+            return result
+        if not bool(args.dry_run) and not bool(args.confirm):
+            raise SystemExit(
+                "Futu cash-mmf write requires --confirm. Re-run without --write for dry-run."
+            )
+        if bool(getattr(args, "require_service", False)) or bool(
+            getattr(args, "service_url", None)
+        ):
+            result = {
+                "success": False,
+                "code": "UNSUPPORTED_SYNC_SCOPE",
+                "error": (
+                    "local HTTP service /api/v1/futu/holdings/sync only supports --scope all; "
+                    "omit --require-service/--service-url or pass --no-service to run "
+                    "--scope cash-mmf directly"
+                ),
+                "scope": "cash-mmf",
+                "supported_service_scopes": ["all"],
+            }
+            _dump(result, bool(getattr(args, "json", False)))
+            return result
+
+        cash_kwargs = {
+            "account": account,
+            "dry_run": bool(args.dry_run),
+            "confirm": bool(args.confirm),
+        }
+
+        def direct_cash_mmf():
+            from src.service.application import PortfolioService
+
+            return PortfolioService().sync_futu_cash_mmf(**cash_kwargs)
+
+        result = _call_backend(args, direct_cash_mmf)
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
+
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("Futu holdings write requires --confirm. Re-run without --write for dry-run.")
-    if bool(args.allow_empty_stock_snapshot) and not bool(args.confirm):
-        raise SystemExit("--allow-empty-stock-snapshot requires --confirm.")
+    if bool(args.allow_empty_stock_snapshot) and (bool(args.dry_run) or not bool(args.confirm)):
+        result = {
+            "success": False,
+            "code": "EMPTY_SNAPSHOT_OVERWRITE_FORBIDDEN",
+            "error": "--allow-empty-stock-snapshot is only permitted with --scope all --write --confirm",
+            "account": account,
+            "scope": "all",
+            "dry_run": bool(args.dry_run),
+        }
+        _dump(result, bool(getattr(args, "json", False)))
+        return result
 
     kwargs = {
-        "account": _default_account(getattr(args, "account", None)),
+        "account": account,
         "dry_run": bool(args.dry_run),
         "confirm": bool(args.confirm),
         "allow_empty_stock_snapshot": bool(args.allow_empty_stock_snapshot),
@@ -1230,6 +1809,100 @@ def cmd_cash_flow_effects_scan(args):
     return result
 
 
+def _admin_build_futu_posting(args):
+    ref = getattr(args, "futu_entry_ref", None)
+    at = getattr(args, "futu_posted_at", None)
+    posted_date = getattr(args, "posted_date", None)
+    arrival_confirmed = bool(getattr(args, "arrival_confirmed", False))
+
+    if at is not None:
+        if posted_date is not None:
+            raise ValueError("--futu-posted-at and --posted-date cannot be combined")
+        if not str(ref or "").strip() or not str(at).strip():
+            raise ValueError("--futu-entry-ref and --futu-posted-at must be provided together as non-empty values")
+        return {"reference": str(ref).strip(), "posted_at": str(at).strip()}
+    if posted_date is not None:
+        date.fromisoformat(str(posted_date).strip())
+        payload: dict[str, Any] = {
+            "posted_date": str(posted_date).strip(),
+            "arrival_confirmed": arrival_confirmed,
+        }
+        if ref is not None and str(ref).strip():
+            payload["reference"] = str(ref).strip()
+        return payload
+    if arrival_confirmed:
+        raise ValueError("--arrival-confirmed requires --posted-date")
+    if ref is not None:
+        raise ValueError("--futu-entry-ref requires --futu-posted-at or --posted-date")
+    return None
+
+
+def _admin_resolve_external_action(args):
+    raw = getattr(args, "external_action", None)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        raise ValueError(
+            "--external-action cannot be empty; omit it for pure Futu effects or provide a valid action"
+        )
+    allowed = {"accept_current", "restore", "apply_delta", "already_reflected"}
+    if cleaned not in allowed:
+        raise ValueError(f"unsupported --external-action {raw!r}")
+    return cleaned
+
+
+def _verify_admin_effect_account(
+    store,
+    effect_id: str,
+    expected_account: str | None,
+    *,
+    require_account: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    if require_account and not str(expected_account or "").strip():
+        raise ValueError("--account is required to verify cash-flow effect ownership before preview or confirm")
+    effect = store.get_effect(effect_id)
+    if not effect:
+        raise KeyError(f"cash-flow effect not found: {effect_id}")
+    if expected_account is not None:
+        cleaned = str(expected_account).strip()
+        if not cleaned or str(effect.get("account") or "") != cleaned:
+            raise KeyError(f"cash-flow effect not found in account {cleaned!r}: {effect_id}")
+        return effect, True
+    return effect, False
+
+
+def _pending_effect_receipts_status(store) -> dict[str, Any]:
+    pending_count = 0
+    try:
+        pending_count = len(store.list_pending_receipts(limit=1000))
+    except Exception:
+        pending_count = 0
+    return {
+        "dispatched": False,
+        "pending_count": pending_count,
+        "dispatch_command": "mino admin audit receipts dispatch --confirm",
+        "note": "single-effect action does not dispatch receipts; run batch dispatch or scan with separate authorization",
+    }
+
+
+def _enrich_admin_effect_preview(preview: dict[str, Any], *, account_verified: bool) -> dict[str, Any]:
+    from src.cli.commands.cash_flow import _build_effect_target_changes
+
+    target_changes, actual_delta = _build_effect_target_changes(preview)
+    enriched = dict(preview)
+    enriched["account_verified"] = account_verified
+    enriched["target_changes"] = target_changes
+    enriched["actual_delta"] = actual_delta
+    if not account_verified:
+        warnings = list(enriched.get("warnings") or [])
+        warnings.append(
+            "account ownership was not verified because --account was omitted; pass --account A to verify ownership"
+        )
+        enriched["warnings"] = warnings
+    return enriched
+
+
 def cmd_cash_flow_effects_list(args):
     def direct():
         from src import config
@@ -1237,15 +1910,31 @@ def cmd_cash_flow_effects_list(args):
         from src.app.cash_flow_effect_store import CashFlowEffectStore
         from src.domain.incidents import sanitize_error_reason, sanitize_scan_scope
 
+        raw_account = getattr(args, "account", None)
+        use_all = bool(getattr(args, "all_accounts", False))
+        if raw_account is not None and use_all:
+            raise ValueError("--account and --all are mutually exclusive")
+        if raw_account is None and not use_all:
+            raise ValueError("cash-flow effects list requires --account ID or explicit --all")
+        if raw_account is not None and not str(raw_account).strip():
+            raise ValueError("--account must be a non-empty account ID")
+        req_account = None if use_all else str(raw_account).strip()
+        scope = "all" if use_all else "account"
+
         db_path = CashFlowEffectStore.resolve_db_path()
         if not db_path.exists():
-            return {"success": True, "effects": [], "scan_runs": []}
+            return {
+                "success": True,
+                "scope": scope,
+                "account": req_account,
+                "effects": [],
+                "scan_runs": [],
+            }
         store = CashFlowEffectStore(db_path=db_path, read_only=True)
         configured_cutover = config.get("cash_flow.effects.cutover_date")
         if configured_cutover not in (None, ""):
             store.assert_cutover(configured_cutover)
         service = CashFlowEffectService(storage=None, store=store)
-        req_account = getattr(args, "account", None)
         effects, warnings = service.list_effects_offline_readonly(
             account=req_account,
             latest_only=not bool(args.all_versions),
@@ -1263,6 +1952,8 @@ def cmd_cash_flow_effects_list(args):
         ]
         payload: dict[str, Any] = {
             "success": True,
+            "scope": scope,
+            "account": req_account,
             "effects": effects,
             "scan_runs": scan_runs,
         }
@@ -1278,14 +1969,22 @@ def cmd_cash_flow_effects_list(args):
 def cmd_cash_flow_effects_show(args):
     def direct():
         _, store, _ = _cash_flow_effect_components()
-        effect = store.get_effect(args.effect_id)
-        if not effect:
-            raise KeyError(f"cash-flow effect not found: {args.effect_id}")
-        return {
+        effect, account_verified = _verify_admin_effect_account(
+            store,
+            args.effect_id,
+            getattr(args, "account", None),
+        )
+        payload: dict[str, Any] = {
             "success": True,
+            "account_verified": account_verified,
             "effect": effect,
             "events": store.list_events(args.effect_id),
         }
+        if not account_verified:
+            payload["warnings"] = [
+                "account ownership was not verified because --account was omitted; pass --account A to verify ownership"
+            ]
+        return payload
 
     result = _call_backend(args, direct)
     _dump(result, args.json)
@@ -1294,14 +1993,24 @@ def cmd_cash_flow_effects_show(args):
 
 def cmd_cash_flow_effects_preview(args):
     def direct():
-        _, _, service = _cash_flow_effect_components()
-        return service.preview(
+        _, store, service = _cash_flow_effect_components()
+        _, account_verified = _verify_admin_effect_account(
+            store,
             args.effect_id,
-            external_action=getattr(args, "external_action", None),
-            historical_apply=bool(args.historical_apply),
-            **({"futu_posting": {"reference": args.futu_entry_ref, "posted_at": args.futu_posted_at}}
-               if getattr(args, "futu_entry_ref", None) or getattr(args, "futu_posted_at", None) else {}),
+            getattr(args, "account", None),
+            require_account=True,
         )
+        action = _admin_resolve_external_action(args)
+        futu_posting = _admin_build_futu_posting(args)
+        preview = service.preview(
+            args.effect_id,
+            external_action=action,
+            historical_apply=bool(args.historical_apply),
+            require_explicit_manual_action=True,
+            entry_surface="admin",
+            **({"futu_posting": futu_posting} if futu_posting is not None else {}),
+        )
+        return _enrich_admin_effect_preview(preview, account_verified=account_verified)
 
     result = _call_backend(args, direct)
     _dump(result, args.json)
@@ -1322,17 +2031,27 @@ def cmd_cash_flow_effects_confirm(args):
 
     def direct():
         _, store, service = _cash_flow_effect_components()
+        _, account_verified = _verify_admin_effect_account(
+            store,
+            args.effect_id,
+            getattr(args, "account", None),
+            require_account=True,
+        )
+        action = _admin_resolve_external_action(args)
+        futu_posting = _admin_build_futu_posting(args)
         result = service.confirm(
             args.effect_id,
             preview_hash=args.preview_hash,
             confirm=True,
-            external_action=getattr(args, "external_action", None),
+            external_action=action,
             historical_apply=bool(args.historical_apply),
-            **({"futu_posting": {"reference": args.futu_entry_ref, "posted_at": args.futu_posted_at}}
-               if getattr(args, "futu_entry_ref", None) or getattr(args, "futu_posted_at", None) else {}),
+            require_explicit_manual_action=True,
+            entry_surface="admin",
+            **({"futu_posting": futu_posting} if futu_posting is not None else {}),
         )
         result = dict(result)
-        result["receipts"] = _dispatch_effect_receipts(store)
+        result["account_verified"] = account_verified
+        result["receipts"] = _pending_effect_receipts_status(store)
         return result
 
     result = _call_backend(args, direct)
@@ -1348,7 +2067,7 @@ def cmd_cash_flow_effects_record_only(args):
         _, store, service = _cash_flow_effect_components()
         result = service.record_only(args.effect_id, confirm=True)
         result = dict(result)
-        result["receipts"] = _dispatch_effect_receipts(store)
+        result["receipts"] = _pending_effect_receipts_status(store)
         return result
 
     result = _call_backend(args, direct)
@@ -1364,7 +2083,7 @@ def cmd_cash_flow_effects_retry(args):
         _, store, service = _cash_flow_effect_components()
         result = service.retry(args.effect_id, confirm=True)
         result = dict(result)
-        result["receipts"] = _dispatch_effect_receipts(store)
+        result["receipts"] = _pending_effect_receipts_status(store)
         return result
 
     result = _call_backend(args, direct)
@@ -1497,86 +2216,255 @@ def cmd_compensation_retry(args):
     return result
 
 
-def cmd_nav_record(args):
-    if not bool(args.dry_run) and not bool(args.confirm):
-        raise SystemExit("nav record write requires --confirm. Re-run without --write for dry-run.")
+def _apply_execution_mode(args):
+    """Resolve --execution service|direct, legacy service flags, and --price-timeout."""
+    from src import config
 
-    def via_service(client):
+    execution = getattr(args, "execution", None)
+    explicit_no_service = bool(getattr(args, "no_service", False))
+    explicit_require_service = bool(getattr(args, "require_service", False))
+    if execution is not None:
+        if execution == "direct" and explicit_require_service:
+            raise ValueError("--execution direct conflicts with --require-service")
+        if execution == "service" and explicit_no_service:
+            raise ValueError("--execution service conflicts with --no-service")
+        args.no_service = execution == "direct"
+        args.require_service = execution == "service"
+    elif not explicit_no_service and not explicit_require_service:
+        cfg_exec = str(config.get("service.execution") or config.get("cli.execution") or "").strip().lower()
+        if cfg_exec == "direct":
+            args.no_service = True
+            args.require_service = False
+        elif cfg_exec == "service":
+            args.no_service = False
+            args.require_service = True
+
+    if getattr(args, "service_timeout", None) is None:
+        args.service_timeout = config.get_float("service.timeout", 0.5) or 0.5
+    price_timeout = getattr(args, "price_timeout", None)
+    if price_timeout is not None:
+        args.timeout = int(price_timeout)
+    elif getattr(args, "timeout", None) is None:
+        args.timeout = 30
+    return args
+
+
+def _validate_single_account_flag(raw_account: Any, *, flag_name: str = "--account") -> str:
+    text = str(raw_account or "").strip()
+    if not text:
+        raise ValueError(f"{flag_name} is required")
+    if "," in text:
+        raise ValueError(f"{flag_name} must specify a single account ID, got {raw_account!r}")
+    return text
+
+
+def _validate_explicit_nav_date(raw_date: Any) -> str:
+    text = str(raw_date or "").strip()
+    if not text or text == "auto":
+        raise ValueError("--nav-date (YYYY-MM-DD) is required")
+    date.fromisoformat(text)
+    return text
+
+
+def cmd_nav_summary(args):
+    _apply_execution_mode(args)
+    account = _validate_single_account_flag(getattr(args, "account", None))
+    nav_date = getattr(args, "nav_date", None)
+    if nav_date is not None:
+        nav_date = _validate_explicit_nav_date(nav_date)
+
+    from src.time_utils import bj_today
+
+    effective_nav_date = nav_date or bj_today().isoformat()
+
+    def bundle_kwargs():
         kwargs = {
-            "account": _default_account(args.account),
-            "price_timeout": args.timeout,
-            "dry_run": bool(args.dry_run),
-            "confirm": bool(args.confirm),
-            "overwrite_existing": bool(args.overwrite),
-            "use_bulk_persist": bool(args.use_bulk_persist),
+            "account": account,
+            "nav_date": effective_nav_date,
+            "price_timeout": int(args.timeout),
+            "dry_run": True,
+            "confirm": False,
+            "overwrite_existing": True,
+            "use_bulk_persist": False,
         }
-        if getattr(args, "nav_date", None):
-            kwargs["nav_date"] = args.nav_date
         if getattr(args, "run_id", None):
             kwargs["run_id"] = args.run_id
-        return client.record_nav(**kwargs)
+        return kwargs
+
+    def via_service(client):
+        return _daily_parts_from_bundle(client.daily_report_bundle(**bundle_kwargs()))
 
     def direct():
         from src.service.application import PortfolioService
 
+        return _daily_parts_from_bundle(PortfolioService().daily_report_bundle(**bundle_kwargs()))
+
+    nav_result, distribution_result = _service_or_fallback(
+        args,
+        via_service,
+        direct,
+        allow_fallback=not bool(getattr(args, "require_service", False)),
+    )
+    success = bool(nav_result.get("success")) and bool(distribution_result.get("success"))
+    payload = {
+        "success": success,
+        "read_only": True,
+        "command": "nav-summary",
+        "account": account,
+        "dry_run": True,
+        "nav": nav_result,
+        "distribution": distribution_result,
+    }
+    payload_run_id = nav_result.get("run_id") or getattr(args, "run_id", None)
+    if payload_run_id:
+        payload["run_id"] = payload_run_id
+    if not success:
+        payload["status"] = "failed"
+    _emit_daily(payload, args.json)
+    return payload
+
+
+def cmd_nav_record(args):
+    _apply_execution_mode(args)
+    if not bool(args.dry_run) and not bool(args.confirm):
+        raise SystemExit("nav record write requires --confirm. Re-run without --write for dry-run.")
+
+    raw_account = getattr(args, "account", None)
+    account_omitted = not str(raw_account or "").strip()
+    if bool(args.overwrite):
+        if account_omitted:
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": "NAV overwrite requires one explicit --account and one explicit --nav-date",
+            }
+        account = _validate_single_account_flag(raw_account)
+        nav_date_val = getattr(args, "nav_date", None)
+        if not str(nav_date_val or "").strip() or str(nav_date_val).strip() == "auto":
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": "NAV overwrite requires one explicit --account and one explicit --nav-date",
+            }
+        _validate_explicit_nav_date(nav_date_val)
+        if not bool(args.dry_run) and not str(getattr(args, "expected_plan_sha256", None) or "").strip():
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+            }
+    else:
+        if not account_omitted:
+            account = _validate_single_account_flag(raw_account)
+        else:
+            account = _default_account(None)
+
+    def _build_kwargs(acct):
         kwargs = {
-            "account": args.account,
-            "price_timeout": args.timeout,
+            "account": acct,
+            "price_timeout": int(args.timeout),
             "dry_run": bool(args.dry_run),
             "confirm": bool(args.confirm),
             "overwrite_existing": bool(args.overwrite),
-            "use_bulk_persist": bool(args.use_bulk_persist),
+            "use_bulk_persist": bool(getattr(args, "use_bulk_persist", False)),
         }
         if getattr(args, "nav_date", None):
             kwargs["nav_date"] = args.nav_date
         if getattr(args, "run_id", None):
             kwargs["run_id"] = args.run_id
-        return PortfolioService().record_nav(**kwargs)
+        if getattr(args, "reason", None) is not None:
+            kwargs["reason"] = args.reason
+        if getattr(args, "expected_plan_sha256", None) is not None:
+            kwargs["expected_plan_sha256"] = args.expected_plan_sha256
+        return kwargs
+
+    def via_service(client):
+        return client.record_nav(**_build_kwargs(account))
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        return PortfolioService().record_nav(**_build_kwargs(None if account_omitted else account))
 
     res = _service_or_fallback(args, via_service, direct, allow_fallback=False)
+    if account_omitted and isinstance(res, dict):
+        res = dict(res)
+        res["resolved_default_account"] = True
+        res["resolved_account"] = account
+        warnings = list(res.get("warnings") or [])
+        warnings.append(
+            f"account omitted; resolved default account '{account}'; "
+            f"please migrate to explicit `--account {account}`"
+        )
+        res["warnings"] = warnings
     _dump(res, args.json)
     return res
 
 
 def cmd_daily(args):
+    _apply_execution_mode(args)
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("daily write requires --confirm. Re-run without --write for dry-run.")
 
     from src import config
 
-    account = args.account or config.get_account()
+    raw_account = getattr(args, "account", None)
+    if bool(args.overwrite):
+        if not str(raw_account or "").strip() or "," in str(raw_account):
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": "NAV overwrite requires one explicit --account and one explicit --nav-date",
+            }
+        nav_date_val = getattr(args, "nav_date", None)
+        if not str(nav_date_val or "").strip() or str(nav_date_val).strip() == "auto":
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": "NAV overwrite requires one explicit --account and one explicit --nav-date",
+            }
+        _validate_explicit_nav_date(nav_date_val)
+        if not bool(args.dry_run) and not str(getattr(args, "expected_plan_sha256", None) or "").strip():
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+            }
 
-    def via_service(client):
+    account = raw_account or config.get_account()
+
+    def _bundle_kwargs():
         bundle_kwargs = {
             "account": account,
-            "price_timeout": args.timeout,
+            "price_timeout": int(args.timeout),
             "dry_run": bool(args.dry_run),
             "confirm": bool(args.confirm),
             "overwrite_existing": bool(args.overwrite),
-            "use_bulk_persist": bool(args.use_bulk_persist),
+            "use_bulk_persist": bool(getattr(args, "use_bulk_persist", False)),
         }
         if getattr(args, "nav_date", None):
             bundle_kwargs["nav_date"] = args.nav_date
         if getattr(args, "run_id", None):
             bundle_kwargs["run_id"] = args.run_id
-        return _daily_parts_from_bundle(client.daily_report_bundle(**bundle_kwargs))
+        if getattr(args, "reason", None) is not None:
+            bundle_kwargs["reason"] = args.reason
+        if getattr(args, "expected_plan_sha256", None) is not None:
+            bundle_kwargs["expected_plan_sha256"] = args.expected_plan_sha256
+        return bundle_kwargs
+
+    def via_service(client):
+        return _daily_parts_from_bundle(client.daily_report_bundle(**_bundle_kwargs()))
 
     def direct():
         from src.service.application import PortfolioService
 
-        bundle_kwargs = {
-            "account": account,
-            "price_timeout": args.timeout,
-            "dry_run": bool(args.dry_run),
-            "confirm": bool(args.confirm),
-            "overwrite_existing": bool(args.overwrite),
-            "use_bulk_persist": bool(args.use_bulk_persist),
-        }
-        if getattr(args, "nav_date", None):
-            bundle_kwargs["nav_date"] = args.nav_date
-        if getattr(args, "run_id", None):
-            bundle_kwargs["run_id"] = args.run_id
-        return _daily_parts_from_bundle(PortfolioService().daily_report_bundle(**bundle_kwargs))
+        return _daily_parts_from_bundle(PortfolioService().daily_report_bundle(**_bundle_kwargs()))
 
     nav_result, distribution_result = _service_or_fallback(
         args, via_service, direct, allow_fallback=False
@@ -1599,7 +2487,145 @@ def cmd_daily(args):
     return payload
 
 
+def cmd_nav_close(args):
+    _apply_execution_mode(args)
+    from src.app.account_service import normalize_accounts
+    from src.app.nav_account_scope import resolve_nav_accounts
+
+    raw_account = getattr(args, "account", None)
+    use_all = bool(getattr(args, "all_accounts", False))
+    if raw_account is not None and use_all:
+        return {
+            "success": False,
+            "status": "failed",
+            "error_code": "INVALID_SCOPE",
+            "error": "--account and --all are mutually exclusive",
+            "items": [],
+        }
+    if raw_account is None and not use_all:
+        return {
+            "success": False,
+            "status": "failed",
+            "error_code": "INVALID_SCOPE",
+            "error": "nav-close requires either --account ID[,ID...] or --all",
+            "items": [],
+        }
+
+    selected_accounts = None
+    single_account = None
+    if raw_account is not None:
+        parsed = normalize_accounts(raw_account)
+        if not parsed:
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "INVALID_SCOPE",
+                "error": "--account must contain at least one non-empty account ID",
+                "items": [],
+            }
+        if len(parsed) == 1:
+            single_account = parsed[0]
+        else:
+            selected_accounts = parsed
+
+    try:
+        resolve_nav_accounts(selected_accounts, account=single_account)
+    except ValueError as exc:
+        result = {
+            "success": False,
+            "status": "invalid_account_scope",
+            "error_code": "NAV_ACCOUNT_SCOPE_REJECTED",
+            "error": str(exc),
+            "items": [],
+        }
+        _dump(result, bool(args.json))
+        return result
+
+    nav_date = getattr(args, "nav_date", None)
+    allow_non_bday = bool(getattr(args, "allow_non_business_day", False))
+    if allow_non_bday and (not str(nav_date or "").strip() or str(nav_date).strip() == "auto"):
+        return {
+            "success": False,
+            "status": "failed",
+            "error_code": "INVALID_ARGUMENTS",
+            "error": "--allow-non-business-day requires an explicit --nav-date",
+            "items": [],
+        }
+    if nav_date is not None:
+        nav_date = _validate_explicit_nav_date(nav_date)
+
+    valuation_ref = getattr(args, "valuation_ref", None)
+    if valuation_ref is not None:
+        if use_all or single_account is None or not nav_date:
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "INVALID_ARGUMENTS",
+                "error": "--valuation-ref requires one explicit --account and one explicit --nav-date",
+                "items": [],
+            }
+
+    if bool(args.overwrite):
+        if use_all or single_account is None or not nav_date:
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": "NAV overwrite requires one explicit --account and one explicit --nav-date",
+                "items": [],
+            }
+        if not bool(args.dry_run) and not str(getattr(args, "expected_plan_sha256", None) or "").strip():
+            return {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+                "items": [],
+            }
+
+    if not bool(args.dry_run) and not bool(args.confirm):
+        raise SystemExit("nav-close write requires --confirm. Re-run without --write for dry-run.")
+
+    def job_kwargs():
+        kwargs = {
+            "account": single_account,
+            "accounts": selected_accounts,
+            "nav_date": nav_date,
+            "price_timeout": int(args.timeout),
+            "dry_run": bool(args.dry_run),
+            "confirm": bool(args.confirm),
+            "overwrite_existing": bool(args.overwrite),
+            "use_bulk_persist": False,
+            "sync_futu_cash_mmf": False,
+            "force_non_business_day": allow_non_bday,
+            "run_id": getattr(args, "run_id", None),
+            "valuation_ref": valuation_ref,
+            "reason": getattr(args, "reason", None),
+            "expected_plan_sha256": getattr(args, "expected_plan_sha256", None),
+        }
+        if raw_account is not None:
+            kwargs["allow_named_nav_disabled"] = True
+        return {key: value for key, value in kwargs.items() if value is not None}
+
+    def via_service(client):
+        return client.daily_nav_job(**job_kwargs())
+
+    def direct():
+        from src.service.application import PortfolioService
+
+        return PortfolioService().daily_nav_job(**job_kwargs())
+
+    res = _service_or_fallback(args, via_service, direct, allow_fallback=False)
+    if args.json:
+        _dump(res, True)
+    else:
+        _print_daily_job(res)
+    return res
+
+
 def cmd_daily_job(args):
+    _apply_execution_mode(args)
+    from src.app.account_service import normalize_accounts
     from src.app.nav_account_scope import resolve_nav_accounts
 
     try:
@@ -1609,6 +2635,40 @@ def cmd_daily_job(args):
                   "error_code": "NAV_ACCOUNT_SCOPE_REJECTED", "error": str(exc), "items": []}
         _dump(result, bool(args.json))
         return result
+    if bool(args.overwrite):
+        explicit_raw = getattr(args, "accounts", None)
+        if explicit_raw is None:
+            explicit_raw = getattr(args, "account", None)
+        explicit_accounts = normalize_accounts(explicit_raw)
+        nav_date_val = getattr(args, "nav_date", None)
+        if (
+            not explicit_accounts
+            or len(explicit_accounts) != 1
+            or not str(nav_date_val or "").strip()
+            or str(nav_date_val).strip() == "auto"
+        ):
+            result = {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                "error": (
+                    "NAV overwrite requires exactly one explicit account and one explicit nav_date; "
+                    "batch or implicit-date overwrite is forbidden"
+                ),
+                "items": [],
+            }
+            _dump(result, bool(args.json))
+            return result
+        if not bool(args.dry_run) and not str(getattr(args, "expected_plan_sha256", None) or "").strip():
+            result = {
+                "success": False,
+                "status": "failed",
+                "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+                "items": [],
+            }
+            _dump(result, bool(args.json))
+            return result
     if not bool(args.dry_run) and not bool(args.confirm):
         raise SystemExit("daily-job write requires --confirm. Re-run without --write for dry-run.")
     if not bool(args.dry_run) and (
@@ -1622,7 +2682,7 @@ def cmd_daily_job(args):
             "accounts": getattr(args, "accounts", None),
             "nav_date": getattr(args, "nav_date", None),
             "run_date": getattr(args, "run_date", None),
-            "price_timeout": args.timeout,
+            "price_timeout": int(args.timeout),
             "dry_run": bool(args.dry_run),
             "confirm": bool(args.confirm),
             "overwrite_existing": bool(args.overwrite),
@@ -1631,6 +2691,8 @@ def cmd_daily_job(args):
             "force_non_business_day": bool(args.force_non_business_day),
             "run_id": getattr(args, "run_id", None),
             "valuation_ref": getattr(args, "valuation_ref", None),
+            "reason": getattr(args, "reason", None),
+            "expected_plan_sha256": getattr(args, "expected_plan_sha256", None),
         }
         if bool(getattr(args, "include_disabled_accounts", False)):
             kwargs["include_disabled_accounts"] = True
@@ -1844,12 +2906,153 @@ def cmd_nav_evidence_prepare_historical(args):
 def cmd_config_inspect(args):
     from src import config
 
+    raw_key = getattr(args, "key", None)
+    raw_keys = getattr(args, "keys", None)
+    include_all = bool(getattr(args, "all_keys", False))
+
+    provided = [
+        flag
+        for flag, active in (
+            ("--key", raw_key is not None),
+            ("--keys", raw_keys is not None),
+            ("--all", include_all),
+        )
+        if active
+    ]
+    if len(provided) > 1:
+        return {
+            "success": False,
+            "code": "INVALID_ARGUMENTS",
+            "error": f"options are mutually exclusive: {', '.join(provided)}",
+        }
+
+    migration_warnings: list[dict[str, Any]] = []
     keys = None
-    if getattr(args, "keys", None):
-        keys = [item.strip() for item in args.keys.split(",") if item.strip()]
-    res = config.inspect_config(keys=keys, redact=not bool(args.show_secrets))
+    if raw_key is not None:
+        keys = [item.strip() for item in str(raw_key).split(",") if item.strip()]
+    elif raw_keys is not None:
+        keys = [item.strip() for item in str(raw_keys).split(",") if item.strip()]
+        migration_warnings.append(
+            {
+                "code": "DEPRECATED_FLAG",
+                "flag": "--keys",
+                "replacement": "--key",
+                "message": "--keys is a compatibility alias; migrate to --key K[,K...]",
+            }
+        )
+
+    res = config.inspect_config(keys=keys, include_all=include_all, redact=True)
+    if migration_warnings and isinstance(res, dict):
+        res = dict(res)
+        res["warnings"] = [*list(res.get("warnings") or ()), *migration_warnings]
     _dump(res, args.json)
     return res
+
+
+def cmd_instance(args):
+    """Offline local instance identity and resolved paths (never infers service online)."""
+    import socket
+    from src import config
+    import yaml
+
+    issues: list[dict[str, Any]] = []
+    try:
+        version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
+    except OSError:
+        version_text = "unknown"
+
+    try:
+        hostname = socket.gethostname() or "unknown"
+    except OSError:
+        hostname = "unknown"
+
+    install_dir = str(REPO_ROOT)
+
+    try:
+        config_file_path = config.get_config_file()
+        config_file_str = str(config_file_path)
+        config_file_exists = config_file_path.exists()
+    except config.ConfigEnvConflictError as exc:
+        return {
+            "success": False,
+            "code": exc.code,
+            "error": str(exc),
+            "version": version_text,
+            "hostname": hostname,
+            "install_dir": install_dir,
+            "config_file": "unknown",
+            "issues": [exc.as_issue()],
+        }
+
+    if config_file_exists:
+        try:
+            config._load_structured_config(config_file_path)
+        except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError):
+            return {
+                "success": False,
+                "code": "INVALID_CONFIG_FILE",
+                "error": "config file is unreadable or invalid",
+                "config_file": config_file_str,
+            }
+
+    data_dir_str: str = "unknown"
+    data_dir_ok = False
+    try:
+        data_dir_str = str(config.peek_data_dir())
+        data_dir_ok = True
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        issues.append({"key": "data.dir", "error": str(exc)})
+
+    backend_str: str = "unknown"
+    backend_ok = False
+    try:
+        backend_str = config.get_storage_backend()
+        backend_ok = True
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        issues.append({"key": "storage.backend", "error": str(exc)})
+
+    db_path_val: Any = "unknown"
+    if backend_ok:
+        if backend_str == "sqlite":
+            if data_dir_ok or config._key_explicitly_set("storage.sqlite.path"):
+                try:
+                    db_path_val = str(config.get_sqlite_db_path())
+                except (ValueError, config.ConfigEnvConflictError) as exc:
+                    db_path_val = "unknown"
+                    issues.append({"key": "storage.sqlite.path", "error": str(exc)})
+            else:
+                db_path_val = "unknown"
+        else:
+            db_path_val = None
+
+    default_account: str = "unknown"
+    default_account_source: str = "unknown"
+    try:
+        acct_val, acct_src = config.get_with_source("account", "default")
+        default_account = str(acct_val) if acct_val not in (None, "") else "unknown"
+        default_account_source = str(acct_src)
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        issues.append({"key": "account", "error": str(exc)})
+
+    result = {
+        "success": True,
+        "read_only": True,
+        "offline": True,
+        "service_online_inferred": False,
+        "version": version_text,
+        "hostname": hostname,
+        "install_dir": install_dir,
+        "config_file": config_file_str,
+        "config_file_exists": config_file_exists,
+        "data_dir": data_dir_str,
+        "storage_backend": backend_str,
+        "db_path": db_path_val,
+        "default_account": default_account,
+        "default_account_source": default_account_source,
+        "issues": issues,
+    }
+    _dump(result, args.json)
+    return result
 
 
 def _futu_sdk():
@@ -2475,8 +3678,13 @@ def cmd_config_quality_preflight(args):
         token = None
     if not token and not issues:
         issues.append({"key": "quality.read_token", "error": "missing quality read token"})
-    if not config.get("quality.accounts"):
-        issues.append({"key": "quality.accounts", "error": "at least one quality account is required"})
+    try:
+        qa_accounts, qa_source = config.resolve_quality_accounts_with_source()
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        issues.append({"key": "quality.accounts", "error": str(exc)})
+    else:
+        if qa_source.startswith("fallback:") or not qa_accounts:
+            issues.append({"key": "quality.accounts", "error": "at least one quality account is required"})
     result = {"success": not issues, "issues": issues}
     _dump(result, args.json)
     return result
@@ -2674,15 +3882,55 @@ def cmd_quality_refresh(args):
     from src import config
     from src.service.application import PortfolioService
 
-    accounts = (
-        [item.strip().lower() for item in args.accounts.split(",") if item.strip()]
-        if args.accounts
-        else config.get_quality_accounts()
-    )
+    try:
+        configured_accounts, accounts_source = config.resolve_quality_accounts_with_source()
+    except (ValueError, config.ConfigEnvConflictError) as exc:
+        return {
+            "success": False,
+            "code": "INVALID_QUALITY_CONFIG",
+            "error": str(exc),
+        }
+    warnings: list[dict[str, Any]] = [
+        {
+            "code": "DEPRECATED_COMMAND",
+            "message": "mino admin job quality-refresh is a compatibility entrypoint; migrate to `mino quality refresh`",
+        }
+    ]
+    raw_accounts = getattr(args, "accounts", None)
+    if raw_accounts is not None:
+        parsed = [item.strip().lower() for item in str(raw_accounts).split(",") if item.strip()]
+        passed = list(dict.fromkeys(parsed))
+        if not passed:
+            return {
+                "success": False,
+                "code": "INVALID_ARGUMENTS",
+                "error": "--accounts cannot be empty or delimiter-only",
+            }
+        if set(passed) != set(configured_accounts):
+            return {
+                "success": False,
+                "code": "QUALITY_REFRESH_SCOPE_MISMATCH",
+                "error": (
+                    f"--accounts ({', '.join(passed)}) must match the full configured quality.accounts "
+                    f"set ({', '.join(configured_accounts)}) to prevent replacing the report with an incomplete subset"
+                ),
+                "requested_accounts": passed,
+                "configured_accounts": configured_accounts,
+                "accounts_source": accounts_source,
+            }
+        target_accounts = passed
+    else:
+        target_accounts = configured_accounts
+
     result = _call_backend(
         args,
-        lambda: PortfolioService().refresh_quality_status(accounts=accounts),
+        lambda: PortfolioService().refresh_quality_status(accounts=target_accounts),
     )
+    if isinstance(result, dict):
+        result = dict(result)
+        result["accounts_source"] = accounts_source
+        existing_warnings = list(result.get("warnings") or [])
+        result["warnings"] = [*existing_warnings, *warnings]
     _dump(result, args.json)
     return result
 

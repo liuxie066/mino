@@ -313,12 +313,15 @@ def test_real_futu_sync_completes_before_fresh_account_validation(monkeypatch):
         reporting_service=Mock(),
     )
 
+    from datetime import datetime, timezone
+
     result = AccountNavRecorderService(
         account="lx",
         storage=storage,
         portfolio=portfolio,
         read_service=read_service,
         holdings_preflight=_service(storage),
+        now_utc_factory=lambda: datetime(2026, 7, 31, 10, 0, tzinfo=timezone.utc),
     ).record(
         nav_date="2026-07-31",
         dry_run=False,

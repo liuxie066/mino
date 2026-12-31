@@ -166,10 +166,10 @@ def _readback_cash_flow_effects(account: Optional[str], *, use_admin_audit: bool
     if use_admin_audit:
         if safe_acc:
             return f"mino admin audit cash-flow effects list --account {safe_acc} --json"
-        return "mino admin audit cash-flow effects list --json"
+        return "mino admin audit cash-flow effects list --all --json"
     if safe_acc:
         return f"mino cash-flow effect list --account {safe_acc} --json"
-    return "mino admin audit cash-flow effects list --json"
+    return "mino admin audit cash-flow effects list --all --json"
 
 
 def _readback_sync_status(account: Optional[str], request_id: Optional[str]) -> str:

@@ -23,7 +23,13 @@ def test_nav_failure_retains_first_option_error_without_leaking_to_diagnostic():
     snapshot = {'valuation': valuation, 'normalized_valuation': SimpleNamespace(rows=[SimpleNamespace(is_priced=False)])}
     def fail(**kwargs):
         raise ValueError('missing snapshot price: PRIVATE-CONTRACT')
-    recorder = AccountNavRecorderService(account='test', storage=None, portfolio=SimpleNamespace(build_cash_flow_dataset=fail), read_service=None)
+    recorder = AccountNavRecorderService(
+        account='test',
+        storage=None,
+        portfolio=SimpleNamespace(build_cash_flow_dataset=fail),
+        read_service=None,
+        now_utc_factory=lambda: datetime(2026, 12, 16, 10, 0, tzinfo=UTC),
+    )
     result = recorder.record(nav_date='2026-12-16', snapshot=snapshot)
     assert result['stage'] == 'cash_flow_dataset'
     assert result['failure']['first_error_category'] == 'option_market_session_not_closed'
@@ -65,10 +71,20 @@ def test_default_daily_runner_transmits_option_injections_to_fetcher(market, cur
         option_close_now_utc=datetime(2026, 12, 16, hour, minute - (1 if mode == 'unclosed' else 0), tzinfo=UTC),
         option_close_fetcher=closes, holdings_preflight=SimpleNamespace(),
         read_service_factory=lambda **kw: DatedReadService(**kw))
+    from src.app.nav_finality import NavWriteContext
+
     runner = service._account_runner('test')
     # Disable only the unrelated holdings gate; the entire NAV valuation path is real.
     runner.holdings_preflight = None
-    result = runner.run(nav_date='2026-12-16')
+    result = runner.run(
+        nav_date='2026-12-16',
+        nav_write_context=NavWriteContext(
+            status='final',
+            writer='daily-nav-job',
+            write_reason='scheduled_daily_nav',
+            nav_date=date(2026, 12, 16),
+        ),
+    )
     assert calls == ([] if mode == 'unclosed' else [([holding.asset_id], date(2026, 12, 16), {'require_exact_code': True})])
     assert result['failure']['missing_price_count'] == (0 if mode == 'closed' else 1), result.get('error')
     if mode == 'unclosed':
@@ -127,6 +143,8 @@ def test_option_calendar_rate_limit_surfaces_upstream_root_cause_over_missing_sn
         def build_snapshot(self, **kwargs):
             return super().build_snapshot(option_nav_date=date(2026, 12, 25), **kwargs)
 
+    from src.app.nav_finality import NavWriteContext
+
     recorder = AccountNavRecorderService(
         account='sy',
         storage=storage,
@@ -135,7 +153,16 @@ def test_option_calendar_rate_limit_surfaces_upstream_root_cause_over_missing_sn
         calendar=BusinessCalendarService.from_config(),
         option_close_now_utc=datetime(2026, 12, 28, 0, 15, tzinfo=UTC),
     )
-    result = recorder.record(nav_date='2026-12-25', dry_run=True)
+    result = recorder.record(
+        nav_date='2026-12-25',
+        dry_run=True,
+        nav_write_context=NavWriteContext(
+            status='final',
+            writer='daily-nav-job',
+            write_reason='scheduled_daily_nav',
+            nav_date=date(2026, 12, 25),
+        ),
+    )
 
     assert result['success'] is False
     assert result['stage'] == 'snapshot_authority'

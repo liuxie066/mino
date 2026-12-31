@@ -262,6 +262,7 @@ class AccountNavRecorderService:
         calendar: Any = None,
         option_close_now_utc: Any = None,
         option_close_fetcher: Any = None,
+        now_utc_factory: Any = None,
     ):
         self.account = account
         self.storage = storage
@@ -272,6 +273,18 @@ class AccountNavRecorderService:
         self.read_service = read_service
         self.holdings_preflight = holdings_preflight
         self.valuation_evidence_store = valuation_evidence_store
+        self.now_utc_factory = now_utc_factory
+
+    def _current_bj_date(self) -> date:
+        if callable(self.now_utc_factory):
+            now_val = self.now_utc_factory()
+            if isinstance(now_val, datetime):
+                from zoneinfo import ZoneInfo
+
+                if now_val.tzinfo is None:
+                    return now_val.date()
+                return now_val.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        return bj_today()
 
     def _valuation_evidence_store(self) -> Any:
         if self.valuation_evidence_store is None:
@@ -301,11 +314,14 @@ class AccountNavRecorderService:
         calendar: Any = None,
         option_close_now_utc: Any = None,
         option_close_fetcher: Any = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         from src.app import FutuBalanceSyncService
         from src.run_id import new_run_id
 
-        today = _coerce_date(nav_date) if nav_date is not None else bj_today()
+        current_bj_date = self._current_bj_date()
+        today = _coerce_date(nav_date) if nav_date is not None else current_bj_date
         resolved_run_id = run_id or new_run_id("daily-report", self.account)
 
         if (not dry_run) and (not confirm):
@@ -318,6 +334,32 @@ class AccountNavRecorderService:
                 "dry_run": dry_run,
                 "confirm": confirm,
             }
+
+        if overwrite_existing:
+            if nav_date is None or str(nav_date).strip() in ("", "auto"):
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                    "error": "NAV overwrite requires one explicit account and one explicit nav_date",
+                    "account": self.account,
+                    "date": today.isoformat(),
+                    "run_id": resolved_run_id,
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                }
+            if not dry_run and not str(expected_plan_sha256 or "").strip():
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                    "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+                    "account": self.account,
+                    "date": today.isoformat(),
+                    "run_id": resolved_run_id,
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                }
 
         if (
             self.holdings_preflight is not None
@@ -335,6 +377,37 @@ class AccountNavRecorderService:
                 "dry_run": dry_run,
                 "confirm": confirm,
             }
+
+        effective_valuation_ref = (
+            str(valuation_ref).strip() if valuation_ref is not None else ""
+        ) or None
+        is_manual_path = (
+            nav_write_context is None
+            or str(getattr(nav_write_context, "status", "") or "").strip().lower() == "manual"
+        )
+        if (
+            is_manual_path
+            and nav_date is not None
+            and today < current_bj_date
+            and effective_valuation_ref is None
+        ):
+            return {
+                "success": False,
+                "status": "historical_evidence_required",
+                "error_code": "HISTORICAL_EVIDENCE_REQUIRED",
+                "error": (
+                    f"historical nav_date {today.isoformat()} cannot be calculated, previewed, or overwritten "
+                    "without verified historical valuation evidence (unverified or caller-supplied live snapshots "
+                    "are rejected for past dates; use `mino admin job nav-recover` or "
+                    "`mino admin job nav-close --account <acct> --nav-date <date> --valuation-ref <ref>`)"
+                ),
+                "account": self.account,
+                "date": today.isoformat(),
+                "run_id": resolved_run_id,
+                "dry_run": dry_run,
+                "confirm": confirm,
+            }
+        valuation_ref = effective_valuation_ref
 
         holdings_preflight_result = None
         cash_flow_dataset = None
@@ -626,6 +699,14 @@ class AccountNavRecorderService:
 
             stage = "record_nav"
             t_record_nav = _now_ms()
+            extra_record_kwargs: dict[str, Any] = {}
+            if overwrite_existing or reason is not None or expected_plan_sha256 is not None:
+                if reason is not None:
+                    extra_record_kwargs["reason"] = reason
+                if expected_plan_sha256 is not None:
+                    extra_record_kwargs["expected_plan_sha256"] = expected_plan_sha256
+                if overwrite_existing and not dry_run:
+                    extra_record_kwargs["enforce_overwrite_guard"] = True
             nav_record = self.portfolio.record_nav(
                 self.account,
                 valuation=snapshot["valuation"],
@@ -639,6 +720,7 @@ class AccountNavRecorderService:
                 cash_flow_dataset=cash_flow_dataset,
                 normalized_valuation=normalized_valuation,
                 snapshot_write_authority=snapshot_write_authority,
+                **extra_record_kwargs,
             )
             nav_payload = format_nav_payload(nav_record)
             nav_result = {
@@ -661,6 +743,9 @@ class AccountNavRecorderService:
                 "snapshot_persisted",
                 "snapshot_preview",
                 "snapshot_plan_digest",
+                "overwrite_plan",
+                "plan_sha256",
+                "revision",
             ):
                 if key in snapshot_details:
                     nav_result[key] = snapshot_details[key]

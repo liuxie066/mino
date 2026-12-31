@@ -335,9 +335,10 @@ def test_secure_credential_wins_without_reading_or_comparing_legacy_secret():
             )
             encoded = json.dumps(inspected, ensure_ascii=False)
             assert inspected["success"] is True
-            assert inspected["values"]["feishu.agent.app_secret"]["value"] == (
-                "sec...eak"
-            )
+            assert inspected["values"]["feishu.agent.app_secret"]["value"] == "***"
+            assert inspected["values"]["feishu.agent.app_secret"]["configured"] is True
+            assert "sec..." not in encoded
+            assert "...eak" not in encoded
             assert inspected["warnings"] == [
                 {
                     "key": "feishu.agent.app_secret",
@@ -625,10 +626,14 @@ feishu:
             assert payload["config_format"] == "yaml"
             assert payload["values"]["account"]["value"] == "lx"
             assert payload["values"]["data.dir"]["value"] == "/var/lib/portfolio-management/.data"
-            assert payload["values"]["feishu.app_secret"]["value"] == "sec...456"
+            assert payload["values"]["feishu.app_secret"]["value"] == "***"
+            assert payload["values"]["feishu.app_secret"]["configured"] is True
             assert payload["values"]["feishu.app_secret"]["source"] == f"legacy-file:{config_file}"
-            assert payload["values"]["feishu.receipt.app_secret"]["value"] == "rec...123"
-            assert payload["values"]["feishu.receipt.open_id"]["value"] == "ou_...456"
+            assert payload["values"]["feishu.receipt.app_secret"]["value"] == "***"
+            assert payload["values"]["feishu.receipt.open_id"]["value"] == "***"
+            encoded = json.dumps(payload, ensure_ascii=False)
+            for fragment in ("sec...456", "rec...123", "ou_...456", "secret123456", "receiptsecret123", "ou_abcdef123456"):
+                assert fragment not in encoded
         finally:
             patch.undo()
             config.reload_config()
@@ -654,7 +659,9 @@ quality:
             config.reload_config()
 
             inspected = config.inspect_config(keys=["quality.read_token"])
-            assert inspected["values"]["quality.read_token"]["value"] == "qua...123"
+            assert inspected["values"]["quality.read_token"]["value"] == "***"
+            assert inspected["values"]["quality.read_token"]["configured"] is True
+            assert "qua...123" not in json.dumps(inspected)
             assert config.get_quality_accounts() == ["lx", "sy"]
         finally:
             patch.undo()

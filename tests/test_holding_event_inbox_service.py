@@ -342,7 +342,9 @@ def test_worker_loop_logs_cycle_failure_and_keeps_running(tmp_path, capsys):
     service.run_worker_loop(stop_event=stop_event, poll_seconds=0.01, limit=7)
 
     assert calls == [7, 7]
-    assert "temporary SQLite failure" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "holdings event worker cycle failed (exception=RuntimeError)" in err
+    assert "temporary SQLite failure" not in err
 
 
 class _InvalidWorkflow:
