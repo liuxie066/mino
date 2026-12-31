@@ -631,6 +631,38 @@ class DailyNavJobService:
                 "date": resolved_nav_date.isoformat(),
                 "error": "Phase 1 capture did not produce an official NormalizedValuationSnapshot",
             }
+        missing_assets = sorted(
+            {
+                f"{row.asset_name}({row.asset_id})" if row.asset_name else str(row.asset_id)
+                for row in (getattr(normalized, "rows", ()) or ())
+                if not row.is_priced
+            }
+        )
+        if missing_assets:
+            return {
+                "success": False,
+                "status": "missing_snapshot_price",
+                "reason_code": "missing_snapshot_price",
+                "account": target_account,
+                "date": resolved_nav_date.isoformat(),
+                "missing_assets": missing_assets,
+                "error": (
+                    f"Phase 1 估值存在未定价持仓（{len(missing_assets)} 项），"
+                    f"拒绝封存残缺估值证据: {', '.join(missing_assets[:5])}"
+                ),
+            }
+        try:
+            normalized.target_digest(as_of=resolved_nav_date.isoformat())
+        except Exception as exc:
+            return {
+                "success": False,
+                "status": "missing_snapshot_price",
+                "reason_code": "missing_snapshot_price",
+                "account": target_account,
+                "date": resolved_nav_date.isoformat(),
+                "missing_assets": [],
+                "error": f"Phase 1 估值快照校验失败，拒绝封存残缺估值证据: {exc}",
+            }
         dataset = self.portfolio.build_cash_flow_dataset(
             account=target_account,
             nav_date=resolved_nav_date,
@@ -647,9 +679,18 @@ class DailyNavJobService:
             }
         snapshot_time = now_utc.isoformat()
         store = self._valuation_evidence_store()
+        from decimal import Decimal
+        from src.domain.nav.holdings_evidence import _canonical_holdings_digest
+
+        non_zero_captured = [
+            h
+            for h in validated.to_valuation_holdings()
+            if Decimal(str(getattr(h, "_exact_quantity", h.quantity))) != 0
+        ]
         target_period_ev: Dict[str, Any] = {
             "phase1_captured_at_utc": snapshot_time,
             "fx_confirmation_fingerprint": dataset.fx_confirmation_fingerprint,
+            "business_holdings_digest": _canonical_holdings_digest(non_zero_captured),
         }
         if futu_cash_evidence is not None:
             target_period_ev["futu_capture_snapshot_id"] = futu_cash_evidence.get("snapshot_id")
@@ -1266,6 +1307,24 @@ class DailyNavJobService:
 
                         if cap is not None and not cap.get("success"):
                             items_by_account[target_account] = cap
+                            if operation_state_store is not None and not dry_run:
+                                operation_state_store.record_nav_run_ledger_entry(
+                                    run_id=f"{resolved_run_id}:{target_account}",
+                                    account=target_account,
+                                    nav_date=resolved_nav_date.isoformat(),
+                                    trigger_source="scheduled_morning",
+                                    status="failed",
+                                    error_code=str(
+                                        cap.get("reason_code")
+                                        or cap.get("status")
+                                        or "phase1_failed"
+                                    ),
+                                    error_message=str(
+                                        cap.get("error")
+                                        or "Phase 1 valuation capture failed"
+                                    ),
+                                    valuation_ref=None,
+                                )
                             continue
 
                         # Defense-in-depth: re-read resolved_nav_date after prior recovery/intent resume

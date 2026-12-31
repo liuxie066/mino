@@ -147,7 +147,6 @@ class BatchPricePlanner:
                             fetch_us_batch(
                                 self.fetcher,
                                 us_codes,
-                                canonical_names,
                                 stale_cache,
                                 deadline=deadline,
                             )

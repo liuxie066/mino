@@ -2905,6 +2905,30 @@ def cmd_nav_evidence_prepare_historical(args):
         raise SystemExit(
             "historical evidence write requires --confirm and --expected-digest"
         )
+    source_valuation_ref = (
+        str(getattr(args, "source_valuation_ref", None) or "").strip() or None
+    )
+    if source_valuation_ref is None:
+        missing_flags = [
+            flag
+            for flag, attr in (
+                ("--source-run-id", "source_run_id"),
+                ("--expected-holdings-digest", "expected_holdings_digest"),
+                ("--expected-cash-flow-fingerprint", "expected_cash_flow_fingerprint"),
+                ("--source-effect-store-revision", "source_effect_store_revision"),
+                ("--valuation-as-of", "valuation_as_of"),
+                ("--usdcny", "usdcny"),
+                ("--hkdcny", "hkdcny"),
+            )
+            if not str(getattr(args, attr, None) or "").strip()
+        ]
+        if missing_flags:
+            raise SystemExit(
+                "missing required arguments when --source-valuation-ref is not provided: "
+                + ", ".join(missing_flags)
+            )
+    raw_lookback = getattr(args, "allow_prior_fund_nav_days", 0)
+    allow_prior_fund_nav_days = 0 if raw_lookback is None else int(raw_lookback)
 
     from src.service.application import PortfolioService
 
@@ -2922,6 +2946,8 @@ def cmd_nav_evidence_prepare_historical(args):
             valuation_as_of=args.valuation_as_of,
             usdcny=args.usdcny,
             hkdcny=args.hkdcny,
+            source_valuation_ref=source_valuation_ref,
+            allow_prior_fund_nav_days=allow_prior_fund_nav_days,
             write=bool(args.write),
             confirm=bool(args.confirm),
             expected_digest=args.expected_digest,

@@ -1,12 +1,17 @@
 """Immutable normalized-valuation evidence for guarded NAV replay."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import inspect
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
+from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote
 
@@ -21,6 +26,21 @@ from src.process_lock import host_quiesce_shared, resolve_quiesce_data_dir
 EVIDENCE_VERSION = "pm.nav_valuation_evidence.v1"
 REFERENCE_PREFIX = "nav-valuation-evidence:v1"
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_PRIOR_FUND_NAV_DAYS = 15
+
+
+def _validate_allow_prior_fund_nav_days(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"allow_prior_fund_nav_days must be an integer between 0 and {MAX_PRIOR_FUND_NAV_DAYS}"
+        )
+    if value < 0 or value > MAX_PRIOR_FUND_NAV_DAYS:
+        raise ValueError(
+            f"allow_prior_fund_nav_days must be between 0 and {MAX_PRIOR_FUND_NAV_DAYS}"
+        )
+    return value
 
 
 def _date_text(value: Any) -> str:
@@ -604,9 +624,16 @@ def fetch_option_closes(
     return quotes
 
 
-def _fetch_eastmoney_fund_nav(code: str, nav_date: date) -> dict[str, Any]:
+def _fetch_eastmoney_fund_nav(
+    code: str,
+    nav_date: date,
+    *,
+    allow_prior_fund_nav_days: int = 0,
+) -> dict[str, Any]:
     import requests
 
+    lookback = _validate_allow_prior_fund_nav_days(allow_prior_fund_nav_days)
+    min_date = nav_date - timedelta(days=lookback)
     response = requests.get(
         "https://api.fund.eastmoney.com/f10/lsjz",
         params={
@@ -625,34 +652,49 @@ def _fetch_eastmoney_fund_nav(code: str, nav_date: date) -> dict[str, Any]:
     response.raise_for_status()
     payload = response.json()
     rows = ((payload.get("Data") or {}).get("LSJZList") or [])
-    eligible = [
-        row
-        for row in rows
-        if str(row.get("FSRQ") or "").strip()[:10] == nav_date.isoformat()
-        and str(row.get("DWJZ") or "").strip()
-    ]
+    eligible: list[tuple[date, dict[str, Any]]] = []
+    for row in rows:
+        raw_date = str(row.get("FSRQ") or "").strip()[:10]
+        raw_price = str(row.get("DWJZ") or "").strip()
+        if not raw_date or not raw_price:
+            continue
+        try:
+            row_date = date.fromisoformat(raw_date)
+        except ValueError:
+            continue
+        if min_date <= row_date <= nav_date:
+            eligible.append((row_date, row))
     if not eligible:
-        raise ValueError(f"Eastmoney has no exact fund NAV on {nav_date}: {code}")
-    row = eligible[0]
-    return {"fact_date": str(row["FSRQ"])[:10], "price": row["DWJZ"]}
+        if lookback == 0:
+            raise ValueError(f"Eastmoney has no exact fund NAV on {nav_date}: {code}")
+        raise ValueError(
+            f"Eastmoney has no fund NAV in [{min_date}, {nav_date}]: {code}"
+        )
+    eligible.sort(key=lambda item: item[0], reverse=True)
+    row_date, row = eligible[0]
+    return {"fact_date": row_date.isoformat(), "price": row["DWJZ"]}
 
 
 def _opend_symbol(holding: Any) -> tuple[str, str]:
-    from src.asset_utils import normalize_code
-    from src.models import AssetType
-    from src.pricing.classifier import is_etf
+    from src.domain.nav.exchange_calendar import resolve_exchange_security_target
 
-    code = normalize_code(str(holding.asset_id or ""))
-    asset_type = holding.asset_type
-    if asset_type == AssetType.HK_STOCK and code.isdigit() and len(code) == 5:
-        return f"HK.{code}", "HKD"
-    if asset_type == AssetType.US_STOCK and code:
-        return f"US.{code}", "USD"
-    if asset_type in {AssetType.A_STOCK, AssetType.EXCHANGE_FUND} or is_etf(code):
-        if not (code.isdigit() and len(code) == 6):
-            raise ValueError(f"invalid mainland exchange code: {holding.asset_id}")
-        return f"{'SH' if code.startswith(('5', '6')) else 'SZ'}.{code}", "CNY"
-    raise ValueError(f"unsupported OpenD historical asset: {holding.asset_id}")
+    _, symbol, currency = resolve_exchange_security_target(
+        getattr(holding, "asset_id", None),
+        getattr(holding, "asset_type", None),
+        getattr(holding, "currency", None),
+    )
+    return symbol, currency
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
 
 
 def build_historical_price_snapshot(
@@ -665,10 +707,18 @@ def build_historical_price_snapshot(
     opend_loader: Optional[
         Callable[[Sequence[str], date], Mapping[str, Mapping[str, Any]]]
     ] = None,
-    fund_loader: Optional[Callable[[str, date], Mapping[str, Any]]] = None,
+    fund_loader: Optional[Callable[..., Mapping[str, Any]]] = None,
+    allow_prior_fund_nav_days: int = 0,
+    existing_option_prices: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    option_close_fetcher: Optional[
+        Callable[..., Mapping[str, Mapping[str, Any]]]
+    ] = None,
+    calendar: Any = None,
+    option_close_now_utc: Optional[datetime] = None,
 ) -> dict[str, dict[str, Any]]:
     """Build one fail-closed, deterministic historical price snapshot."""
 
+    from src.domain.snapshot_contracts import finite_decimal
     from src.models import AssetType
     from src.asset_utils import normalize_code
     from src.pricing.classifier import is_etf
@@ -680,14 +730,22 @@ def build_historical_price_snapshot(
     )
     from src.pricing.payload import normalize_price_payload, positive_finite_decimal
 
+    lookback = _validate_allow_prior_fund_nav_days(allow_prior_fund_nav_days)
     datetime.fromisoformat(str(valuation_as_of).replace("Z", "+00:00"))
+    usdcny_dec = positive_finite_decimal(usdcny, "USDCNY")
+    hkdcny_dec = positive_finite_decimal(hkdcny, "HKDCNY")
+    rate_decimals = {
+        "USDCNY": usdcny_dec,
+        "HKDCNY": hkdcny_dec,
+    }
     rates = {
-        "USDCNY": float(positive_finite_decimal(usdcny, "USDCNY")),
-        "HKDCNY": float(positive_finite_decimal(hkdcny, "HKDCNY")),
+        "USDCNY": float(usdcny_dec),
+        "HKDCNY": float(hkdcny_dec),
     }
     prices: dict[str, dict[str, Any]] = {}
     exchange_jobs: dict[str, tuple[str, str]] = {}
     fund_codes: set[str] = set()
+    option_holdings: list[Any] = []
     fund_types = {AssetType.FUND, AssetType.OTC_FUND, AssetType.CN_FUND}
 
     for holding in holdings:
@@ -705,6 +763,56 @@ def build_historical_price_snapshot(
             payload = get_mmf_price_with_rates(code, rates)
         elif holding.asset_type == AssetType.CRYPTO:
             payload = get_crypto_value_price_with_rates(code, rates)
+        elif holding.asset_type == AssetType.OPTION:
+            market, sep, _ = code.partition(".")
+            expected_currency = {"US": "USD", "HK": "HKD"}.get(market)
+            if (
+                not sep
+                or expected_currency is None
+                or str(holding.currency or "").upper() != expected_currency
+            ):
+                raise ValueError(f"invalid option code or currency: {code}")
+            if existing_option_prices is not None and code in existing_option_prices:
+                ev = existing_option_prices[code]
+                if not isinstance(ev, Mapping):
+                    raise ValueError(f"invalid existing option price payload: {code}")
+                ev_code = str(ev.get("code") or "").strip()
+                if ev_code and ev_code != code:
+                    raise ValueError(
+                        f"existing option price code mismatch for {code}: {ev_code}"
+                    )
+                if str(ev.get("source") or "").strip() != "futu_opend_option_close":
+                    raise ValueError(
+                        f"existing option price source must be futu_opend_option_close: {code}"
+                    )
+                if str(ev.get("fact_date") or "").strip() != nav_date.isoformat():
+                    raise ValueError(
+                        f"existing option price fact_date mismatch for {code}"
+                    )
+                if str(ev.get("currency") or "").strip().upper() != expected_currency:
+                    raise ValueError(
+                        f"existing option price currency mismatch for {code}"
+                    )
+                opt_price = finite_decimal(ev.get("price"), field=f"{code} option close")
+                if opt_price < 0:
+                    raise ValueError(f"negative option close: {code}")
+                fx = rate_decimals[f"{expected_currency}CNY"]
+                prices[code] = {
+                    "code": code,
+                    "price": str(opt_price),
+                    "cny_price": str(opt_price * fx),
+                    "exchange_rate": float(fx),
+                    "currency": expected_currency,
+                    "market_type": "option",
+                    "fact_date": nav_date.isoformat(),
+                    "source": "futu_opend_option_close",
+                    "provider": "futu_opend",
+                    "retrieved_at": valuation_as_of,
+                    "fetched_at": valuation_as_of,
+                }
+            else:
+                option_holdings.append(holding)
+            continue
         elif holding.asset_type in {
             AssetType.A_STOCK,
             AssetType.HK_STOCK,
@@ -745,9 +853,9 @@ def build_historical_price_snapshot(
         if str(row.get("fact_date") or "") != nav_date.isoformat():
             raise ValueError(f"OpenD close fact date mismatch for {symbol}")
         price = positive_finite_decimal(row.get("price"), f"{symbol} close")
-        exchange_rate = Decimal("1") if currency == "CNY" else Decimal(
-            str(rates[f"{currency}CNY"])
-        )
+        exchange_rate = Decimal("1") if currency == "CNY" else rate_decimals[
+            f"{currency}CNY"
+        ]
         prices[code] = normalize_price_payload(
             {
                 "code": code,
@@ -764,12 +872,63 @@ def build_historical_price_snapshot(
             }
         )
 
+    if option_holdings:
+        opt_quotes = fetch_option_closes(
+            option_holdings,
+            nav_date,
+            rate_decimals,
+            calendar=calendar,
+            now_utc=option_close_now_utc,
+            close_fetcher=option_close_fetcher,
+        )
+        for holding in option_holdings:
+            code = str(holding.asset_id or "").strip()
+            raw_opt = opt_quotes.get(code)
+            if not isinstance(raw_opt, Mapping):
+                raise ValueError(f"missing historical option close for {code}")
+            expected_currency = str(holding.currency or "").upper()
+            if str(raw_opt.get("currency") or "").strip().upper() != expected_currency:
+                raise ValueError(f"option close currency mismatch for {code}")
+            opt_fact_date = date.fromisoformat(str(raw_opt.get("fact_date") or "").strip())
+            if opt_fact_date > nav_date:
+                raise ValueError(f"option close fact_date is after target date: {code}")
+            opt_price = finite_decimal(raw_opt.get("price"), field=f"{code} option close")
+            if opt_price < 0:
+                raise ValueError(f"negative option close: {code}")
+            fx = rate_decimals[f"{expected_currency}CNY"]
+            prices[code] = {
+                "code": code,
+                "price": str(opt_price),
+                "cny_price": str(opt_price * fx),
+                "exchange_rate": float(fx),
+                "currency": expected_currency,
+                "market_type": "option",
+                "fact_date": opt_fact_date.isoformat(),
+                "source": "futu_opend_option_close",
+                "provider": "futu_opend",
+                "retrieved_at": valuation_as_of,
+                "fetched_at": valuation_as_of,
+            }
+
     load_fund = fund_loader or _fetch_eastmoney_fund_nav
+    min_fund_date = nav_date - timedelta(days=lookback)
     for code in sorted(fund_codes):
-        row = dict(load_fund(code, nav_date) or {})
+        if fund_loader is None or _callable_accepts_kwarg(
+            load_fund, "allow_prior_fund_nav_days"
+        ):
+            row = dict(
+                load_fund(code, nav_date, allow_prior_fund_nav_days=lookback) or {}
+            )
+        else:
+            row = dict(load_fund(code, nav_date) or {})
         fact_date = date.fromisoformat(str(row.get("fact_date") or ""))
         if fact_date > nav_date:
             raise ValueError(f"Eastmoney fund NAV is after target date: {code}")
+        if fact_date < min_fund_date:
+            raise ValueError(
+                f"Eastmoney fund NAV {fact_date} is older than lookback window "
+                f"[{min_fund_date}, {nav_date}]: {code}"
+            )
         price = positive_finite_decimal(row.get("price"), f"{code} fund NAV")
         prices[code] = normalize_price_payload(
             {
@@ -800,6 +959,8 @@ class HistoricalNavValuationEvidenceService:
         holdings_preflight: Any = None,
         evidence_store: Optional[NavValuationEvidenceStore] = None,
         receipt_store: Any = None,
+        operation_state_store: Any = None,
+        holdings_evidence_store: Any = None,
         price_snapshot_builder: Callable[..., dict[str, dict[str, Any]]] = (
             build_historical_price_snapshot
         ),
@@ -809,6 +970,8 @@ class HistoricalNavValuationEvidenceService:
         self.holdings_preflight = holdings_preflight
         self.evidence_store = evidence_store or NavValuationEvidenceStore()
         self.receipt_store = receipt_store
+        self.operation_state_store = operation_state_store
+        self.holdings_evidence_store = holdings_evidence_store
         self.price_snapshot_builder = price_snapshot_builder
 
     def _load_receipt_holdings(
@@ -818,6 +981,8 @@ class HistoricalNavValuationEvidenceService:
         nav_date: date,
         source_run_id: str,
         expected_holdings_digest: str,
+        read_only: bool = False,
+        receipt_store_override: Any = None,
     ) -> tuple[Any, str]:
         from src.app.holdings_nav_preflight_service import (
             ValidatedHoldingsSnapshot,
@@ -829,7 +994,11 @@ class HistoricalNavValuationEvidenceService:
             raise ValueError("historical receipt source run scope mismatch")
         parent_run_id = source_run_id[: -len(suffix)]
         receipt_key = f"nav:{parent_run_id}"
-        receipt_store = self.receipt_store or OperationStateStore()
+        receipt_store = (
+            receipt_store_override
+            or self.receipt_store
+            or OperationStateStore(read_only=read_only)
+        )
         receipt = receipt_store.get_nav_receipt(receipt_key)
         if not receipt:
             raise ValueError("historical NAV receipt not found")
@@ -869,18 +1038,576 @@ class HistoricalNavValuationEvidenceService:
         )
         return snapshot, receipt_key
 
+    @staticmethod
+    def _extract_verified_source_fx_rates(
+        source_artifact: Mapping[str, Any],
+        source_normalized: NormalizedValuationSnapshot,
+    ) -> dict[str, Decimal]:
+        """Collect and cross-verify every archived FX source per currency pair."""
+        from src.pricing.payload import positive_finite_decimal
+
+        sources: list[tuple[str, Mapping[str, Any]]] = []
+        tpe = source_artifact.get("target_period_evidence")
+        if isinstance(tpe, Mapping):
+            futu_fx = tpe.get("futu_fx_rates")
+            if isinstance(futu_fx, Mapping):
+                sources.append(("target_period_evidence.futu_fx_rates", futu_fx))
+            futu_cap = tpe.get("futu_capture")
+            if isinstance(futu_cap, Mapping):
+                fx = futu_cap.get("fx")
+                if isinstance(fx, Mapping) and isinstance(fx.get("rates"), Mapping):
+                    sources.append(("target_period_evidence.futu_capture.fx.rates", fx["rates"]))
+        prov = source_normalized.canonical_payload().get("holdings_provenance")
+        if isinstance(prov, Mapping):
+            futu_cap = prov.get("futu_capture")
+            if isinstance(futu_cap, Mapping):
+                fx = futu_cap.get("fx")
+                if isinstance(fx, Mapping) and isinstance(fx.get("rates"), Mapping):
+                    sources.append(("holdings_provenance.futu_capture.fx.rates", fx["rates"]))
+
+        verified: dict[str, Decimal] = {}
+        for pair in ("USDCNY", "HKDCNY"):
+            seen: list[tuple[str, Decimal]] = []
+            for source_name, mapping in sources:
+                if pair not in mapping:
+                    continue
+                val = positive_finite_decimal(mapping[pair], f"{source_name}.{pair}")
+                seen.append((source_name, val))
+            if not seen:
+                continue
+            first_name, first_val = seen[0]
+            for other_name, other_val in seen[1:]:
+                if other_val != first_val:
+                    raise ValueError(
+                        f"conflicting archived {pair} rates in source_valuation_ref: "
+                        f"{first_name}={first_val} vs {other_name}={other_val}"
+                    )
+            verified[pair] = first_val
+        return verified
+
+    @staticmethod
+    def _copy_sqlite_readonly(src_db: Path, dst_dir: Path) -> Optional[Path]:
+        """Pure byte-level read-only copy of a SQLite DB (+ WAL if present).
+
+        Never calls sqlite3.connect() on the original file, preventing WAL
+        checkpoints, -shm mutations, or lock-file creation in the live data dir.
+        """
+        if not src_db.exists():
+            return None
+        dst_db = dst_dir / src_db.name
+        shutil.copy2(src_db, dst_db)
+        wal = Path(f"{src_db}-wal")
+        if wal.exists():
+            shutil.copy2(wal, Path(f"{dst_db}-wal"))
+        return dst_db
+
+    @contextmanager
+    def _isolated_preview_context(self, *, write: bool):
+        """For preview (write=False), clone any disk-backed SQLite DBs into a
+        disposable temp dir using pure read-only byte copies so the live data
+        directory experiences ZERO file, WAL, SHM, or lock mutations."""
+        if write:
+            yield (
+                self.storage,
+                self.portfolio,
+                self.operation_state_store,
+                self.receipt_store,
+            )
+            return
+
+        from src.app.cash_flow_effect_service import CashFlowEffectService
+        from src.app.cash_flow_effect_store import CashFlowEffectStore
+        from src.app.operation_state import OperationStateStore
+        from src.portfolio import PortfolioManager
+        from src.storage.sqlite.storage import SqliteStorage
+
+        with tempfile.TemporaryDirectory(prefix="mino-nav-ev-preview-") as tmp_dir:
+            tmp_dir_path = Path(tmp_dir)
+            active_storage = self.storage
+            active_portfolio = self.portfolio
+            active_op_store = self.operation_state_store
+            active_receipt_store = self.receipt_store
+
+            # 1. Isolate primary portfolio.sqlite3 if backed by SqliteStorage
+            #    or deferred (self.storage is None on sqlite backend preview)
+            #    so live portfolio.sqlite3 / -wal / -shm are never opened.
+            if self.storage is None:
+                src_portfolio_db = config.get_sqlite_db_path()
+                copied_portfolio_db = self._copy_sqlite_readonly(
+                    src_portfolio_db, tmp_dir_path
+                )
+                if copied_portfolio_db is None:
+                    raise RuntimeError(
+                        "SQLite primary database is not initialized: "
+                        f"{src_portfolio_db}; run `mino admin storage init --backend sqlite "
+                        "--cutover-date YYYY-MM-DD --confirm`"
+                    )
+                active_storage = SqliteStorage(
+                    copied_portfolio_db,
+                    data_dir=tmp_dir_path,
+                )
+                active_portfolio = PortfolioManager(
+                    storage=active_storage,
+                    price_fetcher=None,
+                )
+            else:
+                storage_db_path = getattr(self.storage, "db_path", None)
+                if isinstance(self.storage, SqliteStorage) and storage_db_path is not None:
+                    copied_portfolio_db = self._copy_sqlite_readonly(
+                        Path(storage_db_path), tmp_dir_path
+                    )
+                    if copied_portfolio_db is not None:
+                        active_storage = SqliteStorage(
+                            copied_portfolio_db,
+                            data_dir=tmp_dir_path,
+                        )
+                        if isinstance(self.portfolio, PortfolioManager):
+                            active_portfolio = PortfolioManager(
+                                storage=active_storage,
+                                price_fetcher=self.portfolio.price_fetcher,
+                            )
+
+            # 2. Isolate mino_operation_state.sqlite3 when disk-backed (injected OR default)
+            src_op_path: Optional[Path] = None
+            op_is_disk_backed = False
+            if self.operation_state_store is not None:
+                cand_p = getattr(self.operation_state_store, "db_path", None)
+                if cand_p is not None:
+                    src_op_path = Path(cand_p)
+                    op_is_disk_backed = True
+            elif self.receipt_store is not None:
+                cand_p = getattr(self.receipt_store, "db_path", None)
+                if cand_p is not None:
+                    src_op_path = Path(cand_p)
+                    op_is_disk_backed = True
+            else:
+                src_op_path = OperationStateStore.resolve_db_path_read_only()
+                op_is_disk_backed = True
+
+            if op_is_disk_backed and src_op_path is not None:
+                copied_op_db = self._copy_sqlite_readonly(src_op_path, tmp_dir_path)
+                if copied_op_db is not None:
+                    # Open inside disposable tmp_dir so uncheckpointed WAL rows are readable
+                    # while live data_dir remains 100% untouched.
+                    tmp_op_store = OperationStateStore(copied_op_db)
+                    active_op_store = tmp_op_store
+                    if self.receipt_store is None or getattr(
+                        self.receipt_store, "db_path", None
+                    ) is not None:
+                        active_receipt_store = tmp_op_store
+                else:
+                    active_op_store = None
+
+            # 3. Isolate cash_flow_effects.sqlite3 when using real PortfolioManager
+            if isinstance(active_portfolio, PortfolioManager):
+                active_portfolio.cash_flow_summary_service.data_dir = tmp_dir_path
+                if active_op_store is not None:
+                    active_portfolio.cash_flow_summary_service.operation_state_store = (
+                        active_op_store
+                    )
+                    active_portfolio.nav_record_service._operation_state_store = (
+                        active_op_store
+                    )
+                src_eff_path = CashFlowEffectStore.resolve_db_path()
+                cutover = config.get("cash_flow.effects.cutover_date")
+                copied_eff_db = self._copy_sqlite_readonly(src_eff_path, tmp_dir_path)
+                if copied_eff_db is not None or cutover not in (None, ""):
+                    tmp_eff_db = copied_eff_db or (tmp_dir_path / src_eff_path.name)
+                    tmp_eff_store = CashFlowEffectStore(tmp_eff_db)
+                    tmp_eff_store.assert_cutover(cutover)
+                    active_portfolio.nav_record_service._cash_flow_effect_service = (
+                        CashFlowEffectService(
+                            storage=active_storage,
+                            store=tmp_eff_store,
+                        )
+                    )
+
+            yield (
+                active_storage,
+                active_portfolio,
+                active_op_store,
+                active_receipt_store,
+            )
+
+    @staticmethod
+    def _build_cash_flow_dataset_scoped(
+        portfolio: Any,
+        *,
+        account: str,
+        nav_date: date,
+        run_id: str,
+        read_only: bool,
+    ) -> Any:
+        kwargs: dict[str, Any] = {
+            "account": account,
+            "nav_date": nav_date,
+            "run_id": run_id,
+        }
+        if read_only and _callable_accepts_kwarg(
+            portfolio.build_cash_flow_dataset, "read_only"
+        ):
+            kwargs["read_only"] = True
+        return portfolio.build_cash_flow_dataset(**kwargs)
+
+    @staticmethod
+    def _snapshot_holdings_on_date(
+        storage: Any, account: str, as_of: date
+    ) -> Optional[list[Any]]:
+        """Convert persisted HoldingSnapshot rows to Holding objects using the
+        exact same inference contract as HistoricalNavEvidenceBuilder."""
+        from src.app.historical_nav_evidence_builder import HistoricalNavEvidenceBuilder
+        from src.models import Holding
+
+        reader = getattr(storage, "list_holding_snapshots_fresh", None) or getattr(
+            storage, "get_holding_snapshots", None
+        )
+        snaps = (reader(account=account, as_of=as_of.isoformat()) if callable(reader) else []) or []
+        if not snaps:
+            return None
+        get_holdings = getattr(storage, "get_holdings", None)
+        current = (get_holdings(account=account, include_empty=True) if callable(get_holdings) else []) or []
+        known_by_key = {(str(h.broker), str(h.asset_id)): h.asset_type for h in current}
+        known_by_id = {str(h.asset_id): h.asset_type for h in current}
+        out: list[Holding] = []
+        for s in snaps:
+            qty = getattr(s, "exact_quantity", None)
+            if qty is None:
+                qty = Decimal(str(s.quantity))
+            inferred_type = HistoricalNavEvidenceBuilder._infer_snapshot_asset_type(
+                s,
+                known_types_by_key=known_by_key,
+                known_types_by_id=known_by_id,
+            )
+            h = Holding(
+                asset_id=str(s.asset_id),
+                asset_name=str(s.asset_name or s.asset_id),
+                asset_type=inferred_type,
+                account=account,
+                broker=str(s.broker),
+                quantity=float(qty),
+                currency=str(s.currency).upper(),
+                avg_cost=getattr(s, "avg_cost", None),
+                contract_multiplier=getattr(s, "contract_multiplier", None),
+            )
+            object.__setattr__(h, "_exact_quantity", Decimal(str(qty)))
+            object.__setattr__(h, "quantity_exact", str(qty))
+            out.append(h)
+        return out
+
+    def _verify_source_valuation_holdings_binding(
+        self,
+        *,
+        storage: Any,
+        operation_state_store: Any,
+        receipt_store: Any,
+        account: str,
+        target_date: date,
+        source_valuation_ref: str,
+        source_artifact: Mapping[str, Any],
+        source_normalized: NormalizedValuationSnapshot,
+        source_holdings_provenance: Mapping[str, Any],
+        reconstructed_holdings: Sequence[Any],
+        resolved_source_run_id: str,
+        resolved_holdings_digest: str,
+    ) -> None:
+        """Enforce 4-layer trusted holdings binding for source_valuation_ref repair."""
+        from src.app.historical_holdings_evidence_store import (
+            HistoricalHoldingsEvidenceStore,
+        )
+        from src.app.historical_nav_evidence_builder import HistoricalNavEvidenceBuilder
+        from src.app.holdings_nav_preflight_service import HoldingsNavPreflightService
+        from src.app.operation_state import OperationStateStore
+        from src.domain.nav.holdings_evidence import (
+            HoldingsEvidenceError,
+            _canonical_holdings_digest,
+            reconstruct_holdings_from_evidence,
+        )
+        from src.domain.snapshot_contracts import normalize_quantity
+
+        # Layer 1a: Structural record count consistency
+        raw_rec_count = source_holdings_provenance.get("record_count")
+        if raw_rec_count is None or isinstance(raw_rec_count, bool):
+            raise ValueError(
+                "source_valuation_ref holdings_provenance.record_count is required"
+            )
+        try:
+            expected_record_count = int(raw_rec_count)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "source_valuation_ref holdings_provenance.record_count is invalid"
+            ) from exc
+        actual_record_count = len(source_normalized.rows) + int(
+            source_normalized.excluded_zero_count
+        )
+        if actual_record_count != expected_record_count:
+            raise ValueError(
+                "source_valuation_ref holdings row count mismatch: "
+                f"rows+excluded_zero={actual_record_count} != record_count={expected_record_count}"
+            )
+
+        # Layer 1b: Futu capture cash/MMF balance consistency (scoped to capture broker!)
+        source_tpe = source_artifact.get("target_period_evidence")
+        futu_captures: list[Mapping[str, Any]] = []
+        if isinstance(source_tpe, Mapping) and isinstance(
+            source_tpe.get("futu_capture"), Mapping
+        ):
+            futu_captures.append(source_tpe["futu_capture"])
+        if isinstance(source_holdings_provenance.get("futu_capture"), Mapping):
+            futu_captures.append(source_holdings_provenance["futu_capture"])
+        for futu_cap in futu_captures:
+            futu_broker = str(futu_cap.get("broker") or "富途").strip()
+            futu_asset_id = str(futu_cap.get("asset_id") or "CNY-CASH").strip()
+            if futu_cap.get("target") is not None:
+                expected_cash_qty = normalize_quantity(
+                    futu_cap["target"], field="futu_capture.target"
+                )
+                matched_cash = [
+                    r
+                    for r in source_normalized.rows
+                    if r.broker == futu_broker and r.asset_id == futu_asset_id
+                ]
+                if len(matched_cash) > 1:
+                    raise ValueError(
+                        f"duplicate {futu_broker}/{futu_asset_id} row in source_valuation_ref"
+                    )
+                actual_cash_qty = (
+                    matched_cash[0].quantity if matched_cash else Decimal("0")
+                )
+                if actual_cash_qty != expected_cash_qty:
+                    raise ValueError(
+                        "source_valuation_ref Futu cash row does not match futu_capture.target: "
+                        f"{actual_cash_qty} != {expected_cash_qty}"
+                    )
+            if futu_cap.get("fund_assets") is not None:
+                expected_mmf_qty = normalize_quantity(
+                    futu_cap["fund_assets"], field="futu_capture.fund_assets"
+                )
+                matched_mmf = [
+                    r
+                    for r in source_normalized.rows
+                    if r.broker == futu_broker and r.asset_id == "CNY-MMF"
+                ]
+                if len(matched_mmf) > 1:
+                    raise ValueError(
+                        f"duplicate {futu_broker}/CNY-MMF row in source_valuation_ref"
+                    )
+                if matched_mmf:
+                    if matched_mmf[0].quantity != expected_mmf_qty:
+                        raise ValueError(
+                            "source_valuation_ref Futu MMF row does not match futu_capture.fund_assets: "
+                            f"{matched_mmf[0].quantity} != {expected_mmf_qty}"
+                        )
+                elif expected_mmf_qty != 0:
+                    raise ValueError(
+                        "source_valuation_ref missing Futu CNY-MMF row declared in futu_capture.fund_assets"
+                    )
+
+        # Layer 2: Explicit business_holdings_digest check when present
+        source_business_digest = _canonical_holdings_digest(reconstructed_holdings)
+        if isinstance(source_tpe, Mapping) and "business_holdings_digest" in source_tpe:
+            expected_biz_digest = str(
+                source_tpe.get("business_holdings_digest") or ""
+            ).strip()
+            if not _DIGEST_RE.fullmatch(expected_biz_digest):
+                raise ValueError(
+                    "source_valuation_ref business_holdings_digest is invalid"
+                )
+            if source_business_digest != expected_biz_digest:
+                raise ValueError(
+                    "source_valuation_ref business_holdings_digest mismatch"
+                )
+
+        # Layer 3: Live read-only holdings preflight cross-check
+        live_digest_matched = False
+        if self.holdings_preflight is not None:
+            preflight = self.holdings_preflight
+        else:
+            preflight_kwargs: dict[str, Any] = {"storage": storage}
+            if isinstance(operation_state_store, OperationStateStore):
+                from src.app.holdings_workflow_service import HoldingsWorkflowService
+
+                preflight_kwargs["workflow"] = HoldingsWorkflowService(
+                    storage=storage,
+                    store=operation_state_store,
+                )
+            preflight = HoldingsNavPreflightService(**preflight_kwargs)
+        preflight_result = preflight.prepare_account(
+            account=account,
+            dry_run=True,
+            confirm=False,
+            trigger={
+                "mode": "historical_nav_valuation_evidence_source_ref",
+                "account": account,
+                "nav_date": target_date.isoformat(),
+                "source_run_id": resolved_source_run_id,
+            },
+        )
+        if preflight_result.get("success"):
+            live_validated = preflight_result["validated_snapshot"]
+            if live_validated.normalized_holdings_digest == resolved_holdings_digest:
+                live_non_zero = [
+                    h
+                    for h in live_validated.to_valuation_holdings()
+                    if Decimal(str(getattr(h, "_exact_quantity", h.quantity))) != 0
+                ]
+                live_business_digest = _canonical_holdings_digest(live_non_zero)
+                if source_business_digest != live_business_digest:
+                    raise ValueError(
+                        "source_valuation_ref holdings rows conflict with live holdings sharing identical holdings_digest"
+                    )
+                live_digest_matched = True
+
+        # Layer 4: Historical holdings evidence conflict check + trusted ledger/evidence binding
+        he_store = self.holdings_evidence_store or HistoricalHoldingsEvidenceStore()
+        he_candidates = he_store.find_candidates_for_date(account, target_date)
+        holdings_evidence_matched = False
+        if he_candidates:
+            candidate_digests: set[str] = set()
+            source_brokers = sorted({str(r.broker) for r in source_normalized.rows if r.broker})
+            for cand in he_candidates:
+                try:
+                    base_h = None
+                    cp_h = None
+                    ext_d: list[dict[str, Any]] = []
+                    if cand.get("mode") == "window_change_declaration":
+                        bd = date.fromisoformat(str(cand["base_snapshot_date"]))
+                        ed = date.fromisoformat(str(cand["end_date"]))
+                        base_h = self._snapshot_holdings_on_date(storage, account, bd)
+                        if base_h is None:
+                            continue
+                        cp_h = self._snapshot_holdings_on_date(storage, account, ed)
+                        ext_d = HistoricalNavEvidenceBuilder._confirmed_external_cash_deltas(
+                            SimpleNamespace(storage=storage),
+                            account,
+                            base_date=bd,
+                            end_date=ed,
+                            base_holdings=base_h,
+                        )
+                    req_brokers = sorted(
+                        set(source_brokers)
+                        | {str(h.broker) for h in (base_h or ()) if getattr(h, "broker", None)}
+                        | {str(h.broker) for h in (cp_h or ()) if getattr(h, "broker", None)}
+                    )
+                    rec = reconstruct_holdings_from_evidence(
+                        cand,
+                        account=account,
+                        target_date=target_date,
+                        required_brokers=req_brokers,
+                        base_snapshot_holdings=base_h,
+                        confirmed_external_cash_deltas=ext_d,
+                        post_window_checkpoint_holdings=cp_h,
+                    )
+                    candidate_digests.add(_canonical_holdings_digest(rec.holdings))
+                except HoldingsEvidenceError:
+                    continue
+            if len(candidate_digests) > 1 or any(
+                d != source_business_digest for d in candidate_digests
+            ):
+                raise ValueError(
+                    "source_valuation_ref holdings conflict with submitted historical holdings evidence"
+                )
+            if source_business_digest in candidate_digests:
+                holdings_evidence_matched = True
+
+        if not live_digest_matched and not holdings_evidence_matched:
+            op_store = operation_state_store
+            if op_store is None and callable(
+                getattr(receipt_store, "list_nav_run_ledger", None)
+            ):
+                op_store = receipt_store
+            if op_store is None:
+                try:
+                    op_store = OperationStateStore(read_only=True)
+                except FileNotFoundError:
+                    op_store = None
+            ledger_bound = False
+            if op_store is not None and callable(
+                getattr(op_store, "list_nav_run_ledger", None)
+            ):
+                target_day = target_date.isoformat()
+                allowed_run_ids = {
+                    resolved_source_run_id,
+                    f"{resolved_source_run_id}:phase1",
+                }
+                for entry in op_store.list_nav_run_ledger(account, limit=2000):
+                    if entry.get("nav_date") != target_day:
+                        continue
+                    if entry.get("valuation_ref") != source_valuation_ref:
+                        continue
+                    status = str(entry.get("status") or "").strip()
+                    if status not in {
+                        "captured_pending_prior_gap",
+                        "blocked_by_prior_gap",
+                    }:
+                        continue
+                    entry_run_id = str(entry.get("run_id") or "").strip()
+                    if status == "captured_pending_prior_gap" and entry_run_id:
+                        if entry_run_id not in allowed_run_ids:
+                            continue
+                    ledger_bound = True
+                    break
+            if not ledger_bound:
+                raise ValueError(
+                    "source_valuation_ref is not bound to live holdings, nav_run_ledger, "
+                    "or verified historical holdings evidence"
+                )
+
+    @staticmethod
+    def _reconstruct_holdings_from_normalized(
+        source_normalized: NormalizedValuationSnapshot,
+    ) -> list[Any]:
+        holdings: list[Any] = []
+        for row in source_normalized.rows:
+            if row.quantity == 0:
+                continue
+            h_obj = row.to_holding(weight=None)
+            object.__setattr__(h_obj, "_exact_quantity", row.quantity)
+            if row.avg_cost is not None:
+                object.__setattr__(h_obj, "_exact_avg_cost", row.avg_cost)
+            holdings.append(h_obj)
+        return holdings
+
+    def _build_price_snapshot(
+        self,
+        holdings: Sequence[Any],
+        *,
+        nav_date: date,
+        valuation_as_of: str,
+        usdcny: Any,
+        hkdcny: Any,
+        allow_prior_fund_nav_days: int = 0,
+        existing_option_prices: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> dict[str, dict[str, Any]]:
+        kwargs: dict[str, Any] = {
+            "nav_date": nav_date,
+            "valuation_as_of": valuation_as_of,
+            "usdcny": usdcny,
+            "hkdcny": hkdcny,
+        }
+        if _callable_accepts_kwarg(
+            self.price_snapshot_builder, "allow_prior_fund_nav_days"
+        ):
+            kwargs["allow_prior_fund_nav_days"] = allow_prior_fund_nav_days
+        if existing_option_prices and _callable_accepts_kwarg(
+            self.price_snapshot_builder, "existing_option_prices"
+        ):
+            kwargs["existing_option_prices"] = existing_option_prices
+        return self.price_snapshot_builder(holdings, **kwargs)
+
     def prepare(
         self,
         *,
         account: str,
         nav_date: Any,
-        source_run_id: str,
-        expected_holdings_digest: str,
-        expected_cash_flow_fingerprint: str,
-        source_effect_store_revision: str,
-        valuation_as_of: str,
-        usdcny: Any,
-        hkdcny: Any,
+        source_run_id: Optional[str] = None,
+        expected_holdings_digest: Optional[str] = None,
+        expected_cash_flow_fingerprint: Optional[str] = None,
+        source_effect_store_revision: Optional[str] = None,
+        valuation_as_of: Optional[str] = None,
+        usdcny: Any = None,
+        hkdcny: Any = None,
+        source_valuation_ref: Optional[str] = None,
+        allow_prior_fund_nav_days: int = 0,
         write: bool = False,
         confirm: bool = False,
         expected_digest: Optional[str] = None,
@@ -888,27 +1615,13 @@ class HistoricalNavValuationEvidenceService:
         from src.app.holdings_nav_preflight_service import HoldingsNavPreflightService
         from src.pricing.payload import positive_finite_decimal
 
+        lookback = _validate_allow_prior_fund_nav_days(allow_prior_fund_nav_days)
         account = str(account or "").strip()
-        source_run_id = str(source_run_id or "").strip()
-        expected_holdings_digest = str(expected_holdings_digest or "").strip()
-        expected_cash_flow_fingerprint = str(
-            expected_cash_flow_fingerprint or ""
-        ).strip()
-        source_effect_store_revision = str(
-            source_effect_store_revision or ""
-        ).strip()
-        valuation_as_of = str(valuation_as_of or "").strip()
+        source_valuation_ref = str(source_valuation_ref or "").strip() or None
         expected_digest = str(expected_digest or "").strip() or None
         target_date = date.fromisoformat(str(nav_date)[:10])
-        if not account or not source_run_id or not source_effect_store_revision:
+        if not account:
             raise ValueError("historical evidence scope is incomplete")
-        if not _DIGEST_RE.fullmatch(expected_holdings_digest):
-            raise ValueError("historical evidence holdings digest is invalid")
-        if not _DIGEST_RE.fullmatch(expected_cash_flow_fingerprint):
-            raise ValueError("historical evidence cash-flow fingerprint is invalid")
-        datetime.fromisoformat(valuation_as_of.replace("Z", "+00:00"))
-        positive_finite_decimal(usdcny, "USDCNY")
-        positive_finite_decimal(hkdcny, "HKDCNY")
         if write and (
             not confirm
             or expected_digest is None
@@ -917,43 +1630,333 @@ class HistoricalNavValuationEvidenceService:
             raise ValueError(
                 "historical evidence write requires confirm and expected digest"
             )
-        preflight = self.holdings_preflight or HoldingsNavPreflightService(
-            storage=self.storage
-        )
-        preflight_result = preflight.prepare_account(
-            account=account,
-            dry_run=True,
-            confirm=False,
-            trigger={
-                "mode": "historical_nav_valuation_evidence",
-                "account": account,
-                "nav_date": target_date.isoformat(),
-                "source_run_id": source_run_id,
-            },
-        )
-        if not preflight_result.get("success"):
-            raise ValueError(
-                preflight_result.get("error") or "holdings preflight failed"
-            )
-        validated = preflight_result["validated_snapshot"]
-        preparation = "historical_recovery"
-        source_receipt_key = None
-        if validated.normalized_holdings_digest != expected_holdings_digest:
-            validated, source_receipt_key = self._load_receipt_holdings(
-                account=account,
-                nav_date=target_date,
-                source_run_id=source_run_id,
-                expected_holdings_digest=expected_holdings_digest,
-            )
-            preparation = "historical_receipt_recovery"
 
         preparation_run_id = (
             f"nav-valuation-evidence-prepare:{account}:{target_date.isoformat()}"
         )
-        dataset = self.portfolio.build_cash_flow_dataset(
+
+        with self._isolated_preview_context(write=write) as (
+            active_storage,
+            active_portfolio,
+            active_op_store,
+            active_receipt_store,
+        ):
+            if source_valuation_ref is not None:
+                return self._prepare_from_source_valuation_ref(
+                    storage=active_storage,
+                    portfolio=active_portfolio,
+                    operation_state_store=active_op_store,
+                    receipt_store=active_receipt_store,
+                    account=account,
+                    target_date=target_date,
+                    preparation_run_id=preparation_run_id,
+                    source_valuation_ref=source_valuation_ref,
+                    source_run_id=source_run_id,
+                    expected_holdings_digest=expected_holdings_digest,
+                    expected_cash_flow_fingerprint=expected_cash_flow_fingerprint,
+                    source_effect_store_revision=source_effect_store_revision,
+                    valuation_as_of=valuation_as_of,
+                    usdcny=usdcny,
+                    hkdcny=hkdcny,
+                    lookback=lookback,
+                    write=write,
+                    expected_digest=expected_digest,
+                )
+
+            source_run_id_str = str(source_run_id or "").strip()
+            expected_holdings_digest_str = str(expected_holdings_digest or "").strip()
+            expected_cash_flow_fingerprint_str = str(
+                expected_cash_flow_fingerprint or ""
+            ).strip()
+            source_effect_store_revision_str = str(
+                source_effect_store_revision or ""
+            ).strip()
+            valuation_as_of_str = str(valuation_as_of or "").strip()
+            if not source_run_id_str or not source_effect_store_revision_str:
+                raise ValueError("historical evidence scope is incomplete")
+            if not _DIGEST_RE.fullmatch(expected_holdings_digest_str):
+                raise ValueError("historical evidence holdings digest is invalid")
+            if not _DIGEST_RE.fullmatch(expected_cash_flow_fingerprint_str):
+                raise ValueError("historical evidence cash-flow fingerprint is invalid")
+            datetime.fromisoformat(valuation_as_of_str.replace("Z", "+00:00"))
+            positive_finite_decimal(usdcny, "USDCNY")
+            positive_finite_decimal(hkdcny, "HKDCNY")
+
+            if self.holdings_preflight is not None:
+                preflight = self.holdings_preflight
+            else:
+                from src.app.operation_state import OperationStateStore as _OpStore
+
+                preflight_kwargs: dict[str, Any] = {"storage": active_storage}
+                if isinstance(active_op_store, _OpStore):
+                    from src.app.holdings_workflow_service import HoldingsWorkflowService
+
+                    preflight_kwargs["workflow"] = HoldingsWorkflowService(
+                        storage=active_storage,
+                        store=active_op_store,
+                    )
+                preflight = HoldingsNavPreflightService(**preflight_kwargs)
+            preflight_result = preflight.prepare_account(
+                account=account,
+                dry_run=True,
+                confirm=False,
+                trigger={
+                    "mode": "historical_nav_valuation_evidence",
+                    "account": account,
+                    "nav_date": target_date.isoformat(),
+                    "source_run_id": source_run_id_str,
+                },
+            )
+            if not preflight_result.get("success"):
+                raise ValueError(
+                    preflight_result.get("error") or "holdings preflight failed"
+                )
+            validated = preflight_result["validated_snapshot"]
+            preparation = "historical_recovery"
+            source_receipt_key = None
+            if validated.normalized_holdings_digest != expected_holdings_digest_str:
+                validated, source_receipt_key = self._load_receipt_holdings(
+                    account=account,
+                    nav_date=target_date,
+                    source_run_id=source_run_id_str,
+                    expected_holdings_digest=expected_holdings_digest_str,
+                    read_only=not write,
+                    receipt_store_override=active_receipt_store,
+                )
+                preparation = "historical_receipt_recovery"
+
+            dataset = self._build_cash_flow_dataset_scoped(
+                active_portfolio,
+                account=account,
+                nav_date=target_date,
+                run_id=preparation_run_id,
+                read_only=not write,
+            )
+            dataset.assert_official_scope(
+                account=account,
+                nav_date=target_date,
+                run_id=preparation_run_id,
+                start_year=config.get_start_year(),
+            )
+            if dataset.financial_fingerprint != expected_cash_flow_fingerprint_str:
+                raise ValueError("historical evidence cash-flow fingerprint mismatch")
+
+            holdings = validated.to_valuation_holdings()
+            price_snapshot = self._build_price_snapshot(
+                holdings,
+                nav_date=target_date,
+                valuation_as_of=valuation_as_of_str,
+                usdcny=usdcny,
+                hkdcny=hkdcny,
+                allow_prior_fund_nav_days=lookback,
+            )
+            normalized = active_portfolio.calculate_normalized_valuation(
+                account=account,
+                fetch_prices=False,
+                holdings=holdings,
+                price_snapshot=price_snapshot,
+                price_warnings=[],
+                holdings_provenance=validated.provenance(),
+            )
+            unpriced = sorted(
+                {
+                    f"{row.asset_name}({row.asset_id})"
+                    if row.asset_name
+                    else str(row.asset_id)
+                    for row in (getattr(normalized, "rows", ()) or ())
+                    if not row.is_priced
+                }
+            )
+            if unpriced:
+                raise ValueError(
+                    f"historical valuation still has unpriced holdings: {', '.join(unpriced)}"
+                )
+            normalized.target_digest(as_of=target_date.isoformat())
+
+            prepared = self.evidence_store.prepare(
+                account=account,
+                nav_date=target_date,
+                source_run_id=source_run_id_str,
+                snapshot_time=valuation_as_of_str,
+                holdings_digest=expected_holdings_digest_str,
+                cash_flow_financial_fingerprint=expected_cash_flow_fingerprint_str,
+                source_effect_store_revision=source_effect_store_revision_str,
+                normalized_valuation=normalized,
+                preparation=preparation,
+                source_receipt_key=source_receipt_key,
+            )
+            fund_fact_dates = {
+                code: str(p.get("fact_date") or "")
+                for code, p in sorted(price_snapshot.items())
+                if isinstance(p, Mapping) and p.get("market_type") == "fund"
+            }
+            result = {
+                "success": True,
+                "status": "preview",
+                "write": False,
+                "account": account,
+                "nav_date": target_date.isoformat(),
+                "current_effect_store_revision": dataset.effect_store_revision,
+                "holdings_source": (
+                    "nav_receipt_outbox" if source_receipt_key else "current_preflight"
+                ),
+                "source_receipt_key": source_receipt_key,
+                "allow_prior_fund_nav_days": lookback,
+                "holding_count": len(normalized.rows),
+                "total_value_cny": float(normalized.total_value),
+                "nav": float(normalized.nav) if normalized.nav is not None else None,
+                "fund_fact_dates": fund_fact_dates,
+                **prepared,
+            }
+            if not write:
+                return result
+            if prepared["artifact_digest"] != expected_digest:
+                raise ValueError("historical evidence expected digest mismatch")
+            saved = self.evidence_store.save(prepared)
+            return {**result, **saved, "status": "written", "write": True}
+
+    def _prepare_from_source_valuation_ref(
+        self,
+        *,
+        storage: Any,
+        portfolio: Any,
+        operation_state_store: Any,
+        receipt_store: Any,
+        account: str,
+        target_date: date,
+        preparation_run_id: str,
+        source_valuation_ref: str,
+        source_run_id: Optional[str],
+        expected_holdings_digest: Optional[str],
+        expected_cash_flow_fingerprint: Optional[str],
+        source_effect_store_revision: Optional[str],
+        valuation_as_of: Optional[str],
+        usdcny: Any,
+        hkdcny: Any,
+        lookback: int,
+        write: bool,
+        expected_digest: Optional[str],
+    ) -> dict[str, Any]:
+        from src.domain.snapshot_contracts import finite_decimal
+        from src.models import AssetType
+        from src.pricing.payload import positive_finite_decimal
+
+        loaded_source = self.evidence_store.load(
+            source_valuation_ref,
+            expected_account=account,
+            expected_nav_date=target_date,
+        )
+        source_artifact = loaded_source["artifact"]
+        source_normalized = loaded_source["normalized_valuation"]
+        if source_artifact.get("preparation") != "daily_pending_prior_gap":
+            raise ValueError(
+                "source_valuation_ref must have preparation=daily_pending_prior_gap"
+            )
+
+        src_run_id = str(source_artifact["source_run_id"]).strip()
+        req_run_id = str(source_run_id or "").strip()
+        if req_run_id and req_run_id != src_run_id:
+            raise ValueError("source_run_id does not match source_valuation_ref")
+        resolved_source_run_id = src_run_id
+
+        src_holdings_digest = str(source_artifact["holdings_digest"]).strip()
+        req_holdings_digest = str(expected_holdings_digest or "").strip()
+        if req_holdings_digest and req_holdings_digest != src_holdings_digest:
+            raise ValueError(
+                "expected_holdings_digest does not match source_valuation_ref"
+            )
+        resolved_holdings_digest = src_holdings_digest
+
+        src_cf_fp = str(source_artifact["cash_flow_financial_fingerprint"]).strip()
+        req_cf_fp = str(expected_cash_flow_fingerprint or "").strip()
+        if req_cf_fp and req_cf_fp != src_cf_fp:
+            raise ValueError(
+                "expected_cash_flow_fingerprint does not match source_valuation_ref"
+            )
+        resolved_cf_fp = src_cf_fp
+
+        src_eff_rev = str(source_artifact["source_effect_store_revision"]).strip()
+        req_eff_rev = str(source_effect_store_revision or "").strip()
+        if req_eff_rev and req_eff_rev != src_eff_rev:
+            raise ValueError(
+                "source_effect_store_revision does not match source_valuation_ref"
+            )
+        resolved_eff_rev = src_eff_rev
+
+        src_snapshot_time = str(source_artifact["snapshot_time"]).strip()
+        req_as_of = str(valuation_as_of or "").strip()
+        if req_as_of and req_as_of != src_snapshot_time:
+            raise ValueError(
+                "valuation_as_of does not match source_valuation_ref"
+            )
+        resolved_as_of = src_snapshot_time
+        datetime.fromisoformat(resolved_as_of.replace("Z", "+00:00"))
+
+        # R1-5: Each required FX pair MUST exist in at least one archived FX source;
+        # explicit --usdcny/--hkdcny may ONLY cross-check equality and NEVER backfill missing pairs.
+        source_fx = self._extract_verified_source_fx_rates(
+            source_artifact, source_normalized
+        )
+        resolved_fx: dict[str, Decimal] = {}
+        for pair, raw_override in (("USDCNY", usdcny), ("HKDCNY", hkdcny)):
+            src_dec = source_fx.get(pair)
+            if src_dec is None:
+                raise ValueError(
+                    f"source_valuation_ref is missing archived {pair} rate across all FX sources"
+                )
+            override_str = (
+                str(raw_override).strip() if raw_override is not None else ""
+            )
+            if override_str:
+                override_dec = positive_finite_decimal(override_str, pair)
+                if override_dec != src_dec:
+                    raise ValueError(
+                        f"{pair} does not match source_valuation_ref archived FX rates"
+                    )
+            resolved_fx[pair] = src_dec
+
+        # R1-6: source_valuation_ref MUST carry a verifiable FX confirmation fingerprint
+        source_tpe_check = source_artifact.get("target_period_evidence")
+        top_fx_fp = source_artifact.get("cash_flow_fx_confirmation_fingerprint")
+        tpe_fx_fp = (
+            source_tpe_check.get("fx_confirmation_fingerprint")
+            if isinstance(source_tpe_check, Mapping)
+            else None
+        )
+        if top_fx_fp is None and tpe_fx_fp is None:
+            raise ValueError(
+                "source_valuation_ref is missing verifiable cash_flow_fx_confirmation_fingerprint"
+            )
+        norm_top_fx_fp = None
+        if top_fx_fp is not None:
+            norm_top_fx_fp = str(top_fx_fp).strip()
+            if not _DIGEST_RE.fullmatch(norm_top_fx_fp):
+                raise ValueError(
+                    "source_valuation_ref cash_flow_fx_confirmation_fingerprint is invalid"
+                )
+        norm_tpe_fx_fp = None
+        if tpe_fx_fp is not None:
+            norm_tpe_fx_fp = str(tpe_fx_fp).strip()
+            if not _DIGEST_RE.fullmatch(norm_tpe_fx_fp):
+                raise ValueError(
+                    "source_valuation_ref target_period_evidence.fx_confirmation_fingerprint is invalid"
+                )
+        if (
+            norm_top_fx_fp is not None
+            and norm_tpe_fx_fp is not None
+            and norm_top_fx_fp != norm_tpe_fx_fp
+        ):
+            raise ValueError(
+                "source_valuation_ref top-level and target_period_evidence fx_confirmation_fingerprint mismatch"
+            )
+        expected_source_fx_fp = norm_top_fx_fp or norm_tpe_fx_fp
+
+        dataset = self._build_cash_flow_dataset_scoped(
+            portfolio,
             account=account,
             nav_date=target_date,
             run_id=preparation_run_id,
+            read_only=not write,
         )
         dataset.assert_official_scope(
             account=account,
@@ -961,37 +1964,172 @@ class HistoricalNavValuationEvidenceService:
             run_id=preparation_run_id,
             start_year=config.get_start_year(),
         )
-        if dataset.financial_fingerprint != expected_cash_flow_fingerprint:
-            raise ValueError("historical evidence cash-flow fingerprint mismatch")
+        fresh_ok, fresh_code, fresh_err = verify_replay_cash_flow_evidence_freshness(
+            source_artifact,
+            dataset,
+        )
+        if not fresh_ok:
+            raise ValueError(
+                fresh_err
+                or fresh_code
+                or "historical evidence cash-flow fingerprint mismatch"
+            )
+        actual_dataset_fx_fp = getattr(dataset, "fx_confirmation_fingerprint", None)
+        if actual_dataset_fx_fp != expected_source_fx_fp:
+            raise ValueError(
+                "NAV valuation replay cash-flow FX confirmation fingerprint mismatch"
+            )
 
-        holdings = validated.to_valuation_holdings()
-        price_snapshot = self.price_snapshot_builder(
+        holdings = self._reconstruct_holdings_from_normalized(source_normalized)
+        source_payload = source_normalized.canonical_payload()
+        source_holdings_provenance = dict(
+            source_payload.get("holdings_provenance") or {}
+        )
+        if (
+            str(source_holdings_provenance.get("normalized_holdings_digest") or "")
+            != resolved_holdings_digest
+        ):
+            raise ValueError("source_valuation_ref holdings provenance mismatch")
+
+        # R1-7: Enforce 4-layer trusted holdings binding
+        self._verify_source_valuation_holdings_binding(
+            storage=storage,
+            operation_state_store=operation_state_store,
+            receipt_store=receipt_store,
+            account=account,
+            target_date=target_date,
+            source_valuation_ref=source_valuation_ref,
+            source_artifact=source_artifact,
+            source_normalized=source_normalized,
+            source_holdings_provenance=source_holdings_provenance,
+            reconstructed_holdings=holdings,
+            resolved_source_run_id=resolved_source_run_id,
+            resolved_holdings_digest=resolved_holdings_digest,
+        )
+
+        # R1-8: Strictly validate present option price_evidence entries (no silent filtering!)
+        source_price_evidence = source_payload.get("price_evidence") or {}
+        source_rows_by_asset: dict[str, list[Any]] = {}
+        for srow in source_normalized.rows:
+            source_rows_by_asset.setdefault(str(srow.asset_id).strip(), []).append(srow)
+        existing_option_prices: dict[str, dict[str, Any]] = {}
+        for holding in holdings:
+            if holding.asset_type != AssetType.OPTION:
+                continue
+            code = str(holding.asset_id or "").strip()
+            if not isinstance(source_price_evidence, Mapping) or code not in source_price_evidence:
+                continue
+            ev = source_price_evidence[code]
+            if not isinstance(ev, Mapping):
+                raise ValueError(f"invalid option price_evidence payload: {code}")
+            ev_code = str(ev.get("code") or "").strip()
+            if ev_code and ev_code != code:
+                raise ValueError(
+                    f"option price_evidence code mismatch for {code}: {ev_code}"
+                )
+            if str(ev.get("source") or "").strip() != "futu_opend_option_close":
+                raise ValueError(
+                    f"option price_evidence source must be futu_opend_option_close: {code}"
+                )
+            if str(ev.get("fact_date") or "").strip() != target_date.isoformat():
+                raise ValueError(
+                    f"option price_evidence fact_date mismatch for {code}"
+                )
+            expected_ccy = str(holding.currency or "").strip().upper()
+            if str(ev.get("currency") or "").strip().upper() != expected_ccy:
+                raise ValueError(
+                    f"option price_evidence currency mismatch for {code}"
+                )
+            opt_price = finite_decimal(ev.get("price"), field=f"{code} option close")
+            if opt_price < 0:
+                raise ValueError(f"negative option close: {code}")
+            for srow in source_rows_by_asset.get(code, ()):
+                if srow.is_priced and srow.price != opt_price:
+                    raise ValueError(
+                        f"option price_evidence conflicts with source valuation row price "
+                        f"for {code}: {opt_price} != {srow.price}"
+                    )
+            existing_option_prices[code] = dict(ev)
+
+        price_snapshot = self._build_price_snapshot(
             holdings,
             nav_date=target_date,
-            valuation_as_of=valuation_as_of,
-            usdcny=usdcny,
-            hkdcny=hkdcny,
+            valuation_as_of=resolved_as_of,
+            usdcny=resolved_fx["USDCNY"],
+            hkdcny=resolved_fx["HKDCNY"],
+            allow_prior_fund_nav_days=lookback,
+            existing_option_prices=existing_option_prices,
         )
-        normalized = self.portfolio.calculate_normalized_valuation(
+        normalized = portfolio.calculate_normalized_valuation(
             account=account,
             fetch_prices=False,
             holdings=holdings,
             price_snapshot=price_snapshot,
             price_warnings=[],
-            holdings_provenance=validated.provenance(),
+            holdings_provenance=source_holdings_provenance,
+        )
+        unpriced = sorted(
+            {
+                f"{row.asset_name}({row.asset_id})"
+                if row.asset_name
+                else str(row.asset_id)
+                for row in (getattr(normalized, "rows", ()) or ())
+                if not row.is_priced
+            }
+        )
+        if unpriced:
+            raise ValueError(
+                f"historical valuation still has unpriced holdings: {', '.join(unpriced)}"
+            )
+        normalized.target_digest(as_of=target_date.isoformat())
+
+        source_tpe = source_artifact.get("target_period_evidence")
+        target_period_ev = (
+            dict(source_tpe) if isinstance(source_tpe, Mapping) else {}
+        )
+        target_period_ev.update(
+            {
+                "repaired_from_valuation_ref": source_valuation_ref,
+                "repaired_from_artifact_digest": loaded_source["artifact_digest"],
+                "allow_prior_fund_nav_days": lookback,
+                "fx_confirmation_fingerprint": getattr(
+                    dataset, "fx_confirmation_fingerprint", None
+                ),
+                "fx_rates": {
+                    "USDCNY": str(resolved_fx["USDCNY"]),
+                    "HKDCNY": str(resolved_fx["HKDCNY"]),
+                },
+                "price_sources": {
+                    code: {
+                        "source": str(p.get("source") or ""),
+                        "provider": str(p.get("provider") or ""),
+                        "fact_date": str(p.get("fact_date") or ""),
+                    }
+                    for code, p in sorted(price_snapshot.items())
+                    if isinstance(p, Mapping)
+                },
+            }
         )
         prepared = self.evidence_store.prepare(
             account=account,
             nav_date=target_date,
-            source_run_id=source_run_id,
-            snapshot_time=valuation_as_of,
-            holdings_digest=expected_holdings_digest,
-            cash_flow_financial_fingerprint=expected_cash_flow_fingerprint,
-            source_effect_store_revision=source_effect_store_revision,
+            source_run_id=resolved_source_run_id,
+            snapshot_time=resolved_as_of,
+            holdings_digest=resolved_holdings_digest,
+            cash_flow_financial_fingerprint=resolved_cf_fp,
+            cash_flow_fx_confirmation_fingerprint=getattr(
+                dataset, "fx_confirmation_fingerprint", None
+            ),
+            source_effect_store_revision=resolved_eff_rev,
             normalized_valuation=normalized,
-            preparation=preparation,
-            source_receipt_key=source_receipt_key,
+            preparation="historical_gap_recovery",
+            target_period_evidence=target_period_ev,
         )
+        fund_fact_dates = {
+            code: str(p.get("fact_date") or "")
+            for code, p in sorted(price_snapshot.items())
+            if isinstance(p, Mapping) and p.get("market_type") == "fund"
+        }
         result = {
             "success": True,
             "status": "preview",
@@ -999,10 +2137,14 @@ class HistoricalNavValuationEvidenceService:
             "account": account,
             "nav_date": target_date.isoformat(),
             "current_effect_store_revision": dataset.effect_store_revision,
-            "holdings_source": (
-                "nav_receipt_outbox" if source_receipt_key else "current_preflight"
-            ),
-            "source_receipt_key": source_receipt_key,
+            "holdings_source": "source_valuation_ref",
+            "source_valuation_ref": source_valuation_ref,
+            "source_receipt_key": None,
+            "allow_prior_fund_nav_days": lookback,
+            "holding_count": len(normalized.rows),
+            "total_value_cny": float(normalized.total_value),
+            "nav": float(normalized.nav) if normalized.nav is not None else None,
+            "fund_fact_dates": fund_fact_dates,
             **prepared,
         }
         if not write:

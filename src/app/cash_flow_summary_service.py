@@ -69,6 +69,7 @@ class CashFlowSummaryService:
         operation_state_store: Any = None,
         data_dir: Optional[str | Path] = None,
         calendar: Any = None,
+        read_only: bool = False,
     ) -> CashFlowDatasetSnapshot:
         """Build one fresh, frozen source/evidence set for a target NAV run."""
 
@@ -133,10 +134,11 @@ class CashFlowSummaryService:
                 )
                 if resolved_dir is not None:
                     operation_store = OperationStateStore(
-                        resolved_dir / "mino_operation_state.sqlite3"
+                        resolved_dir / "mino_operation_state.sqlite3",
+                        read_only=read_only,
                     )
                 else:
-                    operation_store = OperationStateStore()
+                    operation_store = OperationStateStore(read_only=read_only)
             for facts in foreign_in_window:
                 row = {
                     "record_id": facts.record_id,
@@ -236,18 +238,20 @@ class CashFlowSummaryService:
                 "nav_date": requested_nav_date,
                 "cash_flow_dataset": preliminary,
             }
-            if calendar is not None:
-                import inspect
+            import inspect
 
-                try:
-                    sig = inspect.signature(cash_flow_effect_service.nav_gate)
-                    if "calendar" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    ):
-                        nav_gate_kwargs["calendar"] = calendar
-                except (TypeError, ValueError):
-                    pass
+            try:
+                sig = inspect.signature(cash_flow_effect_service.nav_gate)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if calendar is not None and ("calendar" in sig.parameters or has_var_kw):
+                    nav_gate_kwargs["calendar"] = calendar
+                if read_only and ("read_only" in sig.parameters or has_var_kw):
+                    nav_gate_kwargs["read_only"] = True
+            except (TypeError, ValueError):
+                pass
             gate = cash_flow_effect_service.nav_gate(**nav_gate_kwargs)
         except Exception as exc:
             return replace(

@@ -751,6 +751,10 @@ class HistoricalNavEvidenceBuilder:
 
         # Check for already-archived daily_pending_prior_gap valuation_ref first!
         archived_ref = self._find_archived_pending_valuation_ref(account, nav_date)
+        skipped_archived_info: Optional[dict[str, Any]] = None
+        archived_artifact_for_checks: Optional[Mapping[str, Any]] = None
+        archived_business_digest_for_checks: Optional[str] = None
+        archived_ref_for_checks: Optional[str] = None
         if archived_ref:
             try:
                 loaded = self.valuation_evidence_store.load(
@@ -768,36 +772,7 @@ class HistoricalNavEvidenceBuilder:
                     error_message=f"{day_str} 已封存估值证据损坏或校验失败，拒绝静默忽略或重建: {exc}",
                     details={"valuation_ref": archived_ref},
                 )
-            dataset = self.portfolio.build_cash_flow_dataset(
-                account=account,
-                nav_date=nav_date,
-                run_id=run_id,
-                calendar=op_calendar,
-            )
-            if not dataset.complete:
-                return HistoricalEvidenceBuildResult(
-                    success=False,
-                    account=account,
-                    nav_date=day_str,
-                    status="cash_flow_dataset_blocked",
-                    error_code="cash_flow_dataset_blocked",
-                    error_message=f"{day_str} 现金流数据集存在未完成或阻断项",
-                )
-            fresh_ok, fresh_code, fresh_msg = verify_replay_cash_flow_evidence_freshness(
-                loaded["artifact"],
-                dataset,
-            )
-            if not fresh_ok:
-                return HistoricalEvidenceBuildResult(
-                    success=False,
-                    account=account,
-                    nav_date=day_str,
-                    status=fresh_code or "archived_evidence_cash_flow_drifted",
-                    error_code=fresh_code or "archived_evidence_cash_flow_drifted",
-                    error_message=fresh_msg or f"{day_str} 已封存估值证据的现金流或汇率确认指纹已变化，拒绝复用",
-                )
-            # Cross-check archived valuation's canonical business holdings projection against
-            # any submitted holdings evidence for nav_date (same 6-field business digest on both sides!).
+            archived_artifact = loaded["artifact"]
             archived_norm = loaded["normalized_valuation"]
             archived_business_holdings: list[Holding] = []
             for row in getattr(archived_norm, "rows", ()) or ():
@@ -819,73 +794,150 @@ class HistoricalNavEvidenceBuilder:
                 object.__setattr__(h_obj, "quantity_exact", str(qty_dec))
                 archived_business_holdings.append(h_obj)
             archived_business_digest = _canonical_holdings_digest(archived_business_holdings)
-            submitted_candidates = self.holdings_evidence_store.find_candidates_for_date(account, nav_date)
-            if submitted_candidates:
-                candidate_digests: set[str] = set()
-                for cand in submitted_candidates:
-                    try:
-                        base_h = None
-                        cp_h = None
-                        ext_d: list[dict[str, Any]] = []
-                        if cand["mode"] == "window_change_declaration":
-                            bd = date.fromisoformat(cand["base_snapshot_date"])
-                            ed = date.fromisoformat(cand["end_date"])
-                            base_h = self._snapshot_holdings_on_date(account, bd)
-                            if base_h is None:
-                                continue
-                            cp_h = self._snapshot_holdings_on_date(account, ed)
-                            ext_d = self._confirmed_external_cash_deltas(
-                                account,
-                                base_date=bd,
-                                end_date=ed,
-                                base_holdings=base_h,
-                            )
-                        req_b = self._required_brokers(account, base_holdings=base_h, checkpoint_holdings=cp_h)
-                        rec = reconstruct_holdings_from_evidence(
-                            cand,
-                            account=account,
-                            target_date=nav_date,
-                            required_brokers=req_b,
-                            base_snapshot_holdings=base_h,
-                            confirmed_external_cash_deltas=ext_d,
-                            post_window_checkpoint_holdings=cp_h,
-                        )
-                        candidate_digests.add(_canonical_holdings_digest(rec.holdings))
-                    except HoldingsEvidenceError:
-                        continue
-                if len(candidate_digests) > 1 or (
-                    candidate_digests
-                    and any(d != archived_business_digest for d in candidate_digests)
-                ):
+
+            unpriced_archived = [
+                row
+                for row in (getattr(archived_norm, "rows", ()) or ())
+                if not row.is_priced
+            ]
+            if unpriced_archived:
+                if archived_artifact.get("preparation") != "daily_pending_prior_gap":
                     return HistoricalEvidenceBuildResult(
                         success=False,
                         account=account,
                         nav_date=day_str,
-                        status="holdings_evidence_conflict",
-                        error_code="holdings_evidence_conflict",
+                        status="archived_evidence_invalid",
+                        error_code="archived_evidence_invalid",
                         error_message=(
-                            f"{day_str} 已封存估值证据持仓摘要与新提交历史持仓证据冲突，拒绝静默复用"
+                            f"{day_str} 已封存估值证据存在未定价持仓，无法作为有效证据复用"
                         ),
                         details={
                             "valuation_ref": archived_ref,
-                            "archived_holdings_digest": archived_business_digest,
-                            "submitted_holdings_digests": sorted(candidate_digests),
+                            "missing_assets": sorted(
+                                {str(r.asset_id) for r in unpriced_archived}
+                            ),
                         },
                     )
-            return HistoricalEvidenceBuildResult(
-                success=True,
-                account=account,
-                nav_date=day_str,
-                status="reused_archived_evidence",
-                normalized_valuation=loaded["normalized_valuation"],
-                cash_flow_dataset=dataset,
-                prepared_evidence={
-                    "valuation_ref": archived_ref,
-                    "artifact_digest": loaded["artifact_digest"],
-                    "artifact": loaded["artifact"],
-                },
-                reused_valuation_ref=archived_ref,
-            )
+                skipped_archived_info = {
+                    "skipped_incomplete_valuation_ref": archived_ref,
+                    "skipped_reason": "archived_evidence_incomplete_prices",
+                    "missing_assets": sorted(
+                        {str(r.asset_id) for r in unpriced_archived}
+                    ),
+                }
+                archived_artifact_for_checks = archived_artifact
+                archived_business_digest_for_checks = archived_business_digest
+                archived_ref_for_checks = archived_ref
+            else:
+                try:
+                    archived_norm.target_digest(as_of=day_str)
+                except Exception as exc:
+                    return HistoricalEvidenceBuildResult(
+                        success=False,
+                        account=account,
+                        nav_date=day_str,
+                        status="archived_evidence_invalid",
+                        error_code="archived_evidence_invalid",
+                        error_message=f"{day_str} 已封存估值证据快照校验失败，拒绝静默忽略或重建: {exc}",
+                        details={"valuation_ref": archived_ref},
+                    )
+                dataset = self.portfolio.build_cash_flow_dataset(
+                    account=account,
+                    nav_date=nav_date,
+                    run_id=run_id,
+                    calendar=op_calendar,
+                )
+                if not dataset.complete:
+                    return HistoricalEvidenceBuildResult(
+                        success=False,
+                        account=account,
+                        nav_date=day_str,
+                        status="cash_flow_dataset_blocked",
+                        error_code="cash_flow_dataset_blocked",
+                        error_message=f"{day_str} 现金流数据集存在未完成或阻断项",
+                    )
+                fresh_ok, fresh_code, fresh_msg = verify_replay_cash_flow_evidence_freshness(
+                    archived_artifact,
+                    dataset,
+                )
+                if not fresh_ok:
+                    return HistoricalEvidenceBuildResult(
+                        success=False,
+                        account=account,
+                        nav_date=day_str,
+                        status=fresh_code or "archived_evidence_cash_flow_drifted",
+                        error_code=fresh_code or "archived_evidence_cash_flow_drifted",
+                        error_message=fresh_msg or f"{day_str} 已封存估值证据的现金流或汇率确认指纹已变化，拒绝复用",
+                    )
+                # Cross-check archived valuation's canonical business holdings projection against
+                # any submitted holdings evidence for nav_date (same 6-field business digest on both sides!).
+                submitted_candidates = self.holdings_evidence_store.find_candidates_for_date(account, nav_date)
+                if submitted_candidates:
+                    candidate_digests: set[str] = set()
+                    for cand in submitted_candidates:
+                        try:
+                            base_h = None
+                            cp_h = None
+                            ext_d: list[dict[str, Any]] = []
+                            if cand["mode"] == "window_change_declaration":
+                                bd = date.fromisoformat(cand["base_snapshot_date"])
+                                ed = date.fromisoformat(cand["end_date"])
+                                base_h = self._snapshot_holdings_on_date(account, bd)
+                                if base_h is None:
+                                    continue
+                                cp_h = self._snapshot_holdings_on_date(account, ed)
+                                ext_d = self._confirmed_external_cash_deltas(
+                                    account,
+                                    base_date=bd,
+                                    end_date=ed,
+                                    base_holdings=base_h,
+                                )
+                            req_b = self._required_brokers(account, base_holdings=base_h, checkpoint_holdings=cp_h)
+                            rec = reconstruct_holdings_from_evidence(
+                                cand,
+                                account=account,
+                                target_date=nav_date,
+                                required_brokers=req_b,
+                                base_snapshot_holdings=base_h,
+                                confirmed_external_cash_deltas=ext_d,
+                                post_window_checkpoint_holdings=cp_h,
+                            )
+                            candidate_digests.add(_canonical_holdings_digest(rec.holdings))
+                        except HoldingsEvidenceError:
+                            continue
+                    if len(candidate_digests) > 1 or (
+                        candidate_digests
+                        and any(d != archived_business_digest for d in candidate_digests)
+                    ):
+                        return HistoricalEvidenceBuildResult(
+                            success=False,
+                            account=account,
+                            nav_date=day_str,
+                            status="holdings_evidence_conflict",
+                            error_code="holdings_evidence_conflict",
+                            error_message=(
+                                f"{day_str} 已封存估值证据持仓摘要与新提交历史持仓证据冲突，拒绝静默复用"
+                            ),
+                            details={
+                                "valuation_ref": archived_ref,
+                                "archived_holdings_digest": archived_business_digest,
+                                "submitted_holdings_digests": sorted(candidate_digests),
+                            },
+                        )
+                return HistoricalEvidenceBuildResult(
+                    success=True,
+                    account=account,
+                    nav_date=day_str,
+                    status="reused_archived_evidence",
+                    normalized_valuation=archived_norm,
+                    cash_flow_dataset=dataset,
+                    prepared_evidence={
+                        "valuation_ref": archived_ref,
+                        "artifact_digest": loaded["artifact_digest"],
+                        "artifact": archived_artifact,
+                    },
+                    reused_valuation_ref=archived_ref,
+                )
 
         # Pillar 2: Full-account historical holdings via HistoricalHoldingsEvidenceStore
         candidates = self.holdings_evidence_store.find_candidates_for_date(account, nav_date)
@@ -897,9 +949,19 @@ class HistoricalNavEvidenceBuilder:
                 status="missing_holdings_evidence",
                 error_code="missing_holdings_evidence",
                 error_message=(
-                    f"{day_str} 缺少已核验的历史持仓证据（禁止用当前持仓、前日净值或同步摘要代填）；"
-                    f"请通过 `mino admin job nav-holdings-evidence submit --account {account}` 提交对应窗口或快照"
+                    (
+                        f"{day_str} 已封存的晨间估值证据存在未定价持仓已跳过复用，"
+                        f"且缺少已核验的历史持仓证据；请使用 `mino admin job nav-evidence "
+                        f"--account {account} --nav-date {day_str} --source-valuation-ref ...` "
+                        f"补齐收盘价，或通过 `mino admin job nav-holdings-evidence submit --account {account}` 提交历史持仓证据"
+                    )
+                    if skipped_archived_info is not None
+                    else (
+                        f"{day_str} 缺少已核验的历史持仓证据（禁止用当前持仓、前日净值或同步摘要代填）；"
+                        f"请通过 `mino admin job nav-holdings-evidence submit --account {account}` 提交对应窗口或快照"
+                    )
                 ),
+                details=skipped_archived_info,
             )
 
         # Finding 06: Evaluate ALL eligible evidence candidates and BLOCK if two valid bundles disagree!
@@ -980,6 +1042,29 @@ class HistoricalNavEvidenceBuilder:
                 },
             )
         reconstructed = valid_reconstructions[0][1]
+        reconstructed_digest = valid_reconstructions[0][2]
+
+        # R1-1: Even when an incomplete daily_pending_prior_gap archive was skipped for
+        # price reuse, its sealed business holdings MUST still agree with submitted evidence!
+        if (
+            archived_business_digest_for_checks is not None
+            and reconstructed_digest != archived_business_digest_for_checks
+        ):
+            return HistoricalEvidenceBuildResult(
+                success=False,
+                account=account,
+                nav_date=day_str,
+                status="holdings_evidence_conflict",
+                error_code="holdings_evidence_conflict",
+                error_message=(
+                    f"{day_str} 已封存估值证据持仓摘要与新提交历史持仓证据冲突，拒绝静默覆盖重建"
+                ),
+                details={
+                    "valuation_ref": archived_ref_for_checks,
+                    "archived_holdings_digest": archived_business_digest_for_checks,
+                    "submitted_holdings_digests": [reconstructed_digest],
+                },
+            )
 
         # Re-check market close on actual reconstructed holdings markets BEFORE any quote/Agent call!
         reconstructed_markets = markets_for_holdings(reconstructed.holdings)
@@ -1026,6 +1111,26 @@ class HistoricalNavEvidenceBuilder:
                 error_code="cash_flow_dataset_blocked",
                 error_message=f"{day_str} 现金流数据存在待确认汇率或未完成条目",
             )
+        # R1-2: Even when an incomplete daily_pending_prior_gap archive was skipped for
+        # price reuse, verify BOTH financial and FX confirmation fingerprints have not drifted!
+        if archived_artifact_for_checks is not None:
+            fresh_ok, fresh_code, fresh_msg = verify_replay_cash_flow_evidence_freshness(
+                archived_artifact_for_checks,
+                dataset,
+            )
+            if not fresh_ok:
+                return HistoricalEvidenceBuildResult(
+                    success=False,
+                    account=account,
+                    nav_date=day_str,
+                    status=fresh_code or "archived_evidence_cash_flow_drifted",
+                    error_code=fresh_code or "archived_evidence_cash_flow_drifted",
+                    error_message=(
+                        fresh_msg
+                        or f"{day_str} 已封存估值证据的现金流或汇率确认指纹已变化，拒绝重建"
+                    ),
+                    details={"valuation_ref": archived_ref_for_checks},
+                )
 
         # Pillars 4 & 5: Historical unadjusted quotes + on-demand historical FX (+ independent Agent supplement)
         # Outbound Agent dispatch MUST ALWAYS verify market close against REAL server clock (`outbound_now_utc`),

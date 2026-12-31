@@ -809,6 +809,7 @@ def test_historical_prices_bind_symbols_fact_dates_and_supplied_fx():
             "fact_date": "2026-08-12",
             "price": "1.2345",
         },
+        allow_prior_fund_nav_days=1,
     )
 
     assert symbols == ["HK.00700", "SH.600519", "SZ.159941", "US.BRK.B"]
@@ -822,6 +823,19 @@ def test_historical_prices_bind_symbols_fact_dates_and_supplied_fx():
         payload["retrieved_at"] == "2026-08-14T08:11:45.216546"
         for payload in prices.values()
     )
+
+    with pytest.raises(ValueError, match="older than lookback window"):
+        build_historical_price_snapshot(
+            [holdings[4]],
+            nav_date=date(2026, 8, 13),
+            valuation_as_of="2026-08-14T08:11:45.216546",
+            usdcny="6.757",
+            hkdcny="0.8611",
+            fund_loader=lambda _code, _date: {
+                "fact_date": "2026-08-12",
+                "price": "1.2345",
+            },
+        )
 
     with pytest.raises(ValueError, match="after target date"):
         build_historical_price_snapshot(
