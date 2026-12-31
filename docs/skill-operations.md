@@ -77,7 +77,7 @@
   ./mino admin storage backup --mode consistent-recovery --out /tmp/mino-backup-demo --quiesce-mode maintenance --json
   ```
 
-- **按部署方式执行**。版本准备统一使用独立入口 `bash scripts/prepare_release.sh --ref vX.Y.Z --dir /opt/mino/releases/X.Y.Z`（可选 `--wheel-dir <wheels>`；与 `scripts/install.sh` 共用程序准备与校验逻辑，绝不触碰配置、账本或系统服务）。仅对符合[Linux 升级条件](deploy-linux.md)的稳定链接和双常驻服务实例，先预览升级计划并核对前序版本、重启、定时器及清理范围，有超范围副作用即停止；确认后以原参数追加 `--apply --confirm --expected-plan-sha256` 并传入本次 `plan_sha256`，漂移后重做预览：
+- **按部署方式执行**。版本准备统一使用独立入口 `bash scripts/prepare_release.sh --ref vX.Y.Z --dir /opt/mino/releases/X.Y.Z`（可选 `--wheel-dir <wheels>`；与 `scripts/install.sh` 共用程序准备与校验逻辑，绝不触碰配置、账本或系统服务）。仅对符合[Linux 升级条件](deploy-linux.md)的稳定链接与受管常驻服务实例（Feishu 为 API + Listener 双服务，SQLite 为 API 单服务且 Listener 停用/未运行；升级前 active 的可选 Web 随同切换），先预览升级计划并核对前序版本、重启、定时器及清理范围，有超范围副作用即停止；确认后以原参数追加 `--apply --confirm --expected-plan-sha256` 并传入本次 `plan_sha256`，漂移后重做预览：
 
   ```bash
   ./mino admin service upgrade --current-link /opt/mino/current --release-dir /opt/mino/releases/0.2.51 --config-dir /etc/mino --runtime-dir /var/lib/mino --json

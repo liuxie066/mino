@@ -57,7 +57,17 @@ event ingress and is never used for receipts. Legacy `feishu.bitable.*`,
 `feishu.conversation.*`, `feishu.receipt.*`, and `OM_FEISHU_BOT_*` names are
 migration evidence only; production secure mode rejects plaintext Secret
 fallback.
-Run `systemctl start mino-feishu-preflight.service` before enabling jobs.
+Run `systemctl start mino-feishu-preflight.service` before enabling jobs. This
+`Type=oneshot` preflight runs two JSON checks on `storage.backend: feishu`
+(`admin config doctor --require-secure-feishu --json` and `admin audit events status --json`)
+and one JSON check on `storage.backend: sqlite` (`admin config doctor [--require-secure-feishu] --json`).
+Controlled Linux upgrades via `mino admin service upgrade` validate the matching
+backend worker set (`mino-api.service` only on SQLite with `mino-holdings-event-listener.service`
+disabled/inactive and never started; both services on Feishu; optional `mino-web.service`
+managed only when already active), enforce the strict per-backend preflight JSON
+count (1 for SQLite, 2 for Feishu), keep `0600` `mino.env` untouched, and keep
+`O_RDONLY|O_NOFOLLOW` non-blocking locks with rollback on failure. See
+`docs/deploy-linux.md`.
 
 Failed Futu sync receipts preserve completed cash writeback and mark subsequent
 stages that never started as `not_run` (未执行). An unknown cash mode or missing
