@@ -23,7 +23,37 @@ SQLITE_BACKUP_LOCK_FILE = "/var/lock/mino-sqlite-backup.lock"
 WEB_SERVICE_NAME = "mino-web.service"
 OPTIONAL_SERVICES = (WEB_SERVICE_NAME,)
 
-SERVICES = (API_SERVICE_NAME, HOLDINGS_EVENT_SERVICE_NAME)
+FEISHU_SERVICES = (API_SERVICE_NAME, HOLDINGS_EVENT_SERVICE_NAME)
+SQLITE_SERVICES = (API_SERVICE_NAME,)
+SQLITE_FORBIDDEN_SERVICES = (HOLDINGS_EVENT_SERVICE_NAME,)
+SERVICES = FEISHU_SERVICES
+
+
+def required_services_for_backend(storage_backend: str) -> tuple[str, ...]:
+    """Return required long-running systemd workers for the configured storage backend."""
+    if storage_backend == "sqlite":
+        return SQLITE_SERVICES
+    if storage_backend == "feishu":
+        return FEISHU_SERVICES
+    raise ValueError(f"unsupported storage.backend: {storage_backend!r}")
+
+
+def forbidden_services_for_backend(storage_backend: str) -> tuple[str, ...]:
+    """Return systemd services that must remain disabled/inactive for the backend."""
+    if storage_backend == "sqlite":
+        return SQLITE_FORBIDDEN_SERVICES
+    if storage_backend == "feishu":
+        return ()
+    raise ValueError(f"unsupported storage.backend: {storage_backend!r}")
+
+
+def preflight_expected_command_count(storage_backend: str) -> int:
+    """Return exact ExecStart / JSON-success command count for mino-feishu-preflight.service."""
+    if storage_backend == "sqlite":
+        return 1
+    if storage_backend == "feishu":
+        return 2
+    raise ValueError(f"unsupported storage.backend: {storage_backend!r}")
 TIMERS = (
     TIMER_NAME,
     EVENING_TIMER_NAME,

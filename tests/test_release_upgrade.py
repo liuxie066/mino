@@ -123,6 +123,18 @@ def create_deployment(tmp_path, monkeypatch):
                              "MainPID": "0", "UnitFileState": unit_file_state,
                              "WorkingDirectory": str(current), "ExecStart": case.unit_exec.get(unit, str(current / "scripts/portfolio_scheduled_job.sh") + " sqlite-backup")}
                     return result(command, "\n".join(k + "=" + v for k, v in state.items()))
+                if unit == units.FEISHU_PREFLIGHT_SERVICE_NAME:
+                    lines = [
+                        "LoadState=loaded",
+                        "ActiveState=inactive",
+                        "SubState=dead",
+                        "Type=oneshot",
+                        "UnitFileState=static",
+                        f"WorkingDirectory={current}",
+                        f"ExecStart={current / '.venv/bin/python'} {current / 'scripts/mino.py'} admin config doctor --require-secure-feishu --json",
+                        f"ExecStart={current / '.venv/bin/python'} {current / 'scripts/mino.py'} admin audit events status --json",
+                    ]
+                    return result(command, "\n".join(lines))
                 active = case.timers[unit] if unit in units.TIMERS else "active" if unit in units.SERVICES else "active" if case.jobs_busy else "inactive"
                 script = "scripts/serve.py" if unit == units.API_SERVICE_NAME else "scripts/mino.py"
                 state = {"LoadState": "loaded", "ActiveState": active, "SubState": "running" if unit in units.SERVICES else "waiting",
@@ -153,9 +165,11 @@ def create_deployment(tmp_path, monkeypatch):
                     process_paths(previous if case.failure == "cwd" and current.resolve() == target else current.resolve())
                 return result(command)
         if command[0] == "journalctl":
-            rows = [{"_PID": pid, "_SYSTEMD_INVOCATION_ID": case.invocation, "MESSAGE": '"success": true,'} for pid in ["1", "2"]]
-            if case.missing_preflight:
-                rows.pop()
+            pids = ["1"] if case.missing_preflight else ["1", "2"]
+            rows = []
+            for pid in pids:
+                for line in json.dumps({"version": "1.0", "success": True, "status": "ok"}, indent=2).splitlines():
+                    rows.append({"_PID": pid, "_SYSTEMD_INVOCATION_ID": case.invocation, "MESSAGE": line})
             rows.append({"UNIT": units.FEISHU_PREFLIGHT_SERVICE_NAME, "JOB_RESULT": "done"})
             return result(command, "\n".join(json.dumps(row) for row in rows))
         if command == [str(target / ".venv/bin/python"), "-I", "-m", "pip", "check"]:
@@ -420,10 +434,10 @@ def test_cancellation_after_switch_compensates_then_propagates(deployment, monke
     plan = c.preview()
     preflight = upgrade._preflight
 
-    def cancel_once():
+    def cancel_once(*args, **kwargs):
         if c.current.resolve() == c.target:
             raise KeyboardInterrupt()
-        return preflight()
+        return preflight(*args, **kwargs)
 
     monkeypatch.setattr(upgrade, "_preflight", cancel_once)
     with pytest.raises(KeyboardInterrupt):
