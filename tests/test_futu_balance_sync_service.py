@@ -1397,7 +1397,6 @@ def test_futu_portfolio_provider_fetches_average_cost_and_closes_contexts(monkey
                 "us_cash": 5.67,
                 "hk_cash": -1,
                 "fund_assets": 56.78, "currency": "CNH", "pending_asset": 0,
-                "currency": "CNH",
             }]
 
         def position_list_query(self, **kwargs):
