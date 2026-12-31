@@ -169,11 +169,12 @@ systemctl status mino-feishu-preflight.service --no-pager
 journalctl -u mino-feishu-preflight.service -n 100 --no-pager
 ```
 
-这个 service 只执行
+这个 service 为 `Type=oneshot`：在 `storage.backend: feishu` 模式下按顺序执行
 `mino admin config doctor --require-secure-feishu --json` 和本地
-`mino admin audit events status --json`；不请求飞书、不订阅、不连接 listener、不发送消息，也不写
-业务数据。成功只证明配置解析、两份 credential 注入、SDK 与本地 target/inbox
-状态通过，不证明远端权限、订阅或连接健康。
+`mino admin audit events status --json`（2 条命令）；在 `storage.backend: sqlite` 模式下仅执行
+1 条 `mino admin config doctor [--require-secure-feishu] --json`（不执行 `audit events status`，是否携带 `--require-secure-feishu` 与 Agent 凭据取决于 `notifications.feishu.enabled`）。
+该预检不请求飞书、不订阅、不连接 listener、不发送消息，也不写
+业务数据。成功只证明配置解析、对应 credential 注入、SDK 与本地状态通过，不证明远端权限、订阅或连接健康。
 任何 `./.venv/bin/python scripts/install_linux.py --apply --enable-*` 组合都会在
 `daemon-reload` 之后、任何 `enable --now` 之前强制运行该 preflight；
 失败时不启用任何消费者。不带 `--enable-*` 的 apply 只生成资产，
@@ -493,12 +494,14 @@ publisher 核对 checkout HEAD、VERSION 和远端 tag 剥离后的 commit；创
 取得指定主机/版本的升级授权后，用相同参数追加
 `--apply --confirm --expected-plan-sha256 <预览摘要>`。确认在升级锁内重新读取，
 漂移即拒绝，必须重新预览。调用者须已有 systemctl、journalctl、作业锁、代码链接
-及 runtime 写入权限；入口不会自动提权。当前仅支持 Linux/systemd，且两个常驻服务
-必须原本正在运行、使用该稳定链接，并实际使用指定 config-dir/config.yaml、
-runtime-dir/.data 和 runtime-dir/reports。配置和 runtime 的真实路径须在整个
+及 runtime 写入权限；入口不会自动提权。当前仅支持 Linux/systemd，并按目标实例有效存储后端（`config.yaml` 与 `0600` `mino.env` 解析，与运行中进程环境一致，冲突即 fail-closed）区分必选常驻服务与预检命令数：
+- `storage.backend: feishu`：要求 `mino-api.service` 与 `mino-holdings-event-listener.service` 两个常驻服务均正在运行、使用该稳定链接并绑定指定 `config-dir/config.yaml`、`runtime-dir/data`（或 `runtime-dir/.data`）和 `runtime-dir/reports`。
+- `storage.backend: sqlite`：仅要求 `mino-api.service` 正在运行并绑定该稳定链接与配置/runtime，同时要求 `mino-holdings-event-listener.service` 处于停用且未运行状态（`disabled/inactive`、`static`、`masked` 或未安装）；若该 listener 异常运行、处于过渡/失败态或被 `enabled`，预览与激活均会阻断，且正常升级与回滚全过程绝不启动或拉起该 listener。
+配置和 runtime 的真实路径须在整个
 releases 根之外；其它布局应先单独核定，不能仅换参数操作另一套实例。
-常驻服务入口以实际进程的 Python 和脚本参数核对；安装器生成的 Listener `mino`
+常驻服务入口以实际进程的 Python 和脚本参数核对；Feishu 模式下安装器生成的 Listener `mino`
 launcher 也受支持，无须为升级改写 systemd 单元。无法读取或不匹配时仍拒绝切换。
+`mino.env` 保持原有 `0600` 权限且不被改写，既有作业锁继续以 `O_RDONLY|O_NOFOLLOW` 非阻塞获取。
 
 升级暂停原本 active 的固定 PM timers（以及已安装且 active 的可选
 `mino-sqlite-backup.timer`），复用 scheduled、quality、receipts 三把
@@ -506,8 +509,8 @@ launcher 也受支持，无须为升级改写 systemd 单元。无法读取或�
 存在时一并获取互斥锁；锁忙或 oneshot（含已安装的可选备份作业）仍运行则终止切换。
 旧实例未安装可选备份单元或尚未生成可选备份锁时不会阻塞升级，也不会将缺失作业锁
 重建成 root 私有文件。保持原本 inactive/disabled/masked 的 timer，不自动启用停用的服务。
-切换后复用 credential preflight，核对本次新 invocation 的两个成功命令及作业完成，
-再在同一 10 秒启动观察窗口内轮询两个常驻服务的实际进程身份、目录和 loopback health；每次重试重新核对进程，不凭旧健康结果放行。持续不匹配或超时仍失败。失败时恢复实际前序并重做
+切换后复用 `Type=oneshot` 的 `mino-feishu-preflight.service`，以 `journalctl` 中本次唯一新 invocation 及关联 `JOB_RESULT=done` 核验完成（`systemctl show` 保留 `InvocationID` 时交叉核对，oneshot 结束后已回收为空时仍以唯一新 journal 成功输出及关联 `done` 验收；错误、冲突或歧义不得被无归属 `done` 掩盖），并要求每个命令 PID 恰好输出一份完整顶层成功 JSON（`storage.backend: sqlite` 严格 1 条、`storage.backend: feishu` 严格 2 条，兼容普通文本 warning，但混合失败、重复、截断 JSON 或非合法顶层 `"success": true` 均阻断并回滚），
+再在同一 10 秒启动观察窗口内轮询对应必选常驻服务（及升级前 active 的可选 `mino-web.service`）的实际进程身份、目录和 loopback health；每次重试重新核对进程，不凭旧健康结果放行。持续不匹配或超时仍失败。失败时恢复实际前序并重做
 验收；代码回退不撤销业务写入或外部消息。补偿无法验收时保留触发暂停，记录恢复
 缺口并等待人工核定，不能宣称调度已安全恢复。正常成功或已验收的补偿才恢复原 timer。
 

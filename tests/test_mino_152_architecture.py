@@ -1499,12 +1499,22 @@ def test_real_prepare_release_artifact_feeds_release_upgrade_activation(tmp_path
                     return f"inv-{inv_count[0]}\n"
                 if unit in units.LEGACY_ALL_UNITS:
                     return "LoadState=not-found\nActiveState=inactive\n"
+                if unit == units.FEISHU_PREFLIGHT_SERVICE_NAME:
+                    return (
+                        f"LoadState=loaded\nActiveState=inactive\nSubState=dead\nType=oneshot\n"
+                        f"UnitFileState=static\nWorkingDirectory={current_link}\n"
+                        f"ExecStart={current_link / '.venv/bin/python'} {current_link / 'scripts/mino.py'} admin config doctor --json\n"
+                    )
+                if unit == units.HOLDINGS_EVENT_SERVICE_NAME:
+                    return (
+                        f"LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                        f"UnitFileState=disabled\nWorkingDirectory={current_link}\nExecStart=run\n"
+                    )
                 if unit in (*units.OPTIONAL_TIMERS, *units.OPTIONAL_JOBS, *units.OPTIONAL_SERVICES):
                     return "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n"
-                if unit in units.SERVICES:
-                    pid = "100" if unit == units.API_SERVICE_NAME else "101"
+                if unit == units.API_SERVICE_NAME:
                     return (
-                        f"LoadState=loaded\nActiveState=active\nSubState=running\nMainPID={pid}\n"
+                        f"LoadState=loaded\nActiveState=active\nSubState=running\nMainPID=100\n"
                         f"UnitFileState=enabled\nWorkingDirectory={current_link}\nExecStart=run\n"
                     )
                 if unit in units.TIMERS:
@@ -1516,14 +1526,15 @@ def test_real_prepare_release_artifact_feeds_release_upgrade_activation(tmp_path
                 else:
                     target = current_link.resolve()
                     set_proc("100", target, "scripts/serve.py")
-                    set_proc("101", target, "scripts/mino.py")
                 return ""
             if cmd[:2] == ["journalctl", "-u"]:
                 inv = f"inv-{inv_count[0]}"
                 return "\n".join([
-                    json.dumps({"_PID": "201", "_SYSTEMD_INVOCATION_ID": inv, "MESSAGE": '"success": true,'}),
-                    json.dumps({"_PID": "202", "_SYSTEMD_INVOCATION_ID": inv, "MESSAGE": '"success": true,'}),
-                    json.dumps({"UNIT": units.FEISHU_PREFLIGHT_SERVICE_NAME, "JOB_RESULT": "done"}),
+                    *[
+                        json.dumps({"_PID": "201", "_SYSTEMD_INVOCATION_ID": inv, "MESSAGE": line})
+                        for line in json.dumps({"version": "1.0", "success": True, "status": "ok"}, indent=2).splitlines()
+                    ],
+                    json.dumps({"UNIT": units.FEISHU_PREFLIGHT_SERVICE_NAME, "JOB_RESULT": "done", "INVOCATION_ID": inv}),
                 ])
             return ""
 
