@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import re
 from typing import Any, Mapping, Optional, Sequence
 
 from src.domain.nav.exchange_calendar import (
@@ -50,6 +51,23 @@ class LifecycleSegment:
     end_date: Optional[date]
     start_kind: str  # "initial" | "legacy_start_anchor"
     closed: bool
+
+
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_optional_coverage_start_date(value: Any) -> Optional[date]:
+    """Strictly parse an optional coverage_start_date (None, date, or canonical YYYY-MM-DD)."""
+    if value is None:
+        return None
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not _STRICT_ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f"coverage_start_date must be a strict YYYY-MM-DD date, got {value!r}")
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise ValueError(f"coverage_start_date is not canonical YYYY-MM-DD: {value!r}")
+    return parsed
 
 
 def _coerce_date(value: Any) -> date:
@@ -244,6 +262,62 @@ def _suggestion_for_issue(
     )
 
 
+def _build_open_intent_entry(
+    *,
+    account: str,
+    day_str: str,
+    day_intents: Sequence[Mapping[str, Any]],
+    auto_recovery_enabled: bool,
+    cov_start: Optional[date],
+) -> dict[str, Any]:
+    """Build one pending_recovery_intent entry preserving every open intent ID/state on day_str."""
+    ordered = sorted(
+        day_intents,
+        key=lambda item: (str(item.get("intent_id") or ""), str(item.get("state") or "")),
+    )
+    primary = ordered[0]
+    reason_code = str(primary.get("error_code") or "pending_recovery_intent")
+    label, suggestion = _suggestion_for_issue(
+        account=account,
+        day_str=day_str,
+        status="pending_recovery_intent",
+        reason_code=reason_code,
+        auto_recovery_enabled=auto_recovery_enabled,
+    )
+    intent_ids = [
+        str(it.get("intent_id"))
+        for it in ordered
+        if it.get("intent_id") is not None
+    ]
+    intents_detail = [
+        {
+            "intent_id": it.get("intent_id"),
+            "state": it.get("state"),
+            "error_code": str(it.get("error_code") or "pending_recovery_intent"),
+        }
+        for it in ordered
+    ]
+    return {
+        "date": day_str,
+        "status": "pending_recovery_intent",
+        "status_label": STATUS_LABELS["pending_recovery_intent"],
+        "reason_code": reason_code,
+        "reason_label": label,
+        "action_suggestion": suggestion,
+        "intent_id": primary.get("intent_id"),
+        "intent_state": primary.get("state"),
+        "intent_ids": intent_ids,
+        "intents": intents_detail,
+        "intent_count": len(ordered),
+        "affected_downstream_dates": [],
+        **(
+            {"pre_coverage_open_intent": True}
+            if cov_start is not None and day_str < cov_start.isoformat()
+            else {}
+        ),
+    }
+
+
 def evaluate_account_nav_coverage(
     *,
     account: str,
@@ -259,17 +333,22 @@ def evaluate_account_nav_coverage(
     open_intents: Sequence[Mapping[str, Any]] = (),
     auto_recovery_enabled: bool = False,
     schedule_state: Optional[Mapping[str, Any]] = None,
+    coverage_start_date: Optional[date] = None,
 ) -> dict[str, Any]:
     """Evaluate complete per-account daily NAV coverage from verified domain rules."""
+    cov_start = parse_optional_coverage_start_date(coverage_start_date)
     effective_now_utc = now_utc or datetime.now(timezone.utc)
     if effective_now_utc.tzinfo is None:
         effective_now_utc = effective_now_utc.replace(tzinfo=timezone.utc)
 
     # Group nav_history rows by date (detecting duplicates)
     rows_by_date: dict[date, list[Mapping[str, Any]]] = {}
+    pre_coverage_history_count = 0
     for row in nav_rows:
         d = _coerce_date(row["date"])
         rows_by_date.setdefault(d, []).append(row)
+        if cov_start is not None and d < cov_start:
+            pre_coverage_history_count += 1
 
     # Latest ledger entry per date
     ledger_by_date: dict[str, Mapping[str, Any]] = {}
@@ -278,11 +357,14 @@ def evaluate_account_nav_coverage(
         if day_str and day_str not in ledger_by_date:
             ledger_by_date[day_str] = entry
 
-    open_intents_by_date: dict[str, Mapping[str, Any]] = {}
-    for intent in open_intents:
+    open_intents_by_date: dict[str, list[Mapping[str, Any]]] = {}
+    for intent in sorted(
+        open_intents,
+        key=lambda item: (str(item.get("gap_date") or "")[:10], str(item.get("intent_id") or "")),
+    ):
         day_str = str(intent.get("gap_date") or "")[:10]
         if day_str:
-            open_intents_by_date[day_str] = intent
+            open_intents_by_date.setdefault(day_str, []).append(intent)
 
     # Determine latest final date across all rows
     final_dates: list[date] = []
@@ -303,26 +385,16 @@ def evaluate_account_nav_coverage(
             else "uninitialized_empty"
         )
         issues: list[dict[str, Any]] = []
-        if open_intents:
-            for intent in open_intents:
-                day_str = str(intent.get("gap_date") or "")
-                label, suggestion = _suggestion_for_issue(
+        for day_str in sorted(open_intents_by_date):
+            issues.append(
+                _build_open_intent_entry(
                     account=account,
                     day_str=day_str,
-                    status="pending_recovery_intent",
-                    reason_code="pending_recovery_intent",
+                    day_intents=open_intents_by_date[day_str],
                     auto_recovery_enabled=auto_recovery_enabled,
+                    cov_start=cov_start,
                 )
-                issues.append({
-                    "date": day_str,
-                    "status": "pending_recovery_intent",
-                    "status_label": STATUS_LABELS["pending_recovery_intent"],
-                    "reason_code": str(intent.get("error_code") or "pending_recovery_intent"),
-                    "reason_label": label,
-                    "action_suggestion": suggestion,
-                    "affected_downstream_dates": [],
-                    "intent_id": intent.get("intent_id"),
-                })
+            )
         overall = "blocked" if issues else ("attention" if init_state == "initialization_required" else "healthy")
         return {
             "account": account,
@@ -335,6 +407,9 @@ def evaluate_account_nav_coverage(
             "auto_recovery_enabled": bool(auto_recovery_enabled),
             "schedule_state": dict(schedule_state) if isinstance(schedule_state, Mapping) else None,
             "legacy_without_initial_anchor": False,
+            "coverage_start_date": cov_start.isoformat() if cov_start is not None else None,
+            "effective_coverage_start_date": None,
+            "pre_coverage_history_count": 0,
             "open_intent_count": len(open_intents),
             "counts": {
                 "final": 0,
@@ -349,6 +424,8 @@ def evaluate_account_nav_coverage(
             },
             "days": [],
             "issues": issues,
+            "active_segment_issues": list(issues),
+            "prior_closed_segment_issues": [],
             "recoverable_gap_dates": [],
         }
 
@@ -357,10 +434,33 @@ def evaluate_account_nav_coverage(
     latest_existing_date = max(rows_by_date.keys())
     effective_end = run_date if active_for_nav else latest_existing_date
 
-    # Warm up calendar newest-first across the full scanned span
-    earliest_seg_start = min(seg.start_date for seg in segments)
-    if effective_end >= earliest_seg_start:
-        prefetch_calendar_newest_first(calendar, earliest_seg_start, effective_end)
+    active_seg_idx = len(segments) - 1
+    active_seg = segments[active_seg_idx]
+    effective_cov_start: Optional[date]
+    prefetch_start: Optional[date]
+    if cov_start is not None:
+        if active_seg.closed:
+            # No active lifecycle segment exists (latest segment is closed and not reopened):
+            # do not scan or prefetch ordinary closed-segment gaps; unresolved open_intents still block below.
+            effective_cov_start = None
+            segments_to_scan = []
+            prefetch_start = None
+        else:
+            # Enforce strict daily coverage only on the active segment starting at max(seg.start_date, coverage_start_date).
+            # Pre-coverage history rows are never modified, never disguised as final, and do not block settlement.
+            effective_cov_start = max(active_seg.start_date, cov_start)
+            segments_to_scan = [
+                (active_seg_idx, active_seg, effective_cov_start)
+            ]
+            prefetch_start = effective_cov_start
+    else:
+        effective_cov_start = active_seg.start_date
+        segments_to_scan = [(idx, seg, seg.start_date) for idx, seg in enumerate(segments)]
+        prefetch_start = min(seg.start_date for seg in segments)
+
+    # Warm up calendar newest-first across the effective scanned span
+    if prefetch_start is not None and effective_end >= prefetch_start:
+        prefetch_calendar_newest_first(calendar, prefetch_start, effective_end)
 
     days_out: list[dict[str, Any]] = []
     counts = {
@@ -376,42 +476,31 @@ def evaluate_account_nav_coverage(
     }
     issues_raw: list[dict[str, Any]] = []
     recoverable_gap_dates: list[str] = []
+    emitted_intent_dates: set[str] = set()
 
-    for seg in segments:
+    for _seg_idx, seg, scan_start in segments_to_scan:
         seg_end = seg.end_date if seg.end_date is not None else effective_end
         if seg_end > effective_end:
             seg_end = effective_end
-        if seg_end < seg.start_date:
+        if seg_end < scan_start:
             continue
 
-        cur = seg.start_date
+        cur = scan_start
         while cur <= seg_end:
             day_str = cur.isoformat()
             group = rows_by_date.get(cur) or []
-            intent = open_intents_by_date.get(day_str)
+            day_intents = open_intents_by_date.get(day_str)
 
-            if intent is not None:
-                status = "pending_recovery_intent"
-                reason_code = str(intent.get("error_code") or "pending_recovery_intent")
-                counts[status] += 1
-                label, suggestion = _suggestion_for_issue(
+            if day_intents:
+                emitted_intent_dates.add(day_str)
+                counts["pending_recovery_intent"] += 1
+                entry_obj = _build_open_intent_entry(
                     account=account,
                     day_str=day_str,
-                    status=status,
-                    reason_code=reason_code,
+                    day_intents=day_intents,
                     auto_recovery_enabled=auto_recovery_enabled,
+                    cov_start=cov_start,
                 )
-                entry_obj = {
-                    "date": day_str,
-                    "status": status,
-                    "status_label": STATUS_LABELS[status],
-                    "reason_code": reason_code,
-                    "reason_label": label,
-                    "action_suggestion": suggestion,
-                    "intent_id": intent.get("intent_id"),
-                    "intent_state": intent.get("state"),
-                    "affected_downstream_dates": [],
-                }
                 days_out.append(entry_obj)
                 issues_raw.append(entry_obj)
                 cur += timedelta(days=1)
@@ -656,8 +745,28 @@ def evaluate_account_nav_coverage(
             recoverable_gap_dates.append(day_str)
             cur += timedelta(days=1)
 
+    # HARD FAIL-CLOSED BOUNDARY: Unresolved open_intents are NEVER hidden or skipped
+    # even when their gap_date precedes coverage_start_date or falls outside scanned segments,
+    # and multiple intents on the same date are ALL preserved in intent_ids/intents without double-counting days.
+    for day_str in sorted(open_intents_by_date):
+        if day_str in emitted_intent_dates:
+            continue
+        emitted_intent_dates.add(day_str)
+        counts["pending_recovery_intent"] += 1
+        entry_obj = _build_open_intent_entry(
+            account=account,
+            day_str=day_str,
+            day_intents=open_intents_by_date[day_str],
+            auto_recovery_enabled=auto_recovery_enabled,
+            cov_start=cov_start,
+        )
+        days_out.append(entry_obj)
+        issues_raw.append(entry_obj)
+
+    days_out.sort(key=lambda item: str(item.get("date") or ""))
+    issues_raw.sort(key=lambda item: str(item.get("date") or ""))
+
     # Populate segment_index, in_active_segment, and affected_downstream_dates within each lifecycle segment
-    active_seg_idx = len(segments) - 1
     all_segment_dates_by_seg = []
     for seg_idx, seg in enumerate(segments):
         s_end = seg.end_date or effective_end
@@ -683,8 +792,10 @@ def evaluate_account_nav_coverage(
                 break
         issue["affected_downstream_dates"] = downstream
         issue["segment_index"] = matched_idx
-        issue["in_active_segment"] = (matched_idx == active_seg_idx and not matched_closed)
-        if issue["in_active_segment"] or matched_idx == active_seg_idx:
+        # Open intents ALWAYS surface in active_segment_issues so settlement & recovery cannot bypass them.
+        force_active_blocker = issue.get("status") == "pending_recovery_intent"
+        issue["in_active_segment"] = force_active_blocker or (matched_idx == active_seg_idx and not matched_closed)
+        if issue["in_active_segment"] or (cov_start is None and matched_idx == active_seg_idx):
             active_segment_issues.append(issue)
         else:
             prior_closed_segment_issues.append(issue)
@@ -703,7 +814,6 @@ def evaluate_account_nav_coverage(
         overall_status = "healthy"
 
     legacy_without_initial = any(seg.start_kind == "legacy_start_anchor" for seg in segments)
-    active_seg = segments[active_seg_idx]
 
     return {
         "account": account,
@@ -716,6 +826,11 @@ def evaluate_account_nav_coverage(
         "auto_recovery_enabled": bool(auto_recovery_enabled),
         "schedule_state": dict(schedule_state) if isinstance(schedule_state, Mapping) else None,
         "legacy_without_initial_anchor": legacy_without_initial,
+        "coverage_start_date": cov_start.isoformat() if cov_start is not None else None,
+        "effective_coverage_start_date": (
+            effective_cov_start.isoformat() if effective_cov_start is not None else None
+        ),
+        "pre_coverage_history_count": pre_coverage_history_count,
         "open_intent_count": len(open_intents),
         "active_segment_start_date": active_seg.start_date.isoformat(),
         "active_segment_closed": bool(active_seg.closed),
@@ -778,6 +893,7 @@ def summarize_nav_coverage_for_overview(coverage: Mapping[str, Any]) -> dict[str
         "calendar_unknown_count": int(counts.get("calendar_unknown", 0)),
         "pending_intent_count": int(counts.get("pending_recovery_intent", 0)),
         "auto_recovery_enabled": bool(coverage.get("auto_recovery_enabled", False)),
+        "coverage_start_date": coverage.get("coverage_start_date"),
         "schedule_warning": schedule_warning,
         "schedule_status": sched_status or "unconfigured",
         "next_run_at_bj": (schedule.get("details") or {}).get("next_run_at_bj") if isinstance(schedule, Mapping) else None,

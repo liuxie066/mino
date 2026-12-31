@@ -272,16 +272,27 @@ class WebRepository:
                         (account,),
                     )
                 if 'nav_account_recovery_policy' in tables:
-                    pol_rows = objects(
-                        oc,
-                        'SELECT account, auto_recovery_enabled, explicit_override, updated_at_utc, updated_by, reason '
-                        'FROM nav_account_recovery_policy WHERE account=?',
-                        (account,),
+                    pol_cols = {
+                        str(r[1])
+                        for r in oc.execute('PRAGMA table_info(nav_account_recovery_policy)').fetchall()
+                    }
+                    has_cov_start = 'coverage_start_date' in pol_cols
+                    pol_sql = (
+                        'SELECT account, auto_recovery_enabled, explicit_override, '
+                        'coverage_start_date, updated_at_utc, updated_by, reason '
+                        'FROM nav_account_recovery_policy WHERE account=?'
+                        if has_cov_start
+                        else 'SELECT account, auto_recovery_enabled, explicit_override, '
+                        'updated_at_utc, updated_by, reason '
+                        'FROM nav_account_recovery_policy WHERE account=?'
                     )
+                    pol_rows = objects(oc, pol_sql, (account,))
                     if pol_rows:
                         pol = dict(pol_rows[0])
                         pol['auto_recovery_enabled'] = bool(pol.get('auto_recovery_enabled'))
                         pol['explicit_override'] = bool(pol.get('explicit_override'))
+                        if not has_cov_start:
+                            pol['coverage_start_date'] = None
                         result['recovery_policy'] = pol
                 if 'nav_schedule_state' in tables:
                     sched_rows = objects(
@@ -317,6 +328,7 @@ class WebRepository:
         import hashlib
         from src.domain.nav.coverage import (
             evaluate_account_nav_coverage,
+            parse_optional_coverage_start_date,
             summarize_nav_coverage_for_overview,
         )
         from src.domain.nav.exchange_calendar import (
@@ -409,6 +421,12 @@ class WebRepository:
             auto_enabled = bool(policy_row.get('auto_recovery_enabled', False))
         else:
             auto_enabled = account in set(getattr(self.settings, 'nav_auto_recovery_accounts', ()) or ())
+        raw_cov_start = policy_row.get('coverage_start_date') if isinstance(policy_row, dict) else None
+        try:
+            cov_start_date = parse_optional_coverage_start_date(raw_cov_start)
+        except ValueError:
+            raise ReadError('NAV_COVERAGE_POLICY_INVALID', 500) from None
+        cov_start_str = cov_start_date.isoformat() if cov_start_date is not None else None
 
         account_status = str(acct_meta.get('status') or 'active')
         nav_enabled = bool(acct_meta.get('nav_enabled', True))
@@ -438,6 +456,8 @@ class WebRepository:
             and int(cached.get('open_intent_count') or 0) == len(op_state['open_intents'])
             and isinstance(cached_payload, dict)
             and cached_payload.get('initialization_state') == expected_init_state
+            and 'coverage_start_date' in cached_payload
+            and cached_payload.get('coverage_start_date') == cov_start_str
             and int((cached_counts or {}).get('not_due', 0)) <= 1
         ):
             payload = dict(cached_payload)
@@ -460,6 +480,7 @@ class WebRepository:
                 open_intents=op_state['open_intents'],
                 auto_recovery_enabled=auto_enabled,
                 schedule_state=live_schedule_state,
+                coverage_start_date=cov_start_date,
             )
         return payload, summarize_nav_coverage_for_overview(payload)
 

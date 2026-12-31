@@ -1,14 +1,30 @@
 """OperationStateStore mixin for NAV run ledger, recovery intents, policies, and coverage cache."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, Mapping, Optional
 
 
-NAV_COVERAGE_SCHEMA_VERSION = "1"
+NAV_COVERAGE_SCHEMA_VERSION = "2"
+
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def validate_strict_iso_date(value: Any, *, field_name: str = "coverage_start_date") -> str:
+    """Strictly validate a YYYY-MM-DD calendar date string with zero trailing junk."""
+    if not isinstance(value, str) or not _STRICT_ISO_DATE_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a strict YYYY-MM-DD string, got {value!r}")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} is not a valid calendar date: {value!r}") from exc
+    if parsed.isoformat() != value:
+        raise ValueError(f"{field_name} is not a canonical YYYY-MM-DD date: {value!r}")
+    return value
 
 NAV_COVERAGE_TABLES = (
     "nav_run_ledger",
@@ -70,7 +86,8 @@ def initialize_nav_coverage_schema(conn: sqlite3.Connection) -> None:
             explicit_override       INTEGER NOT NULL DEFAULT 0 CHECK(explicit_override IN (0, 1)),
             updated_at_utc          TEXT NOT NULL,
             updated_by              TEXT NOT NULL,
-            reason                  TEXT
+            reason                  TEXT,
+            coverage_start_date     TEXT
         );
 
         CREATE TABLE IF NOT EXISTS nav_schedule_state (
@@ -98,6 +115,14 @@ def initialize_nav_coverage_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    policy_columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(nav_account_recovery_policy)").fetchall()
+    }
+    if "coverage_start_date" not in policy_columns:
+        conn.execute(
+            "ALTER TABLE nav_account_recovery_policy ADD COLUMN coverage_start_date TEXT"
+        )
     conn.execute(
         """
         INSERT INTO operation_meta(key, value) VALUES (?, ?)
@@ -122,6 +147,49 @@ def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
+
+
+def _read_recovery_policy_row(
+    conn: sqlite3.Connection,
+    account: str,
+) -> Optional[dict[str, Any]]:
+    """Read nav_account_recovery_policy safely across v0 (table absent), v1 (no coverage_start_date), and v2 DBs."""
+    if not _table_exists(conn, "nav_account_recovery_policy"):
+        return None
+    policy_cols = {
+        str(r[1])
+        for r in conn.execute(
+            "PRAGMA table_info(nav_account_recovery_policy)"
+        ).fetchall()
+    }
+    has_cov_start = "coverage_start_date" in policy_cols
+    select_sql = (
+        """
+        SELECT account, auto_recovery_enabled, explicit_override,
+               updated_at_utc, updated_by, reason, coverage_start_date
+        FROM nav_account_recovery_policy
+        WHERE account = ?
+        """
+        if has_cov_start
+        else """
+        SELECT account, auto_recovery_enabled, explicit_override,
+               updated_at_utc, updated_by, reason
+        FROM nav_account_recovery_policy
+        WHERE account = ?
+        """
+    )
+    row = conn.execute(select_sql, (str(account),)).fetchone()
+    if row is None:
+        return None
+    return {
+        "account": str(row["account"]),
+        "auto_recovery_enabled": bool(row["auto_recovery_enabled"]),
+        "explicit_override": bool(row["explicit_override"]),
+        "coverage_start_date": row["coverage_start_date"] if has_cov_start else None,
+        "updated_at_utc": row["updated_at_utc"],
+        "updated_by": row["updated_by"],
+        "reason": row["reason"],
+    }
 
 
 def read_nav_coverage_state_readonly(
@@ -182,25 +250,7 @@ def read_nav_coverage_state_readonly(
                 intents.append(item)
             result["open_intents"] = intents
 
-        if _table_exists(conn, "nav_account_recovery_policy"):
-            row = conn.execute(
-                """
-                SELECT account, auto_recovery_enabled, explicit_override,
-                       updated_at_utc, updated_by, reason
-                FROM nav_account_recovery_policy
-                WHERE account = ?
-                """,
-                (account,),
-            ).fetchone()
-            if row is not None:
-                result["recovery_policy"] = {
-                    "account": str(row["account"]),
-                    "auto_recovery_enabled": bool(row["auto_recovery_enabled"]),
-                    "explicit_override": bool(row["explicit_override"]),
-                    "updated_at_utc": row["updated_at_utc"],
-                    "updated_by": row["updated_by"],
-                    "reason": row["reason"],
-                }
+        result["recovery_policy"] = _read_recovery_policy_row(conn, account)
 
         if _table_exists(conn, "nav_schedule_state"):
             row = conn.execute(
@@ -482,25 +532,7 @@ class NavCoverageMixin:
 
     def get_account_recovery_policy(self, account: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT account, auto_recovery_enabled, explicit_override,
-                       updated_at_utc, updated_by, reason
-                FROM nav_account_recovery_policy
-                WHERE account = ?
-                """,
-                (str(account),),
-            ).fetchone()
-            if row is None:
-                return None
-            return {
-                "account": str(row["account"]),
-                "auto_recovery_enabled": bool(row["auto_recovery_enabled"]),
-                "explicit_override": bool(row["explicit_override"]),
-                "updated_at_utc": row["updated_at_utc"],
-                "updated_by": row["updated_by"],
-                "reason": row["reason"],
-            }
+            return _read_recovery_policy_row(conn, str(account))
 
     def set_account_recovery_policy(
         self,
@@ -527,13 +559,80 @@ class NavCoverageMixin:
                 """,
                 (str(account), 1 if enabled else 0, ts, str(actor), reason),
             )
+            row = conn.execute(
+                """
+                SELECT coverage_start_date
+                FROM nav_account_recovery_policy
+                WHERE account = ?
+                """,
+                (str(account),),
+            ).fetchone()
         return {
             "account": str(account),
             "auto_recovery_enabled": bool(enabled),
             "explicit_override": True,
+            "coverage_start_date": row["coverage_start_date"] if row is not None else None,
             "updated_at_utc": ts,
             "updated_by": str(actor),
             "reason": reason,
+        }
+
+    def get_account_coverage_start_date(self, account: str) -> Optional[str]:
+        policy = self.get_account_recovery_policy(account)
+        if policy is None:
+            return None
+        return policy.get("coverage_start_date")
+
+    def set_account_coverage_start_date(
+        self,
+        account: str,
+        coverage_start_date: Optional[str],
+        *,
+        actor: str = "mino_cli",
+        reason: Optional[str] = None,
+    ) -> dict[str, Any]:
+        normalized_date: Optional[str] = None
+        if coverage_start_date is not None:
+            normalized_date = validate_strict_iso_date(
+                coverage_start_date, field_name="coverage_start_date"
+            )
+        ts = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO nav_account_recovery_policy (
+                    account, auto_recovery_enabled, explicit_override,
+                    updated_at_utc, updated_by, reason, coverage_start_date
+                ) VALUES (?, 0, 0, ?, ?, ?, ?)
+                ON CONFLICT(account) DO UPDATE SET
+                    coverage_start_date = excluded.coverage_start_date,
+                    updated_at_utc = excluded.updated_at_utc,
+                    updated_by = excluded.updated_by,
+                    reason = excluded.reason
+                """,
+                (str(account), ts, str(actor), reason, normalized_date),
+            )
+            conn.execute(
+                "DELETE FROM nav_coverage_snapshots WHERE account = ?",
+                (str(account),),
+            )
+            row = conn.execute(
+                """
+                SELECT account, auto_recovery_enabled, explicit_override,
+                       updated_at_utc, updated_by, reason, coverage_start_date
+                FROM nav_account_recovery_policy
+                WHERE account = ?
+                """,
+                (str(account),),
+            ).fetchone()
+        return {
+            "account": str(row["account"]),
+            "auto_recovery_enabled": bool(row["auto_recovery_enabled"]),
+            "explicit_override": bool(row["explicit_override"]),
+            "coverage_start_date": row["coverage_start_date"],
+            "updated_at_utc": row["updated_at_utc"],
+            "updated_by": row["updated_by"],
+            "reason": row["reason"],
         }
 
     def is_account_auto_recovery_enabled(

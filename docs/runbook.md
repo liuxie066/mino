@@ -533,11 +533,30 @@ unless the user previously disabled it (`user_disabled=true`). To manage explici
 ./mino admin schedule disable --json
 ```
 
-### Manage per-account auto-recovery authorization (default off)
+### Manage per-account auto-recovery authorization & coverage start date
 
 ```bash
 ./mino admin nav-recovery enable --account demo --json
 ./mino admin nav-recovery disable --account demo --json
+
+# Preview and set an explicit daily NAV coverage start date for legacy accounts
+# (dry-run by default; requires --apply --confirm to persist; --clear restores full history)
+./mino admin nav-recovery set-coverage-start --account demo --date 2026-12-29 --json
+./mino admin nav-recovery set-coverage-start --account demo --date 2026-12-29 --apply --confirm --json
+./mino admin nav-recovery set-coverage-start --account demo --clear --apply --confirm --json
+```
+
+Setting `coverage_start_date` restricts daily coverage auditing and prior-gap
+blocking on the active lifecycle segment to dates `>= max(active_segment.start_date, coverage_start_date)`
+without mutating or disguising pre-coverage historical records, immediately
+invalidates cached coverage snapshots, and never hides unresolved
+`pending_recovery_intent` items (even if earlier than `coverage_start_date`).
+Once prior gaps are cleared, an archived morning `valuation_ref` can be replayed
+safely even intraday (>09:00 BJ) via:
+
+```bash
+./mino admin job nav-close --account demo --nav-date 2026-12-30 --valuation-ref <REF> --json
+./mino admin job nav-close --account demo --nav-date 2026-12-30 --valuation-ref <REF> --write --confirm --json
 ```
 
 ### Submit historical holdings evidence & recover missing NAV days

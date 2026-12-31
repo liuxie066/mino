@@ -154,7 +154,12 @@ To handle multi-day downtime or unrun schedules safely without Feishu dependenci
    classifies each active lifecycle date into `final`, `lifecycle_anchor`,
    `not_due`, `closed_market`, `missed`, `failed`, `non_final`,
    `calendar_unknown`, and `pending_recovery_intent`, preserving account-level
-   isolation.
+   isolation. Legacy accounts with pre-daily historical rows may configure an
+   explicit per-account `coverage_start_date` in `nav_account_recovery_policy`
+   (`mino admin nav-recovery set-coverage-start --account <acct> --date YYYY-MM-DD --apply --confirm`)
+   so daily enforcement starts at `max(active_segment.start_date, coverage_start_date)`
+   while honestly reporting `pre_coverage_history_count` and never hiding unresolved
+   `pending_recovery_intent` items.
 2. **Prior-gap blocking with same-day evidence archival**: Before settling a new
    day for an account, if an earlier unclosed gap exists, the job first captures
    and persists the current day's valuation evidence artifact (`ValuationEvidenceStore`),

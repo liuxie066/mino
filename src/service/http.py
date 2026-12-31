@@ -1023,6 +1023,38 @@ def create_app(
             confirm=confirm,
         )
 
+    @app.get("/api/v1/nav/recovery-policy", tags=["nav"], include_in_schema=False)
+    def nav_recovery_policy_query(
+        request: Request,
+        account: str = Query(...),
+    ):
+        acct = str(account or "").strip()
+        if not acct:
+            raise HTTPException(status_code=400, detail="account is required")
+        return _service(request).get_account_recovery_policy(account=acct)
+
+    @app.post("/api/v1/nav/coverage-start", tags=["nav"], include_in_schema=False)
+    def nav_coverage_start_update(request: Request, payload: dict[str, Any] = Body(...)):
+        account = str(payload.get("account") or "").strip()
+        if not account:
+            raise HTTPException(status_code=400, detail="account is required")
+        dry_run = _parse_strict_json_bool(payload, "dry_run", default=True)
+        confirm = _parse_strict_json_bool(payload, "confirm", default=False)
+        clear = _parse_strict_json_bool(payload, "clear", default=False)
+        raw_date = payload.get("coverage_start_date")
+        raw_reason = payload.get("reason")
+        if raw_reason is not None and not isinstance(raw_reason, str):
+            raise HTTPException(status_code=422, detail="reason must be a string or null")
+        return _service(request).set_account_coverage_start_date(
+            account=account,
+            coverage_start_date=raw_date,
+            clear=clear,
+            dry_run=dry_run,
+            confirm=confirm,
+            actor="mino_http",
+            reason=raw_reason,
+        )
+
     @app.post("/api/v1/nav/recover", tags=["nav"], include_in_schema=False)
     def nav_recover_query(request: Request, payload: dict[str, Any] = Body(...)):
         account = str(payload.get("account") or "").strip()

@@ -822,10 +822,77 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         ("nav-record", "Calculate and record manual NAV (dry-run by default).", True, True),
         ("nav-duplicates", "Audit duplicate nav_history account/date rows.", False, False),
         ("nav-evidence", "Prepare immutable historical NAV valuation evidence.", True, True),
+        ("nav-holdings-evidence", "Submit, list, or inspect local historical holdings evidence.", True, True),
+        ("nav-coverage", "Read-only per-account daily NAV coverage audit.", False, False),
+        ("nav-recover", "Preview or execute chronological historical NAV gap recovery.", True, True),
         ("quality-refresh", "Rebuild and atomically publish local quality artifact (legacy compat).", True, False),
         ("report", "Preview report data (read-only).", False, False),
     ):
         _reg(f"job {job_act}", desc, mutating=mut, confirm=conf)
+
+    _reg(
+        "nav-recovery status",
+        "Inspect per-account historical auto-recovery authorization and coverage start date (read-only).",
+        mutating=False,
+        confirm=False,
+        params=(
+            ParameterSpec("account", ("--account",), "string", required=True, description="Account ID."),
+        ),
+        examples=("mino admin nav-recovery status --account demo --json",),
+    )
+    _reg(
+        "nav-recovery enable",
+        "Enable per-account historical auto-recovery authorization.",
+        mutating=True,
+        confirm=False,
+        params=(
+            ParameterSpec("account", ("--account",), "string", required=True, description="Account ID."),
+            ParameterSpec("reason", ("--reason",), "string", description="Optional audit reason."),
+        ),
+        examples=("mino admin nav-recovery enable --account demo --json",),
+    )
+    _reg(
+        "nav-recovery disable",
+        "Disable per-account historical auto-recovery authorization.",
+        mutating=True,
+        confirm=False,
+        params=(
+            ParameterSpec("account", ("--account",), "string", required=True, description="Account ID."),
+            ParameterSpec("reason", ("--reason",), "string", description="Optional audit reason."),
+        ),
+        examples=("mino admin nav-recovery disable --account demo --json",),
+    )
+    _reg(
+        "nav-recovery set-coverage-start",
+        "Preview or set/clear an account's explicit NAV daily coverage start date (dry-run by default; requires --apply --confirm to persist).",
+        mutating=True,
+        confirm=True,
+        params=(
+            ParameterSpec("account", ("--account",), "string", required=True, description="Account ID."),
+            ParameterSpec("date", ("--date",), "date", description="Coverage start date (YYYY-MM-DD, not later than Beijing today).", mutually_exclusive_group="coverage_start_target"),
+            ParameterSpec("clear", ("--clear",), "boolean", default=False, description="Clear coverage_start_date to restore full-history auditing.", mutually_exclusive_group="coverage_start_target"),
+            ParameterSpec("reason", ("--reason",), "string", description="Optional audit reason."),
+            ParameterSpec("apply", ("--apply",), "boolean", default=False, description="Persist the change (requires --confirm)."),
+            ParameterSpec("confirm", ("--confirm",), "boolean", default=False, description="Explicit confirmation required with --apply."),
+        ),
+        examples=(
+            "mino admin nav-recovery set-coverage-start --account demo --date 2026-12-29 --json",
+            "mino admin nav-recovery set-coverage-start --account demo --date 2026-12-29 --apply --confirm --json",
+            "mino admin nav-recovery set-coverage-start --account demo --clear --apply --confirm --json",
+        ),
+    )
+    for sched_act, sched_desc, sched_mut in (
+        ("status", "Inspect single-task daily NAV OS schedule status (read-only).", False),
+        ("enable", "Enable single-task daily NAV OS schedule.", True),
+        ("disable", "Disable single-task daily NAV OS schedule.", True),
+    ):
+        _reg(
+            f"schedule {sched_act}",
+            sched_desc,
+            mutating=sched_mut,
+            confirm=False,
+            examples=(f"mino admin schedule {sched_act} --json",),
+        )
 
     for aud_act, desc in (
         ("holdings", "Holdings workflow audit, reconcile, changes, cases, resolve, recover, and events."),
@@ -1271,7 +1338,7 @@ def register_admin_resource(
     p_jrec.add_argument("--now-utc", default=None)
     p_jrec.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_nav_recover, command_label="mino admin job nav-recover"), needs_service=False)
 
-    p_nrpol = admin_sub.add_parser("nav-recovery", parents=[shared_parent], help="Manage per-account historical auto-recovery authorization.")
+    p_nrpol = admin_sub.add_parser("nav-recovery", parents=[shared_parent], help="Manage per-account historical auto-recovery authorization and coverage start date.")
     nrpol_sub = p_nrpol.add_subparsers(dest="recovery_policy_cmd", metavar="<policy-action>")
     for act in ("status", "enable", "disable"):
         p_act = nrpol_sub.add_parser(act, parents=[shared_parent], help=f"{act} historical auto-recovery for an account.")
@@ -1279,6 +1346,22 @@ def register_admin_resource(
         if act in {"enable", "disable"}:
             p_act.add_argument("--reason", default=None)
         p_act.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_nav_recovery_policy, command_label=f"mino admin nav-recovery {act}"), needs_service=False)
+    p_nrcov = nrpol_sub.add_parser(
+        "set-coverage-start",
+        parents=[shared_parent],
+        help="Preview or set/clear an account's explicit NAV daily coverage start date (dry-run by default; requires --apply --confirm).",
+    )
+    p_nrcov.add_argument("--account", required=True)
+    cov_target = p_nrcov.add_mutually_exclusive_group(required=True)
+    cov_target.add_argument("--date", default=None, help="Coverage start date (YYYY-MM-DD, not later than Beijing today).")
+    cov_target.add_argument("--clear", action="store_true", default=False, help="Clear coverage_start_date to restore full-history coverage auditing.")
+    p_nrcov.add_argument("--reason", default=None, help="Optional audit reason.")
+    p_nrcov.add_argument("--apply", action="store_true", default=False, help="Persist coverage_start_date change (requires --confirm).")
+    p_nrcov.add_argument("--confirm", action="store_true", default=False, help="Explicit confirmation required with --apply.")
+    p_nrcov.set_defaults(
+        handler=_wrap_admin_op(admin_ops.cmd_nav_recovery_policy, command_label="mino admin nav-recovery set-coverage-start"),
+        needs_service=False,
+    )
 
     p_sched = admin_sub.add_parser("schedule", parents=[shared_parent], help="Inspect or manage single-task daily NAV OS schedule.")
     sched_sub = p_sched.add_subparsers(dest="schedule_cmd", metavar="<schedule-action>")

@@ -8,6 +8,7 @@ from src.app.account_service import AccountService, normalize_accounts
 from src.app.business_calendar_service import (
     BusinessCalendarService,
     fork_operation_calendar,
+    resolve_coverage_calendar,
 )
 from src.app.nav_account_scope import nav_accounts, resolve_nav_accounts
 from src.app.nav_finality import NavWriteContext, evaluate_nav_finality
@@ -132,6 +133,7 @@ class DailyNavJobService:
             calendar=calendar if calendar is not None else self.calendar,
             option_close_now_utc=self.option_close_now_utc,
             option_close_fetcher=self.option_close_fetcher,
+            now_utc_factory=self.now_utc_factory,
         )
 
     def _resolve_accounts(
@@ -1148,20 +1150,21 @@ class DailyNavJobService:
 
                         from src.app.nav_coverage_audit_service import NavCoverageAuditService
 
+                        cov_calendar = resolve_coverage_calendar(job_calendar, storage=self.storage)
                         cov_auditor = (
                             gap_recovery_service.coverage_service
                             if gap_recovery_service is not None
                             else NavCoverageAuditService(
                                 storage=self.storage,
                                 operation_state_store=operation_state_store,
-                                calendar=job_calendar,
+                                calendar=cov_calendar,
                             )
                         )
                         cov_before = cov_auditor.audit_account_readonly(
                             target_account,
                             run_date=p2_run_date,
                             now_utc=p2_now,
-                            calendar=job_calendar,
+                            calendar=cov_calendar,
                         )
                         active_before = list(cov_before.get("active_segment_issues") if "active_segment_issues" in cov_before else (cov_before.get("issues") or ()))
                         prior_issues = [
@@ -1170,11 +1173,12 @@ class DailyNavJobService:
                         ]
                         has_open_intent = any(
                             iss.get("status") == "pending_recovery_intent"
-                            for iss in prior_issues
+                            for iss in active_before
                         ) or bool(
                             operation_state_store is not None
                             and operation_state_store.list_open_nav_recovery_intents(target_account)
                         )
+                        prior_block_reason_code = "blocked_by_prior_gap"
                         if prior_issues or has_open_intent:
                             if gap_recovery_service is not None:
                                 prior_missed = _contiguous_prior_recoverable(prior_issues)
@@ -1184,7 +1188,7 @@ class DailyNavJobService:
                                         run_id=f"{resolved_run_id}:{target_account}:recovery",
                                         run_date=p2_run_date,
                                         now_utc=p2_now,
-                                        calendar=job_calendar,
+                                        calendar=cov_calendar,
                                         dry_run=dry_run,
                                         confirm=confirm,
                                         automatic=True,
@@ -1195,34 +1199,54 @@ class DailyNavJobService:
                                     target_account,
                                     run_date=p2_run_date,
                                     now_utc=p2_now,
-                                    calendar=job_calendar,
+                                    calendar=cov_calendar,
                                 )
                                 active_after = list(cov_after.get("active_segment_issues") if "active_segment_issues" in cov_after else (cov_after.get("issues") or ()))
-                                remaining_prior = [
+                                remaining_blocking = [
                                     iss for iss in active_after
-                                    if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                                    if iss.get("status") == "pending_recovery_intent"
+                                    or str(iss.get("date") or "") < resolved_nav_date.isoformat()
                                 ]
                             else:
-                                remaining_prior = prior_issues
-                            if remaining_prior:
-                                prior_block_date = str(remaining_prior[0]["date"])
+                                remaining_blocking = [
+                                    iss for iss in active_before
+                                    if iss.get("status") == "pending_recovery_intent"
+                                    or str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                                ]
+                            remaining_open_intents = (
+                                operation_state_store.list_open_nav_recovery_intents(target_account)
+                                if operation_state_store is not None
+                                else []
+                            )
+                            if remaining_blocking:
+                                prior_block_date = str(remaining_blocking[0]["date"])
+                                if remaining_blocking[0].get("status") == "pending_recovery_intent":
+                                    prior_block_reason_code = "pending_recovery_intent"
+                            elif remaining_open_intents:
+                                prior_block_date = str(
+                                    remaining_open_intents[0].get("gap_date")
+                                    or resolved_nav_date.isoformat()
+                                )
+                                prior_block_reason_code = "pending_recovery_intent"
                             elif has_open_intent and gap_recovery_service is None:
                                 prior_block_date = resolved_nav_date.isoformat()
+                                prior_block_reason_code = "pending_recovery_intent"
 
                         if prior_block_date is not None:
                             archived_ref = (cap or {}).get("valuation_ref") if (cap and cap.get("success")) else None
                             items_by_account[target_account] = {
                                 "success": False,
                                 "status": "blocked_by_prior_gap",
+                                "reason_code": prior_block_reason_code,
                                 "account": target_account,
                                 "date": resolved_nav_date.isoformat(),
                                 "upstream_gap_date": prior_block_date,
                                 "valuation_ref": archived_ref,
                                 **({"capture_status": cap.get("status"), "capture_error": cap.get("error")} if (cap and not cap.get("success")) else {}),
                                 "error": (
-                                    f"存在未解决的前序缺口 {prior_block_date}，当日正式结算已阻断（已保留采集证据）"
+                                    f"存在未解决的前序缺口或未结恢复意图 {prior_block_date}，当日正式结算已阻断（已保留采集证据）"
                                     if archived_ref
-                                    else f"存在未解决的前序缺口 {prior_block_date}，当日正式结算已阻断"
+                                    else f"存在未解决的前序缺口或未结恢复意图 {prior_block_date}，当日正式结算已阻断"
                                 ),
                                 "recovery": recovery_result,
                             }
@@ -1233,8 +1257,8 @@ class DailyNavJobService:
                                     nav_date=resolved_nav_date.isoformat(),
                                     trigger_source="scheduled_morning",
                                     status="blocked_by_prior_gap",
-                                    error_code="blocked_by_prior_gap",
-                                    error_message=f"blocked by prior gap {prior_block_date}",
+                                    error_code=prior_block_reason_code,
+                                    error_message=f"blocked by {prior_block_reason_code} {prior_block_date}",
                                     valuation_ref=archived_ref,
                                     upstream_gap_date=prior_block_date,
                                 )
@@ -1360,6 +1384,7 @@ class DailyNavJobService:
                 )
                 futu_profiles = dict(_cfg.get("futu.profiles") or {})
 
+                cov_calendar = resolve_coverage_calendar(job_calendar, storage=self.storage)
                 cov_svc = None
                 if gap_recovery_service is not None:
                     cov_svc = gap_recovery_service.coverage_service
@@ -1367,7 +1392,7 @@ class DailyNavJobService:
                     cov_svc = NavCoverageAuditService(
                         storage=self.storage,
                         operation_state_store=operation_state_store,
-                        calendar=job_calendar,
+                        calendar=cov_calendar,
                     )
 
                 for target_account in ready_accounts:
@@ -1393,14 +1418,14 @@ class DailyNavJobService:
                         if accounts_repo is not None and callable(getattr(accounts_repo, "get_account", None)):
                             acct_meta = accounts_repo.get_account(target_account)
 
-                        # 1. Active-segment prior-gap check (applies even when overwrite_existing=True; fail-closed on read error!)
+                        # 1. Active-segment prior-gap & open-intent check (applies even when overwrite_existing=True; fail-closed on read error!)
                         if cov_svc is not None:
                             try:
                                 cov_now = cov_svc.audit_account_readonly(
                                     target_account,
                                     run_date=eff_run_date,
                                     now_utc=eff_now,
-                                    calendar=job_calendar,
+                                    calendar=cov_calendar,
                                 )
                             except Exception as cov_exc:
                                 items_by_account[target_account] = {
@@ -1417,20 +1442,38 @@ class DailyNavJobService:
                                 if "active_segment_issues" in cov_now
                                 else (cov_now.get("issues") or ())
                             )
-                            prior_issues = [
+                            blocking_issues = [
                                 iss for iss in active_issues
-                                if str(iss.get("date") or "") < resolved_nav_date.isoformat()
+                                if iss.get("status") == "pending_recovery_intent"
+                                or str(iss.get("date") or "") < resolved_nav_date.isoformat()
                             ]
-                            if prior_issues:
-                                upstream_gap = str(prior_issues[0]["date"])
+                            direct_open_intents = (
+                                operation_state_store.list_open_nav_recovery_intents(target_account)
+                                if operation_state_store is not None
+                                else []
+                            )
+                            if blocking_issues or direct_open_intents:
+                                if blocking_issues:
+                                    upstream_gap = str(blocking_issues[0]["date"])
+                                    block_reason = (
+                                        "pending_recovery_intent"
+                                        if blocking_issues[0].get("status") == "pending_recovery_intent"
+                                        else "blocked_by_prior_gap"
+                                    )
+                                else:
+                                    upstream_gap = str(
+                                        direct_open_intents[0].get("gap_date")
+                                        or resolved_nav_date.isoformat()
+                                    )
+                                    block_reason = "pending_recovery_intent"
                                 items_by_account[target_account] = {
                                     "success": False,
                                     "status": "blocked_by_prior_gap",
-                                    "reason_code": "blocked_by_prior_gap",
+                                    "reason_code": block_reason,
                                     "account": target_account,
                                     "date": resolved_nav_date.isoformat(),
                                     "upstream_gap_date": upstream_gap,
-                                    "error": f"存在未解决的前序缺口 {upstream_gap}，禁止跨过缺口直接结算 {resolved_nav_date.isoformat()}",
+                                    "error": f"存在未解决的前序缺口或未结恢复意图 {upstream_gap}，禁止跨过缺口直接结算 {resolved_nav_date.isoformat()}",
                                 }
                                 continue
 
@@ -1539,13 +1582,14 @@ class DailyNavJobService:
                 else (_ensure_utc(now_utc) if now_utc is not None else datetime.now(_tz.utc))
             )
             audit_run_date = _coerce_date(run_date) if run_date is not None else audit_now.astimezone(_bj_tz).date()
+            audit_calendar = resolve_coverage_calendar(job_calendar, storage=self.storage)
             audit_svc = (
                 gap_recovery_service.coverage_service
                 if gap_recovery_service is not None
                 else NavCoverageAuditService(
                     storage=self.storage,
                     operation_state_store=operation_state_store,
-                    calendar=job_calendar,
+                    calendar=audit_calendar,
                 )
             )
             for target_account in target_accounts:
@@ -1557,7 +1601,7 @@ class DailyNavJobService:
                         target_account,
                         run_date=audit_run_date,
                         now_utc=audit_now,
-                        calendar=job_calendar,
+                        calendar=audit_calendar,
                     )
                     active_skip = list(
                         cov_skip.get("active_segment_issues")
