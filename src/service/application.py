@@ -1665,7 +1665,7 @@ class PortfolioService:
                     continue
                 status = str(item.get("status") or ("written" if item.get("success") else "failed"))
                 err_code = None
-                if status not in {"written", "skipped_existing_nav", "skipped_account_disabled", "dry_run"}:
+                if status not in {"written", "recorded", "skipped_existing_nav", "skipped_account_disabled", "dry_run"}:
                     err_code = str(
                         item.get("reason_code")
                         or (item.get("failure") or {}).get("first_error_category")
@@ -1981,15 +1981,76 @@ class PortfolioService:
                 "error": str(exc),
             }
 
+    def _account_exists_for_policy(self, account: str) -> bool:
+        acct = str(account or "").strip()
+        if not acct:
+            return False
+        accounts_repo = getattr(self.storage, "accounts", None)
+        if getattr(self.storage, "backend_name", None) == "sqlite" and accounts_repo is not None:
+            getter = getattr(accounts_repo, "get_account", None)
+            if callable(getter):
+                return getter(acct) is not None
+        from src import config as _cfg
+        from src.app.nav_account_scope import nav_accounts
+
+        known = set(nav_accounts())
+        raw_accts = _cfg.get("accounts")
+        if isinstance(raw_accts, Mapping):
+            known.update(str(k).strip() for k in raw_accts if str(k).strip())
+        raw_futu = _cfg.get("futu.profiles")
+        if isinstance(raw_futu, Mapping):
+            known.update(str(k).strip() for k in raw_futu if str(k).strip())
+        if acct in known:
+            return True
+        get_nav = getattr(self.storage, "get_nav_history", None)
+        if callable(get_nav):
+            try:
+                if get_nav(acct, days=1):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _today_bj_for_policy(self) -> date:
+        if callable(self._run_date_factory):
+            return self._run_date_factory()
+        if callable(self._now_utc_factory):
+            from zoneinfo import ZoneInfo
+
+            now_val = self._now_utc_factory()
+            if isinstance(now_val, datetime):
+                if now_val.tzinfo is None:
+                    return now_val.date()
+                return now_val.astimezone(ZoneInfo("Asia/Shanghai")).date()
+        from src.time_utils import bj_today
+
+        return bj_today()
+
     def get_account_recovery_policy(self, *, account: str) -> Dict[str, Any]:
-        store = self._ensure_operation_state_store()
-        row = store.get_account_recovery_policy(account)
-        enabled = store.is_account_auto_recovery_enabled(account)
+        from src import config as _cfg
+        from src.app.nav_coverage_audit_service import _resolve_operation_state_path
+        from src.app.operation_state._nav_coverage_mixin import read_nav_coverage_state_readonly
+
+        op_db_path = _resolve_operation_state_path(self._operation_state_store)
+        ro_state = read_nav_coverage_state_readonly(op_db_path, account)
+        row = ro_state.get("recovery_policy")
+        if row is not None and row.get("explicit_override"):
+            enabled = bool(row.get("auto_recovery_enabled", False))
+        else:
+            raw = _cfg.get("nav.auto_recovery.accounts") or {}
+            enabled = False
+            if isinstance(raw, Mapping):
+                entry = raw.get(account)
+                if isinstance(entry, Mapping):
+                    enabled = entry.get("enabled") is True
+                elif isinstance(entry, bool):
+                    enabled = entry is True
         return {
             "success": True,
             "account": account,
             "auto_recovery_enabled": enabled,
             "explicit_override": bool((row or {}).get("explicit_override", False)),
+            "coverage_start_date": (row or {}).get("coverage_start_date"),
             "policy": row,
         }
 
@@ -2009,6 +2070,155 @@ class PortfolioService:
             reason=reason,
         )
         return {"success": True, **policy}
+
+    def set_account_coverage_start_date(
+        self,
+        *,
+        account: str,
+        coverage_start_date: Optional[str] = None,
+        clear: bool = False,
+        dry_run: bool = True,
+        confirm: bool = False,
+        actor: str = "mino_cli",
+        reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from src.app.operation_state._nav_coverage_mixin import validate_strict_iso_date
+
+        acct = str(account or "").strip()
+        if not acct:
+            return {
+                "success": False,
+                "status": "invalid_arguments",
+                "error_code": "INVALID_ARGUMENTS",
+                "error": "account is required",
+            }
+        if not self._account_exists_for_policy(acct):
+            return {
+                "success": False,
+                "status": "account_not_found",
+                "error_code": "ACCOUNT_NOT_FOUND",
+                "account": acct,
+                "error": f"account {acct!r} does not exist or is not configured",
+            }
+        if clear and coverage_start_date is not None:
+            return {
+                "success": False,
+                "status": "invalid_arguments",
+                "error_code": "INVALID_ARGUMENTS",
+                "account": acct,
+                "error": "cannot specify both coverage_start_date and clear=True",
+            }
+        if not clear and coverage_start_date is None:
+            return {
+                "success": False,
+                "status": "invalid_arguments",
+                "error_code": "INVALID_ARGUMENTS",
+                "account": acct,
+                "error": "must specify either coverage_start_date (YYYY-MM-DD) or clear=True",
+            }
+
+        target_date_str: Optional[str] = None
+        if not clear:
+            try:
+                target_date_str = validate_strict_iso_date(
+                    coverage_start_date, field_name="coverage_start_date"
+                )
+            except ValueError as exc:
+                return {
+                    "success": False,
+                    "status": "invalid_coverage_start_date",
+                    "error_code": "INVALID_COVERAGE_START_DATE",
+                    "account": acct,
+                    "error": str(exc),
+                }
+            today_bj = self._today_bj_for_policy()
+            if date.fromisoformat(target_date_str) > today_bj:
+                return {
+                    "success": False,
+                    "status": "invalid_coverage_start_date",
+                    "error_code": "INVALID_COVERAGE_START_DATE",
+                    "account": acct,
+                    "coverage_start_date": target_date_str,
+                    "today_bj": today_bj.isoformat(),
+                    "error": (
+                        f"coverage_start_date {target_date_str} cannot be later than "
+                        f"Beijing today ({today_bj.isoformat()})"
+                    ),
+                }
+
+        from src.app.operation_state._nav_coverage_mixin import read_nav_coverage_state_readonly
+        from src.app.nav_coverage_audit_service import _resolve_operation_state_path
+
+        op_db_path = _resolve_operation_state_path(self._operation_state_store)
+        ro_state = read_nav_coverage_state_readonly(op_db_path, acct)
+        current_policy = ro_state.get("recovery_policy")
+        current_cov_start = (
+            current_policy.get("coverage_start_date")
+            if isinstance(current_policy, Mapping)
+            else None
+        )
+        cov_svc = self.nav_coverage_audit_service(
+            now_utc_factory=self._now_utc_factory,
+            run_date_factory=self._run_date_factory,
+        )
+        before_cov = cov_svc.audit_account_readonly(acct)
+        after_cov = cov_svc.audit_account_readonly(
+            acct,
+            coverage_start_date_override=target_date_str,
+        )
+        preview_summary = {
+            "account": acct,
+            "current_coverage_start_date": current_cov_start,
+            "proposed_coverage_start_date": target_date_str,
+            "clear": bool(clear),
+            "before_overall_status": before_cov.get("overall_status"),
+            "after_overall_status": after_cov.get("overall_status"),
+            "before_issue_count": len(before_cov.get("issues") or ()),
+            "after_issue_count": len(after_cov.get("issues") or ()),
+            "pre_coverage_history_count": int(after_cov.get("pre_coverage_history_count") or 0),
+            "open_intent_count": int(after_cov.get("open_intent_count") or 0),
+            "snapshot_cache_present": ro_state.get("cached_snapshot") is not None,
+            "snapshot_will_invalidate": True,
+        }
+
+        if dry_run:
+            return {
+                "success": True,
+                "status": "dry_run",
+                "dry_run": True,
+                "applied": False,
+                **preview_summary,
+            }
+        if not confirm:
+            return {
+                "success": False,
+                "status": "confirmation_required",
+                "error_code": "CONFIRMATION_REQUIRED",
+                "dry_run": False,
+                "applied": False,
+                "error": "setting coverage_start_date requires --apply --confirm",
+                **preview_summary,
+            }
+
+        store = self._ensure_operation_state_store()
+        policy = store.set_account_coverage_start_date(
+            acct,
+            target_date_str,
+            actor=actor,
+            reason=reason,
+        )
+        effective_auto_enabled = store.is_account_auto_recovery_enabled(acct)
+        return {
+            "success": True,
+            "status": "updated",
+            "dry_run": False,
+            "applied": True,
+            "snapshot_invalidated": True,
+            **preview_summary,
+            **policy,
+            "auto_recovery_enabled": effective_auto_enabled,
+            "policy": policy,
+        }
 
     def nav_gap_recovery_service(
         self,
@@ -2048,19 +2258,9 @@ class PortfolioService:
             quote_resolver=quote_resolver,
             operation_state_store=op_store,
         )
-        if calendar is None:
-            from src.app.business_calendar_service import BusinessCalendarService
+        from src.app.business_calendar_service import resolve_coverage_calendar
 
-            raw_cal = str(_cfg.get("nav.calendar_source") or "").strip().lower()
-            futu_profiles = dict(_cfg.get("futu.profiles") or {})
-            if raw_cal in {"static", "exchange_static", "static_exchange_calendar"} or (
-                not raw_cal
-                and getattr(self.storage, "backend_name", None) == "sqlite"
-                and not futu_profiles
-            ):
-                calendar = BusinessCalendarService.from_static_exchange_calendar()
-            else:
-                calendar = BusinessCalendarService.from_config()
+        calendar = resolve_coverage_calendar(calendar, storage=self.storage)
         batch_size = max_days_per_batch or int(_cfg.get("nav.auto_recovery.max_days_per_batch", 30) or 30)
         return NavGapRecoveryService(
             storage=self.storage,

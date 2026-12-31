@@ -173,15 +173,21 @@ class BusinessCalendarService:
         market_days_window: Optional[Callable[..., Any]] = None,
         window_days: int = DEFAULT_WINDOW_DAYS,
         calendar_source: Optional[str] = None,
+        static_provider: Any = None,
     ):
         self.holidays = _parse_date_set(holidays)
         self._market_days = market_days
         self._market_days_window = market_days_window
+        self._static_provider = static_provider
         self._window_days = max(0, int(window_days))
         self.calendar_source = calendar_source or (
             "futu_opend"
             if (market_days is not None or market_days_window is not None)
-            else "offline_holidays"
+            else (
+                "static_exchange_calendar"
+                if static_provider is not None
+                else "offline_holidays"
+            )
         )
         self._market_cache: dict[str, dict[date, bool]] = {
             market: {} for market in self.MARKETS
@@ -198,7 +204,65 @@ class BusinessCalendarService:
         return cls(
             market_days_window=provider.query_window,
             calendar_source="static_exchange_calendar",
+            static_provider=provider,
         )
+
+    @classmethod
+    def from_static_with_opend_fallback(
+        cls,
+        *,
+        allow_opend_fallback: bool = True,
+    ) -> "BusinessCalendarService":
+        """Prefer verified official static CN/HK/US calendar (zero OpenD RPC inside coverage)
+        and fall back to OpenD ONLY for weekdays strictly outside static coverage bounds.
+
+        OpenD fallback queries are clamped outside ``[coverage_start, coverage_end]``,
+        never cache in-coverage dates, and OpenD rate-limit/error suppression NEVER
+        affects in-coverage static table resolution."""
+        from src.domain.nav.exchange_calendar import StaticExchangeCalendarProvider
+
+        provider = StaticExchangeCalendarProvider()
+        if not allow_opend_fallback:
+            return cls(
+                market_days_window=provider.query_window,
+                calendar_source="static_exchange_calendar",
+                static_provider=provider,
+            )
+
+        return cls(
+            market_days_window=cls._futu_market_days_window,
+            calendar_source="static_with_opend_fallback",
+            static_provider=provider,
+        )
+
+    @classmethod
+    def from_coverage_config(
+        cls,
+        *,
+        storage: Any = None,
+    ) -> "BusinessCalendarService":
+        """Calendar for historical coverage scans: static-first (zero OpenD RPC across verified
+        official years 2024-2027), falling back to OpenD only outside static bounds unless
+        nav.calendar_source explicitly forces futu_opend or _futu_market_days is monkeypatched."""
+        current_fn = getattr(cls._futu_market_days, "__func__", cls._futu_market_days)
+        if current_fn is not _DEFAULT_FUTU_MARKET_DAYS_FUNC:
+            return cls(market_days=cls._futu_market_days, calendar_source="futu_opend")
+
+        raw_source = str(config.get("nav.calendar_source") or "").strip().lower()
+        if raw_source in {"static", "exchange_static", "static_exchange_calendar"}:
+            return cls.from_static_exchange_calendar()
+        if raw_source in {"futu", "opend", "futu_opend"}:
+            return cls(
+                market_days_window=cls._futu_market_days_window,
+                calendar_source="futu_opend",
+            )
+        futu_profiles = dict(config.get("futu.profiles") or {})
+        opend_enabled = config.get("futu.opend.enabled", True)
+        allow_fallback = (
+            bool(futu_profiles)
+            and opend_enabled is not False
+        )
+        return cls.from_static_with_opend_fallback(allow_opend_fallback=allow_fallback)
 
     @classmethod
     def from_config(cls) -> "BusinessCalendarService":
@@ -233,6 +297,7 @@ class BusinessCalendarService:
             market_days_window=self._market_days_window,
             window_days=self._window_days,
             calendar_source=self.calendar_source,
+            static_provider=self._static_provider,
         )
 
     def clear_cache(self) -> None:
@@ -329,6 +394,23 @@ class BusinessCalendarService:
         markets: Optional[Sequence[str]] = None,
     ) -> tuple[dict[str, Optional[bool]], dict[str, str]]:
         target_markets = tuple(markets) if markets is not None else self.MARKETS
+
+        # Static-first authoritative short-circuit: in-coverage dates ALWAYS resolve directly
+        # from the verified static exchange calendar with ZERO OpenD RPC, ZERO OpenD cache
+        # pollution, and ZERO interference from OpenD rate-limit suppression on out-of-coverage dates.
+        if self._static_provider is not None and self._static_provider.is_in_coverage(day):
+            resolved_static: dict[str, Optional[bool]] = {}
+            errors_static: dict[str, str] = {}
+            for market in target_markets:
+                state, err = self._static_provider.day_state(market, day)
+                resolved_static[market] = state
+                if state is not None:
+                    self._last_market_errors.pop(market, None)
+                elif err:
+                    errors_static[market] = err
+                    self._last_market_errors[market] = err
+            return resolved_static, errors_static
+
         if self._market_days_window is not None:
             errors: dict[str, str] = {}
             missing_to_fetch: list[str] = []
@@ -344,6 +426,16 @@ class BusinessCalendarService:
 
             if missing_to_fetch:
                 window_start = day - timedelta(days=self._window_days)
+                if (
+                    self._static_provider is not None
+                    and day > self._static_provider.coverage_end
+                ):
+                    # Clamp OpenD fallback window strictly AFTER static coverage_end so
+                    # out-of-coverage fallback never requests or caches in-coverage dates.
+                    window_start = max(
+                        window_start,
+                        self._static_provider.coverage_end + timedelta(days=1),
+                    )
                 fetched = self._market_days_window(window_start, day, markets=missing_to_fetch)
                 if isinstance(fetched, tuple) and len(fetched) == 2:
                     window_results, fetch_errors = fetched
@@ -364,7 +456,15 @@ class BusinessCalendarService:
                             for k, v in day_map.items()
                         )
                     ):
-                        self._market_cache[market].update(day_map)
+                        if self._static_provider is not None:
+                            filtered_map = {
+                                k: v
+                                for k, v in day_map.items()
+                                if not self._static_provider.is_in_coverage(k)
+                            }
+                            self._market_cache[market].update(filtered_map)
+                        else:
+                            self._market_cache[market].update(day_map)
                         self._last_market_errors.pop(market, None)
                     else:
                         err = fetch_errors.get(market)
@@ -454,7 +554,11 @@ class BusinessCalendarService:
 
     @property
     def is_verified(self) -> bool:
-        return self._market_days_window is not None or self._market_days is not None
+        return (
+            self._market_days_window is not None
+            or self._market_days is not None
+            or self._static_provider is not None
+        )
 
     def explain(self, value: Any) -> dict:
         d = _parse_date(value)
@@ -500,3 +604,38 @@ class BusinessCalendarService:
 
 
 _DEFAULT_FUTU_MARKET_DAYS_FUNC = BusinessCalendarService._futu_market_days.__func__
+
+
+def resolve_coverage_calendar(
+    calendar: Any = None,
+    *,
+    storage: Any = None,
+) -> Any:
+    """Resolve an operation-safe calendar for historical NAV coverage scans.
+
+    Under default config (no explicit ``nav.calendar_source=futu_opend`` and no
+    monkeypatched ``_futu_market_days``), replaces the default raw OpenD calendar
+    with static-first (2024-2027) + on-demand OpenD fallback so multi-year scans
+    never exhaust OpenD's 30 req / 30s rate limit. Preserves custom test doubles,
+    explicit ``futu_opend`` config, and already-static calendars unchanged.
+    """
+    if calendar is None:
+        return BusinessCalendarService.from_coverage_config(storage=storage)
+    current_fn = getattr(
+        BusinessCalendarService._futu_market_days,
+        "__func__",
+        BusinessCalendarService._futu_market_days,
+    )
+    if current_fn is not _DEFAULT_FUTU_MARKET_DAYS_FUNC:
+        return calendar
+    raw_source = str(config.get("nav.calendar_source") or "").strip().lower()
+    if raw_source in {"futu", "opend", "futu_opend"}:
+        return calendar
+    if (
+        isinstance(calendar, BusinessCalendarService)
+        and calendar.calendar_source == "futu_opend"
+        and calendar._market_days is None
+        and calendar._market_days_window == BusinessCalendarService._futu_market_days_window
+    ):
+        return BusinessCalendarService.from_coverage_config(storage=storage)
+    return calendar

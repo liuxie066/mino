@@ -640,6 +640,7 @@ class SyncStatusService:
 
             nav_coverage_summary: Optional[Dict[str, Any]] = None
             try:
+                from src.app.business_calendar_service import resolve_coverage_calendar
                 from src.app.nav_coverage_audit_service import (
                     NavCoverageAuditService,
                     summarize_nav_coverage_for_overview,
@@ -647,10 +648,11 @@ class SyncStatusService:
                 from src.time_utils import bj_today
 
                 effective_run_date = run_date or bj_today()
+                cov_calendar = resolve_coverage_calendar(op_calendar, storage=self.storage)
                 cov_svc = NavCoverageAuditService(
                     storage=self.storage,
                     operation_state_store=op_store,
-                    calendar=op_calendar,
+                    calendar=cov_calendar,
                     now_utc_factory=lambda: now_utc,
                     run_date_factory=lambda: effective_run_date,
                 )
@@ -658,7 +660,7 @@ class SyncStatusService:
                     acc_id,
                     run_date=effective_run_date,
                     now_utc=now_utc,
-                    calendar=op_calendar,
+                    calendar=cov_calendar,
                 )
                 nav_coverage_summary = {
                     "available": True,

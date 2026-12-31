@@ -335,14 +335,22 @@ def _expected_operation_schema() -> dict[str, Any]:
         ref_conn.close()
 
 
-@lru_cache(maxsize=4)
-def _expected_operation_schema_variant(*, drop_listener: bool, drop_nav_coverage: bool) -> dict[str, Any]:
+@lru_cache(maxsize=6)
+def _expected_operation_schema_variant(
+    *,
+    drop_listener: bool,
+    nav_coverage_variant: int,
+) -> dict[str, Any]:
     conn = sqlite3.connect(":memory:")
     try:
         initialize_schema(conn)
-        if drop_nav_coverage:
+        if nav_coverage_variant == 0:
             for table in NAV_COVERAGE_TABLES:
                 conn.execute(f"DROP TABLE {table}")
+        elif nav_coverage_variant == 1:
+            conn.execute(
+                "ALTER TABLE nav_account_recovery_policy DROP COLUMN coverage_start_date"
+            )
         if drop_listener:
             conn.execute("DROP TABLE futu_deal_listener")
             conn.execute("DROP TABLE futu_deal_seen")
@@ -381,17 +389,21 @@ def verify_operation_state_schema_readonly(
     elif not listener_version or listener_version[0] != FUTU_LISTENER_SCHEMA_VERSION:
         raise RuntimeError(f"{label} listener schema_version mismatch")
 
-    drop_nav_cov = False
+    nav_coverage_variant = int(NAV_COVERAGE_SCHEMA_VERSION)
     if allow_legacy_cov and nav_cov_version is None:
         if set(NAV_COVERAGE_TABLES) & set(actual["tables"]):
             raise RuntimeError(f"{label} incomplete nav_coverage schema metadata")
-        drop_nav_cov = True
+        nav_coverage_variant = 0
+    elif allow_legacy_cov and nav_cov_version and nav_cov_version[0] == "1":
+        if "coverage_start_date" in actual["tables"].get("nav_account_recovery_policy", ()):
+            raise RuntimeError(f"{label} incomplete nav_coverage v1 schema metadata")
+        nav_coverage_variant = 1
     elif not nav_cov_version or nav_cov_version[0] != NAV_COVERAGE_SCHEMA_VERSION:
         raise RuntimeError(f"{label} nav_coverage schema_version mismatch")
 
     expected = _expected_operation_schema_variant(
         drop_listener=drop_listener,
-        drop_nav_coverage=drop_nav_cov,
+        nav_coverage_variant=nav_coverage_variant,
     )
     verify_sqlite_schema_matches(actual, expected, label=label)
 
@@ -411,4 +423,4 @@ def verify_operation_state_schema_readonly(
 
 @lru_cache(maxsize=1)
 def _expected_pre_listener_schema():
-    return _expected_operation_schema_variant(drop_listener=True, drop_nav_coverage=True)
+    return _expected_operation_schema_variant(drop_listener=True, nav_coverage_variant=0)

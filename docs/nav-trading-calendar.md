@@ -144,9 +144,15 @@ diff. Review all task changes against the frozen design and isolated base.
 - The production OpenD/SDK must be available for an automatic NAV on OpenD-backed
   accounts. Manual-only SQLite deployments without OpenD default to the built-in
   static official CN/HK/US exchange calendar (`src/domain/nav/exchange_calendar.py`),
-  which currently covers verified official holiday schedules for **2024–2026**
+  which covers verified official holiday schedules for **2024–2027**
   (any date outside verified coverage returns `calendar_unknown` fail-closed and is
   never guessed as closed).
+- Multi-day historical coverage scans (`NavCoverageAuditService`, `DailyNavJobService`
+  coverage checks, `NavGapRecoveryService`, and `SyncStatusService` coverage summary)
+  default to static-first (`2024-01-01..2027-12-31`, zero OpenD RPC) with on-demand
+  OpenD fallback ONLY for weekdays outside static bounds (unless `nav.calendar_source`
+  explicitly forces `futu_opend`), preventing multi-year scans from hitting OpenD's
+  30 requests / 30s rate limit while keeping fail-closed behavior for unverified dates.
 - Every NAV settlement and gap-coverage entrypoint also verifies actual market-close
   cutoffs (`is_market_session_closed` / `evaluate_account_markets_closed`, including
   US DST handling for America/New_York); an open market that has not yet closed

@@ -1,6 +1,6 @@
 """Versioned official exchange trading calendars (CN/HK/US) and market close times.
 
-Only explicitly verified calendar years (2024-2026) are included. Dates outside
+Only explicitly verified calendar years (2024-2027) are included. Dates outside
 the verified coverage interval fail closed as ``None`` (``calendar_out_of_coverage``)
 and are never guessed as open or closed.
 """
@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 COVERAGE_START = date(2024, 1, 1)
-COVERAGE_END = date(2026, 12, 31)
+COVERAGE_END = date(2027, 12, 31)
 
 CALENDAR_METADATA: dict[str, dict[str, Any]] = {
     "CN": {
@@ -23,6 +23,7 @@ CALENDAR_METADATA: dict[str, dict[str, Any]] = {
             "SSE/SZSE 2024 holiday notice",
             "SSE/SZSE 2025 holiday notice",
             "SSE c_20251222_10802510 / SZSE 深证会〔2025〕481号 (2026: 19 weekday holidays, 242 trading days)",
+            "SSE/SZSE 2026-12-23 official 2027 holiday notice (2027: 18 weekday holidays, 243 trading days)",
         ),
         "temporary_closure_note": "Scheduled holidays only; unscheduled emergency halts are not covered.",
     },
@@ -32,7 +33,7 @@ CALENDAR_METADATA: dict[str, dict[str, Any]] = {
         "coverage_start": COVERAGE_START.isoformat(),
         "coverage_end": COVERAGE_END.isoformat(),
         "sources": (
-            "HKEX 2024-2026 trading & settlement calendars (incl. 2024-09-06 pre-SWT typhoon closure; SWT effective 2024-09-23)",
+            "HKEX / GovHK 2024-2027 trading & settlement calendars (incl. 2024-09-06 pre-SWT typhoon closure; SWT effective 2024-09-23)",
         ),
         "temporary_closure_note": "Includes confirmed 2024-09-06 typhoon closure; future unscheduled halts are not covered.",
     },
@@ -42,7 +43,7 @@ CALENDAR_METADATA: dict[str, dict[str, Any]] = {
         "coverage_start": COVERAGE_START.isoformat(),
         "coverage_end": COVERAGE_END.isoformat(),
         "sources": (
-            "NYSE/NASDAQ 2024-2026 holiday & early-close calendars (incl. 2025-01-09 National Day of Mourning)",
+            "NYSE/NASDAQ 2024-2027 holiday & early-close calendars (incl. 2025-01-09 National Day of Mourning)",
         ),
         "temporary_closure_note": "Includes confirmed 2025-01-09 closure; future unscheduled halts are not covered.",
     },
@@ -79,6 +80,16 @@ _CN_WEEKDAY_HOLIDAYS: frozenset[date] = frozenset({
     date(2026, 9, 25),
     date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5), date(2026, 10, 6),
     date(2026, 10, 7),
+    # 2027 (SSE/SZSE 2026-12-23 official notice: 18 weekday holidays)
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9), date(2027, 2, 10),
+    date(2027, 2, 11), date(2027, 2, 12),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9),
+    date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5), date(2027, 10, 6),
+    date(2027, 10, 7),
 })
 
 _HK_WEEKDAY_HOLIDAYS: frozenset[date] = frozenset({
@@ -110,6 +121,17 @@ _HK_WEEKDAY_HOLIDAYS: frozenset[date] = frozenset({
     date(2026, 7, 1),
     date(2026, 10, 1), date(2026, 10, 19),
     date(2026, 12, 25),
+    # 2027 (HKEX / GovHK: 13 weekday holidays)
+    date(2027, 1, 1),
+    date(2027, 2, 8), date(2027, 2, 9),
+    date(2027, 3, 26), date(2027, 3, 29),
+    date(2027, 4, 5),
+    date(2027, 5, 13),
+    date(2027, 6, 9),
+    date(2027, 7, 1),
+    date(2027, 9, 16),
+    date(2027, 10, 1), date(2027, 10, 8),
+    date(2027, 12, 27),
 })
 
 _US_WEEKDAY_HOLIDAYS: frozenset[date] = frozenset({
@@ -128,6 +150,11 @@ _US_WEEKDAY_HOLIDAYS: frozenset[date] = frozenset({
     date(2026, 4, 3), date(2026, 5, 25), date(2026, 6, 19),
     date(2026, 7, 3), date(2026, 9, 7), date(2026, 11, 26),
     date(2026, 12, 25),
+    # 2027 (NYSE/NASDAQ: 10 weekday holidays)
+    date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15),
+    date(2027, 3, 26), date(2027, 5, 31), date(2027, 6, 18),
+    date(2027, 7, 5), date(2027, 9, 6), date(2027, 11, 25),
+    date(2027, 12, 24),
 })
 
 _HOLIDAYS_BY_MARKET: dict[str, frozenset[date]] = {
@@ -143,11 +170,13 @@ _HALF_DAYS_BY_MARKET: dict[str, frozenset[date]] = {
         date(2024, 2, 9), date(2024, 12, 24), date(2024, 12, 31),
         date(2025, 1, 28), date(2025, 12, 24), date(2025, 12, 31),
         date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31),
+        date(2027, 2, 5), date(2027, 12, 24), date(2027, 12, 31),
     }),
     "US": frozenset({
         date(2024, 7, 3), date(2024, 11, 29), date(2024, 12, 24),
         date(2025, 7, 3), date(2025, 11, 28), date(2025, 12, 24),
         date(2026, 11, 27), date(2026, 12, 24),
+        date(2027, 11, 26),
     }),
 }
 
@@ -324,7 +353,7 @@ class CalendarUnavailableError(RuntimeError):
 
 
 class StaticExchangeCalendar:
-    """Zero-I/O pure-domain calendar over verified official 2024-2026 CN/HK/US schedules."""
+    """Zero-I/O pure-domain calendar over verified official 2024-2027 CN/HK/US schedules."""
 
     is_verified: bool = True
     _window_days: int = 35

@@ -2830,6 +2830,22 @@ def cmd_nav_recovery_policy(args):
     action = getattr(args, "recovery_policy_cmd", "status")
     account = str(args.account)
 
+    if action == "set-coverage-start":
+        apply_mode = bool(getattr(args, "apply", False))
+        confirm = bool(getattr(args, "confirm", False))
+        if confirm and not apply_mode:
+            return {
+                "success": False,
+                "status": "invalid_arguments",
+                "code": "INVALID_ARGUMENTS",
+                "error": "--confirm requires --apply; omit both for dry-run preview",
+            }
+        if apply_mode and not confirm:
+            raise SystemExit(
+                "nav-recovery set-coverage-start write requires --confirm. "
+                "Re-run without --apply for dry-run."
+            )
+
     def direct():
         from src.service.application import PortfolioService
 
@@ -2840,6 +2856,18 @@ def cmd_nav_recovery_policy(args):
             return svc.set_account_recovery_policy(
                 account=account,
                 enabled=(action == "enable"),
+                actor="mino_cli",
+                reason=getattr(args, "reason", None),
+            )
+        if action == "set-coverage-start":
+            apply_mode = bool(getattr(args, "apply", False))
+            confirm = bool(getattr(args, "confirm", False))
+            return svc.set_account_coverage_start_date(
+                account=account,
+                coverage_start_date=getattr(args, "date", None),
+                clear=bool(getattr(args, "clear", False)),
+                dry_run=not apply_mode,
+                confirm=confirm,
                 actor="mino_cli",
                 reason=getattr(args, "reason", None),
             )

@@ -686,9 +686,11 @@ CLI/API writes fail closed rather than silently creating a separate operation da
 以下本地回环接口与 CLI 入口均排除在 OM V1 和 Lynx V1 公开 OpenAPI 契约之外
 （`include_in_schema=False`），不改变任何公开契约：
 
-- `GET /api/v1/nav/coverage`：只读核对单账户或多账户历史净值覆盖状态（含最近成功日、缺日明细、原因、建议、受影响后续日期、自动补算授权与调度状态），无飞书依赖，不触发写入。
+- `GET /api/v1/nav/coverage`：只读核对单账户或多账户历史净值覆盖状态（含最近成功日、缺日明细、原因、建议、受影响后续日期、显式覆盖生效起点 `coverage_start_date` 与生效前历史统计 `pre_coverage_history_count`、自动补算授权与调度状态），无飞书依赖，不触发写入。
+- `GET /api/v1/nav/recovery-policy`：只读查看单账户自动补算授权与显式 `coverage_start_date`（空目录/旧库零写入）。
+- `POST /api/v1/nav/coverage-start`：预览或设置/清除单账户 `coverage_start_date`（默认 `dry_run=true`，正式写入须 `dry_run=false, confirm=true`，严格校验 `YYYY-MM-DD` 且不晚于北京时间当日，写入时原子失效 `nav_coverage_snapshots` 缓存）。
 - `GET /api/v1/schedule/status`：只读探查当前宿主调度状态（7 态：`enabled_healthy`、`legacy_disabled_present`、`user_disabled`、`unconfigured`、`registered_broken`、`legacy_conflict`、`unknown`）、时区、下次预计执行时间与离线限制说明。在 Linux 系统级受管部署中，若 `/etc/mino/mino.env` 为 `root:root 0600` 导致 `PermissionError`，`SystemdSystemReadOnlyBackend` 不提权、不放宽权限、不读取受保护内容，仅经只读 `systemctl cat mino-nav-daily.service` / `systemctl cat mino-api.service` / `systemctl show mino-api.service` 核验两单元含 drop-in 的静态归一化 `EnvironmentFile` 列表、已知安装器 `ExecStart`/环境继承形式、应用目录（支持 `current` 软链并拒断链）、内联配置无矛盾，并在三项期望路径齐全前提下证明当前调用进程确为该活跃受管 API 实例且与期望配置/数据同源后才判定 `enabled_healthy`；明确 NAV 或内联冲突优先 `registered_broken`，其余无法证明同源情形均报 `unknown`。
 - `POST /api/v1/nav/holdings-evidence`：提交历史持仓证据（`dated_full_snapshot` 或 `window_change_declaration`）；默认 `dry_run=true`，正式写入须 `dry_run=false, confirm=true`。
 - `POST /api/v1/nav/recover`：按序执行历史缺日补算；默认 `dry_run=true`，正式写入须 `dry_run=false, confirm=true`。
-- 对应 CLI：`mino admin job nav-coverage`、`mino admin job nav-holdings-evidence submit|list|inspect`、`mino admin job nav-recover`、`mino admin nav-recovery status|enable|disable`、`mino admin schedule status|enable|disable`。
+- 对应 CLI：`mino admin job nav-coverage`、`mino admin job nav-holdings-evidence submit|list|inspect`、`mino admin job nav-recover`、`mino admin nav-recovery status|enable|disable|set-coverage-start`、`mino admin schedule status|enable|disable`。
 - Mino Web 只读查询在 `GET /api/accounts/{account}/overview` 暴露轻摘要 `nav_coverage_summary`（健康时 `show_alert=false`，界面零占位），在 `GET /api/accounts/{account}/nav-history` 暴露完整 `nav_coverage`（点击总览轻提示直达历史净值抽屉缺口摘要）；读取全程使用离线静态官方交易日历与实时策略/调度覆盖，零写库、零飞书、零 OpenD。

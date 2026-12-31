@@ -9,14 +9,21 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 from src import config
-from src.app.business_calendar_service import BusinessCalendarService, fork_operation_calendar
+from src.app.business_calendar_service import (
+    BusinessCalendarService,
+    fork_operation_calendar,
+    resolve_coverage_calendar,
+)
 from src.app.operation_state._nav_coverage_mixin import read_nav_coverage_state_readonly
 from src.domain.nav.coverage import (
     evaluate_account_nav_coverage,
+    parse_optional_coverage_start_date,
     summarize_nav_coverage_for_overview as summarize_nav_coverage_for_overview,
 )
 from src.domain.nav.exchange_calendar import markets_for_holdings
 from src.time_utils import bj_today
+
+_UNSET: Any = object()
 
 
 def _resolve_operation_state_path(
@@ -48,13 +55,7 @@ def _nav_rows_fingerprint(nav_rows: list[dict[str, Any]]) -> str:
 
 
 def _default_calendar_for_storage(storage: Any) -> BusinessCalendarService:
-    futu_profiles = dict(config.get("futu.profiles") or {})
-    raw_source = str(config.get("nav.calendar_source") or "").strip().lower()
-    if raw_source in {"static", "exchange_static", "static_exchange_calendar"}:
-        return BusinessCalendarService.from_static_exchange_calendar()
-    if not futu_profiles and getattr(storage, "backend_name", None) == "sqlite":
-        return BusinessCalendarService.from_static_exchange_calendar()
-    return BusinessCalendarService.from_config()
+    return BusinessCalendarService.from_coverage_config(storage=storage)
 
 
 class NavCoverageAuditService:
@@ -80,7 +81,11 @@ class NavCoverageAuditService:
         self.run_date_factory = run_date_factory or bj_today
 
     def _calendar(self) -> BusinessCalendarService:
-        base = self.calendar if self.calendar is not None else _default_calendar_for_storage(self.storage)
+        base = (
+            resolve_coverage_calendar(self.calendar, storage=self.storage)
+            if self.calendar is not None
+            else _default_calendar_for_storage(self.storage)
+        )
         return fork_operation_calendar(base)
 
     def _load_account_context_readonly(self, account: str) -> dict[str, Any]:
@@ -154,6 +159,17 @@ class NavCoverageAuditService:
                 return entry is True
         return False
 
+    @staticmethod
+    def _resolve_coverage_start_date_readonly(
+        policy_row: Optional[Mapping[str, Any]],
+    ) -> Optional[date]:
+        if policy_row is None:
+            return None
+        raw = policy_row.get("coverage_start_date")
+        if raw is None:
+            return None
+        return parse_optional_coverage_start_date(raw)
+
     def audit_account_readonly(
         self,
         account: str,
@@ -161,17 +177,28 @@ class NavCoverageAuditService:
         run_date: Optional[date] = None,
         now_utc: Optional[datetime] = None,
         calendar: Optional[BusinessCalendarService] = None,
+        coverage_start_date_override: Any = _UNSET,
     ) -> dict[str, Any]:
         """Pure read-only daily NAV coverage evaluation. Never writes any DB or drains intents."""
         effective_run_date = run_date or self.run_date_factory()
         effective_now = now_utc or self.now_utc_factory()
-        # Finding 18: Reuse caller-provided operation calendar without wiping its cache!
-        op_calendar = calendar if calendar is not None else self._calendar()
+        # Finding 18: Reuse caller-provided operation calendar without wiping its cache,
+        # while routing default raw OpenD calendars through static-first coverage bounds.
+        op_calendar = (
+            resolve_coverage_calendar(calendar, storage=self.storage)
+            if calendar is not None
+            else self._calendar()
+        )
 
         acct_ctx = self._load_account_context_readonly(account)
         op_state = read_nav_coverage_state_readonly(self.operation_state_db_path, account)
         auto_enabled = self._resolve_auto_recovery_enabled_readonly(
             account, op_state["recovery_policy"]
+        )
+        cov_start = (
+            self._resolve_coverage_start_date_readonly(op_state["recovery_policy"])
+            if coverage_start_date_override is _UNSET
+            else parse_optional_coverage_start_date(coverage_start_date_override)
         )
         return evaluate_account_nav_coverage(
             account=account,
@@ -187,6 +214,7 @@ class NavCoverageAuditService:
             open_intents=op_state["open_intents"],
             auto_recovery_enabled=auto_enabled,
             schedule_state=op_state["schedule_state"],
+            coverage_start_date=cov_start,
         )
 
     def get_fresh_account_coverage_readonly(
@@ -206,6 +234,8 @@ class NavCoverageAuditService:
         auto_enabled = self._resolve_auto_recovery_enabled_readonly(
             account, op_state["recovery_policy"]
         )
+        cov_start = self._resolve_coverage_start_date_readonly(op_state["recovery_policy"])
+        cov_start_str = cov_start.isoformat() if cov_start is not None else None
         cached = op_state.get("cached_snapshot")
 
         expected_init_state = (
@@ -223,23 +253,30 @@ class NavCoverageAuditService:
         )
 
         # Reuse cached payload ONLY if same Beijing date, same nav fingerprint, same ledger ID,
-        # same open intent count, same init state, AND no open-market not_due transition risk.
+        # same open intent count, same coverage_start_date, same init state, AND no open-market not_due transition risk.
+        cached_payload = (cached.get("payload") or {}) if isinstance(cached, Mapping) else {}
         if (
             cached is not None
             and cached.get("as_of_date") == effective_run_date.isoformat()
             and cached.get("nav_write_seq") == acct_ctx["nav_sig"]
             and int(cached.get("ledger_latest_id") or 0) == int(op_state["ledger_latest_id"])
             and int(cached.get("open_intent_count") or 0) == len(op_state["open_intents"])
-            and (cached.get("payload") or {}).get("initialization_state") == expected_init_state
-            and (cached.get("payload") or {}).get("counts", {}).get("not_due", 0) <= 1
+            and cached_payload.get("initialization_state") == expected_init_state
+            and cached_payload.get("coverage_start_date") == cov_start_str
+            and "coverage_start_date" in cached_payload
+            and cached_payload.get("counts", {}).get("not_due", 0) <= 1
         ):
-            payload = dict(cached["payload"])
+            payload = dict(cached_payload)
             # Always overlay live policy & schedule state (changes don't bump nav_history write_seq)
             payload["auto_recovery_enabled"] = bool(auto_enabled)
             payload["schedule_state"] = op_state["schedule_state"]
             return payload
 
-        op_calendar = calendar if calendar is not None else self._calendar()
+        op_calendar = (
+            resolve_coverage_calendar(calendar, storage=self.storage)
+            if calendar is not None
+            else self._calendar()
+        )
         return evaluate_account_nav_coverage(
             account=account,
             nav_rows=acct_ctx["nav_rows"],
@@ -254,6 +291,7 @@ class NavCoverageAuditService:
             open_intents=op_state["open_intents"],
             auto_recovery_enabled=auto_enabled,
             schedule_state=op_state["schedule_state"],
+            coverage_start_date=cov_start,
         )
 
     def refresh_account_coverage(

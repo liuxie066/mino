@@ -87,13 +87,22 @@ def test_static_exchange_calendar_2026_cn_trading_days_and_special_dates():
 
 def test_static_exchange_calendar_out_of_coverage_fails_closed():
     cal = BusinessCalendarService.from_static_exchange_calendar()
+    assert COVERAGE_END == date(2027, 12, 31)
     assert StaticExchangeCalendarProvider().is_in_coverage(COVERAGE_START)
     assert StaticExchangeCalendarProvider().is_in_coverage(COVERAGE_END)
 
-    # 2027-01-04 (Monday beyond 2026 coverage bound) must NEVER be guessed
+    # 2027-01-01 all three markets closed; 2027-01-04 (Monday) all three open
+    ny2027 = cal.explain(date(2027, 1, 1))
+    assert ny2027["business_day"] is False
+    assert ny2027["reason"] == "all_markets_closed"
+    mon2027 = cal.explain(date(2027, 1, 4))
+    assert mon2027["business_day"] is True
+    assert mon2027["markets"] == {"CN": True, "HK": True, "US": True}
+
+    # 2028-01-03 (Monday beyond 2027 coverage bound) must NEVER be guessed
     with pytest.raises(TradingCalendarUnavailableError) as exc_info:
-        cal.explain(date(2027, 1, 4))
-    assert exc_info.value.candidate_date == date(2027, 1, 4)
+        cal.explain(date(2028, 1, 3))
+    assert exc_info.value.candidate_date == date(2028, 1, 3)
     assert exc_info.value.market_errors == {
         "CN": "calendar_out_of_coverage",
         "HK": "calendar_out_of_coverage",
