@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.55 - 2026-12-31
+
+- Remove duplicate `currency` key in the Futu `accinfo_query` test stub (#212).
+- Adapt managed service upgrades and preflight checks to both SQLite and Feishu backends (#214).
+- Align 28 Mino CLI behaviors and options across seven operational workflows (#215).
+- Add per-account NAV coverage start dates, 2027 CN/HK/US exchange calendars, static-first coverage scanning, and intraday sealed `valuation_ref` settlement (#216).
+
 ## 0.2.54 - 2026-12-30
 
 - Fix daily NAV schedule status on managed Linux installations with a root-only systemd environment file (#197).
