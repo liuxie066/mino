@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 import sys
 
@@ -920,6 +920,7 @@ def test_daily_account_nav_service_reuses_one_snapshot_and_respects_nav_date():
         storage=FakeStorage(),
         portfolio=FakePortfolio(),
         read_service=FakeReadService(),
+        now_utc_factory=lambda: datetime(2026, 5, 22, 10, 0, tzinfo=timezone.utc),
     ).run(
         nav_date="2026-05-22",
         price_timeout=7,
@@ -1004,6 +1005,7 @@ def test_account_nav_recorder_records_nav_without_report_reads():
         storage=FakeStorage(),
         portfolio=FakePortfolio(),
         read_service=FakeReadService(),
+        now_utc_factory=lambda: datetime(2026, 5, 22, 10, 0, tzinfo=timezone.utc),
     ).record(
         nav_date="2026-05-22",
         price_timeout=7,
@@ -1087,6 +1089,7 @@ def test_account_nav_recorder_preserves_structured_cash_flow_refusal():
         storage=SimpleNamespace(),
         portfolio=FakePortfolio(),
         read_service=FakeReadService(),
+        now_utc_factory=lambda: datetime(2026, 8, 13, 10, 0, tzinfo=timezone.utc),
     ).record(
         nav_date="2026-08-13",
         dry_run=False,
@@ -1145,6 +1148,7 @@ def test_account_nav_recorder_syncs_futu_before_snapshot_and_passes_run_pool(mon
         storage=SimpleNamespace(),
         portfolio=FakePortfolio(),
         read_service=FakeReadService(),
+        now_utc_factory=lambda: datetime(2026, 5, 22, 10, 0, tzinfo=timezone.utc),
     ).record(
         nav_date="2026-05-22",
         dry_run=True,
@@ -1443,6 +1447,7 @@ def test_daily_account_nav_service_returns_failure_when_payload_stage_raises():
         storage=FakeStorage(),
         portfolio=FakePortfolio(),
         read_service=FakeReadService(),
+        now_utc_factory=lambda: datetime(2026, 5, 22, 10, 0, tzinfo=timezone.utc),
     ).run(
         nav_date="2026-05-22",
         dry_run=False,
@@ -1501,6 +1506,7 @@ def test_post_preflight_snapshot_failure_keeps_sanitized_holdings_facts():
         portfolio=SimpleNamespace(),
         read_service=BrokenReadService(),
         holdings_preflight=PassingPreflight(),
+        now_utc_factory=lambda: datetime(2026, 5, 22, 10, 0, tzinfo=timezone.utc),
     ).record(
         nav_date="2026-05-22",
         dry_run=False,
@@ -2288,7 +2294,7 @@ def test_daily_nav_job_runs_each_account_through_account_runner():
         price_timeout=9,
         dry_run=False,
         confirm=True,
-        overwrite_existing=True,
+        overwrite_existing=False,
         run_id="run-job-1",
         now_utc="2026-05-25T00:30:00Z",
     )
@@ -2300,7 +2306,7 @@ def test_daily_nav_job_runs_each_account_through_account_runner():
     assert calls[0][1]["nav_date"] == date(2026, 5, 22)
     assert calls[0][1]["price_timeout"] == 9
     assert calls[0][1]["dry_run"] is False
-    assert calls[0][1]["overwrite_existing"] is True
+    assert calls[0][1]["overwrite_existing"] is False
     assert calls[0][1]["run_id"] == "run-job-1:alice"
     assert calls[0][1]["run_quote_pool"] is calls[1][1]["run_quote_pool"]
     assert result["pricing_summary"] == {

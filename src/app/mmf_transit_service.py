@@ -39,13 +39,35 @@ def _balance_date(account, snapshot):
     return observed.astimezone(TZ_SHANGHAI).date()
 
 
+def _resolve_snapshot_binding(account, *, snapshot_id, confirm: bool):
+    """Resolve and verify the latest verified balance snapshot.
+
+    Preview may omit snapshot_id (resolves latest verified receipt; stops if invalid,
+    never falls back to older snapshots or auto-syncs). Confirm MUST pass back the
+    exact snapshot_id explicitly.
+    """
+    provider, snapshot = current_mmf_balance(account)
+    if confirm:
+        if snapshot_id is None or not str(snapshot_id).strip():
+            raise ValueError(
+                "--snapshot-id is required when confirming (pass back the snapshot_id from preview)"
+            )
+        if str(snapshot_id).strip() != snapshot:
+            raise ValueError("Selected balance snapshot is no longer current")
+    elif snapshot_id is not None:
+        cleaned = str(snapshot_id).strip()
+        if not cleaned:
+            raise ValueError("--snapshot-id cannot be empty")
+        if cleaned != snapshot:
+            raise ValueError("Selected balance snapshot is no longer current")
+    return provider, snapshot
+
+
 def record_app_receipt(
-    account, *, snapshot_id, receipt_id, direction, currency, amount,
+    account, *, snapshot_id=None, receipt_id, direction, currency, amount,
     source_debit, target_credit, request_date, cancelled=False, confirm=False,
 ):
-    provider, snapshot = current_mmf_balance(account)
-    if snapshot_id != snapshot:
-        raise ValueError("Selected balance snapshot is no longer current")
+    provider, snapshot = _resolve_snapshot_binding(account, snapshot_id=snapshot_id, confirm=bool(confirm))
     requested = date.fromisoformat(request_date)
     if requested > min(_balance_date(account, snapshot), datetime.now(TZ_SHANGHAI).date()):
         raise ValueError("App request date is later than the confirmed balance")
@@ -79,12 +101,10 @@ def record_app_receipt(
 
 
 def reconcile_app_receipt(
-    account, *, snapshot_id, receipt_id, clearing_date, flow_ids, confirm=False,
+    account, *, snapshot_id=None, receipt_id, clearing_date, flow_ids, confirm=False,
 ):
     day = date.fromisoformat(clearing_date).isoformat()
-    provider, snapshot = current_mmf_balance(account)
-    if snapshot_id != snapshot:
-        raise ValueError("Selected balance snapshot is no longer current")
+    provider, snapshot = _resolve_snapshot_binding(account, snapshot_id=snapshot_id, confirm=bool(confirm))
     if not confirm and not OperationStateStore.resolve_db_path_read_only().is_file():
         raise ValueError("App receipt is unconfirmed for the selected balance")
     store = OperationStateStore(read_only=not confirm)
@@ -265,14 +285,27 @@ def publish_mmf_funding(account, *, confirm=False):
         return {"schema": "futu.mmf-funding.v1", **read_mmf_funding(account)}
 
     if not confirm:
-        return {"success": True, "published": False, "path": str(path), "evidence": payload()}
+        return {
+            "success": True,
+            "published": False,
+            "path": str(path),
+            "evidence": payload(),
+            "preview_binds_publish": False,
+            "note": "preview only; --confirm re-reads current live evidence at publish time and does not bind to a prior preview",
+        }
     with process_lock(account_lock_key(account), blocking=False):
         evidence = payload()
         _write_publication(path, evidence)
         if read_mmf_shared(account) != evidence:
             raise ValueError("Shared money-fund reconciliation readback did not match")
         return {
-            "success": True, "published": True, "path": str(path), "status": evidence["status"],
+            "success": True,
+            "published": True,
+            "readback_verified": True,
+            "preview_binds_publish": False,
+            "path": str(path),
+            "status": evidence["status"],
+            "snapshot_id": evidence.get("snapshot_id"),
         }
 
 

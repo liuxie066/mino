@@ -24,6 +24,7 @@ class DailyAccountNavService:
         calendar: Any = None,
         option_close_now_utc: Any = None,
         option_close_fetcher: Any = None,
+        now_utc_factory: Any = None,
     ):
         self.account = account
         self.storage = storage
@@ -34,6 +35,7 @@ class DailyAccountNavService:
         self.read_service = read_service
         self.holdings_preflight = holdings_preflight
         self.valuation_evidence_store = valuation_evidence_store
+        self.now_utc_factory = now_utc_factory
 
     def run(
         self,
@@ -53,6 +55,8 @@ class DailyAccountNavService:
         calendar: Any = None,
         option_close_now_utc: Any = None,
         option_close_fetcher: Any = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         resolved_date = _coerce_date(nav_date) if nav_date is not None else bj_today()
         resolved_context = nav_write_context or NavWriteContext(
@@ -62,6 +66,11 @@ class DailyAccountNavService:
             nav_date=resolved_date,
             run_id=run_id,
         )
+        extra_kwargs: dict[str, Any] = {}
+        if reason is not None:
+            extra_kwargs["reason"] = reason
+        if expected_plan_sha256 is not None:
+            extra_kwargs["expected_plan_sha256"] = expected_plan_sha256
         record_result = AccountNavRecorderService(
             account=self.account,
             storage=self.storage,
@@ -72,6 +81,7 @@ class DailyAccountNavService:
             calendar=calendar if calendar is not None else self.calendar,
             option_close_now_utc=option_close_now_utc if option_close_now_utc is not None else self.option_close_now_utc,
             option_close_fetcher=option_close_fetcher if option_close_fetcher is not None else self.option_close_fetcher,
+            now_utc_factory=self.now_utc_factory,
         ).record(
             nav_date=nav_date,
             price_timeout=price_timeout,
@@ -85,6 +95,7 @@ class DailyAccountNavService:
             nav_write_context=resolved_context,
             run_quote_pool=run_quote_pool,
             valuation_ref=valuation_ref,
+            **extra_kwargs,
         )
         if not record_result.get("success"):
             nav_result = record_result.get("nav_result")

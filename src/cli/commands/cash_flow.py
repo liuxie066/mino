@@ -39,6 +39,7 @@ from . import CommandResult
 
 
 CLI_ACTOR = "mino_cli"
+_BUSINESS_EFFECT_ACTIONS: tuple[str, ...] = ("apply_delta", "already_reflected")
 _EFFECT_ACTIONS: tuple[str, ...] = ("apply_delta", "already_reflected", "accept_current", "restore")
 _FX_EVIDENCE_TYPES: tuple[str, ...] = tuple(sorted(ALLOWED_FX_EVIDENCE_TYPES))
 
@@ -148,6 +149,7 @@ def _updated_at_map_for_account(service: Any, account_id: str) -> dict[str, str]
 def _derive_effect_actions_and_blockers(eff: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     state = str(eff.get("state") or "")
     mode = str(eff.get("mode") or "")
+    kind = str(eff.get("effect_kind") or "cash_flow")
     blockers: list[str] = []
     if eff.get("last_error"):
         blockers.append(str(eff["last_error"]))
@@ -157,9 +159,21 @@ def _derive_effect_actions_and_blockers(eff: Mapping[str, Any]) -> tuple[list[st
     if state in _PROTECTED_INFLIGHT_STATES:
         blockers.append(f"effect is in protected state '{state}'")
         return [], blockers
+    if kind == "cash_holding_external_change":
+        return ["accept_current", "restore"], blockers
     if mode in {"futu_managed", "futu_auto"}:
-        return ["already_reflected", "accept_current"], blockers
-    return ["apply_delta", "already_reflected", "accept_current", "restore"], blockers
+        return [], blockers
+    return ["apply_delta", "already_reflected"], blockers
+
+
+def _effect_source_amount(eff: Mapping[str, Any]) -> Optional[str]:
+    source = eff.get("source") or {}
+    raw_amount = source.get("amount")
+    if raw_amount is None:
+        raw_amount = source.get("signed_amount")
+    if raw_amount is None:
+        raw_amount = eff.get("signed_amount")
+    return to_decimal_str(raw_amount, field_name="delta")
 
 
 def _format_effect_summary(eff: Mapping[str, Any]) -> dict[str, Any]:
@@ -173,7 +187,7 @@ def _format_effect_summary(eff: Mapping[str, Any]) -> dict[str, Any]:
         "status": str(eff.get("state") or ""),
         "mode": eff.get("mode"),
         "currency": source.get("currency") or eff.get("currency"),
-        "delta": to_decimal_str(source.get("amount"), field_name="delta"),
+        "delta": _effect_source_amount(eff),
         "broker": source.get("broker") or eff.get("broker"),
         "flow_date": source.get("flow_date") or eff.get("flow_date"),
         "preview_hash": eff.get("preview_hash"),
@@ -182,18 +196,156 @@ def _format_effect_summary(eff: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_futu_posting(args: Any) -> Optional[dict[str, str]]:
+def _build_futu_posting(args: Any) -> Optional[dict[str, Any]]:
     ref = getattr(args, "posting_reference", None)
     at = getattr(args, "posting_at", None)
-    if ref is None and at is None:
-        return None
-    if not ref or not at:
+    posted_date = getattr(args, "posted_date", None)
+    arrival_confirmed = bool(getattr(args, "arrival_confirmed", False))
+
+    if at is not None:
+        if posted_date is not None:
+            raise CliError(
+                "INVALID_ARGUMENTS",
+                "--posting-at and --posted-date cannot be combined",
+                exit_code=2,
+            )
+        if not str(ref or "").strip() or not str(at).strip():
+            raise CliError(
+                "INVALID_ARGUMENTS",
+                "--posting-reference and --posting-at must be provided together as non-empty values",
+                exit_code=2,
+            )
+        return {"reference": str(ref).strip(), "posted_at": str(at).strip()}
+
+    if posted_date is not None:
+        parsed_date = parse_iso_date(posted_date, flag_name="--posted-date").isoformat()
+        payload: dict[str, Any] = {
+            "posted_date": parsed_date,
+            "arrival_confirmed": arrival_confirmed,
+        }
+        if ref is not None and str(ref).strip():
+            payload["reference"] = str(ref).strip()
+        return payload
+
+    if arrival_confirmed:
         raise CliError(
             "INVALID_ARGUMENTS",
-            "--posting-reference and --posting-at must be provided together",
+            "--arrival-confirmed requires --posted-date",
             exit_code=2,
         )
-    return {"reference": str(ref).strip(), "posted_at": str(at).strip()}
+    if ref is not None:
+        raise CliError(
+            "INVALID_ARGUMENTS",
+            "--posting-reference requires --posting-at or --posted-date",
+            exit_code=2,
+        )
+    return None
+
+
+def _resolve_business_effect_action(args: Any) -> Optional[str]:
+    raw = getattr(args, "effect_action", None)
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if not cleaned:
+        raise CliError(
+            "INVALID_ARGUMENTS",
+            "--action cannot be empty; omit --action for pure Futu effects or choose apply_delta / already_reflected for manual effects",
+            exit_code=2,
+        )
+    if cleaned not in _BUSINESS_EFFECT_ACTIONS:
+        raise CliError(
+            "INVALID_ARGUMENTS",
+            f"unsupported --action {raw!r}; business entry accepts apply_delta or already_reflected",
+            exit_code=2,
+        )
+    return cleaned
+
+
+def _build_effect_target_changes(res: Mapping[str, Any]) -> tuple[list[dict[str, Any]], Optional[str]]:
+    target_rows = res.get("target_rows")
+    changes: list[dict[str, Any]] = []
+    if isinstance(target_rows, list) and target_rows:
+        for row in target_rows:
+            if not isinstance(row, Mapping):
+                continue
+            ident = row.get("identity") or {}
+            before = row.get("before") or {}
+            target = row.get("target") or {}
+            before_qty = parse_strict_decimal(before.get("quantity", 0), field_name="before_quantity")
+            target_qty_raw = row.get("target_quantity")
+            if target_qty_raw is None:
+                target_qty_raw = target.get("quantity", 0)
+            target_qty = parse_strict_decimal(target_qty_raw, field_name="target_quantity")
+            actual_delta = target_qty - before_qty
+            changes.append({
+                "account_id": str(ident.get("account") or target.get("account") or ""),
+                "broker": str(ident.get("broker") or target.get("broker") or ""),
+                "asset_id": str(ident.get("asset_id") or target.get("asset_id") or ""),
+                "currency": str(target.get("currency") or before.get("currency") or ""),
+                "before_quantity": canonical_holding_number(before_qty),
+                "actual_delta": canonical_holding_number(actual_delta),
+                "target_quantity": canonical_holding_number(target_qty),
+                "source_delta": to_decimal_str(row.get("delta"), field_name="source_delta"),
+                "target_source": row.get("target_source"),
+            })
+    elif res.get("mode") == "record_only":
+        return [], "0"
+
+    if not changes:
+        return [], "0" if res.get("mode") == "record_only" else None
+    if len(changes) == 1:
+        return changes, changes[0]["actual_delta"]
+    return changes, None
+
+
+def _pending_receipts_status() -> dict[str, Any]:
+    store = _readonly_effect_store()
+    pending_count = 0
+    if store is not None:
+        try:
+            pending_count = len(store.list_pending_receipts(limit=1000))
+        except Exception:
+            pending_count = 0
+    return {
+        "dispatched": False,
+        "pending_count": pending_count,
+        "dispatch_command": "mino admin audit receipts dispatch --confirm",
+        "note": "single-effect confirmation does not dispatch receipts; use batch dispatch or scan with separate authorization",
+    }
+
+
+def _render_effect_preview_table(envelope: Mapping[str, Any]) -> str:
+    data = envelope.get("data") or {}
+    changes = data.get("target_changes") or []
+    headers = ("ACCOUNT", "BROKER", "CCY", "BEFORE", "ACTUAL_DELTA", "TARGET")
+    rows = [
+        [
+            c["account_id"],
+            c["broker"],
+            c["currency"],
+            c["before_quantity"],
+            c["actual_delta"],
+            c["target_quantity"],
+        ]
+        for c in changes
+    ]
+    tbl = render_table(
+        headers,
+        rows,
+        right_align_columns=(3, 4, 5),
+        empty_message="(no balance target changes; record-only)",
+    )
+    meta_lines = render_key_values([
+        ("effect_id", data.get("effect_id")),
+        ("account_id", data.get("account_id")),
+        ("action", data.get("action")),
+        ("mode", data.get("mode")),
+        ("source_amount", data.get("source_amount")),
+        ("actual_delta", data.get("actual_delta")),
+        ("preview_hash", data.get("preview_hash")),
+    ])
+    return f"{meta_lines}\n\n{tbl}"
 
 
 # ========== Renderers ==========
@@ -861,7 +1013,7 @@ def _cmd_effect_show(args: argparse.Namespace, service: Any) -> CommandResult:
 def _cmd_effect_preview(args: argparse.Namespace, service: Any) -> CommandResult:
     account_id = require_single_account(args)
     effect_id = str(args.effect_id or "").strip()
-    action = str(args.effect_action or "").strip()
+    action = _resolve_business_effect_action(args)
     futu_posting = _build_futu_posting(args)
 
     cf_svc = service.cash_flow_api_service()
@@ -871,36 +1023,53 @@ def _cmd_effect_preview(args: argparse.Namespace, service: Any) -> CommandResult
         external_action=action,
         historical_apply=bool(args.historical_apply),
         futu_posting=futu_posting,
+        entry_surface="business",
     )
     eff_store = _readonly_effect_store()
     eff = eff_store.get_effect(effect_id) if eff_store is not None else {}
     source = (eff or {}).get("source") or {}
     allowed_actions, blockers = _derive_effect_actions_and_blockers(eff or {"state": "previewed"})
+    target_changes, actual_delta = _build_effect_target_changes(res)
+    source_amount = _effect_source_amount(eff or {})
+    affected_accounts = sorted(
+        {c["account_id"] for c in target_changes if c.get("account_id")}
+        or {account_id}
+    )
     return CommandResult(
         data={
             "effect_id": effect_id,
             "record_id": (eff or {}).get("record_id") or res.get("record_id"),
             "account_id": account_id,
+            "account_verified": True,
+            "affected_accounts": affected_accounts,
             "action": action,
+            "mode": res.get("mode"),
             "status": "previewed",
             "before": res.get("befores") or res.get("before"),
-            "delta": to_decimal_str(source.get("amount"), field_name="delta"),
+            "delta": source_amount,
+            "delta_meaning": "legacy_source_cash_flow_amount",
+            "source_amount": source_amount,
+            "actual_delta": actual_delta,
+            "target_changes": target_changes,
             "after": res.get("targets"),
             "currency": source.get("currency") or (eff or {}).get("currency"),
             "preview_hash": res.get("preview_hash"),
+            "historical_apply": bool(args.historical_apply),
             "allowed_actions": allowed_actions,
             "blockers": blockers,
             "warnings": list(res.get("warnings") or []),
+            **({"futu_posting": res["futu_posting"]} if res.get("futu_posting") else {}),
         },
         meta={"command": "mino cash-flow effect preview", "account_id": account_id, "dry_run": True},
         warnings=tuple(res.get("warnings") or ()),
+        table_renderer=_render_effect_preview_table,
     )
 
 
 def _cmd_effect_confirm(args: argparse.Namespace, service: Any) -> CommandResult:
     account_id = require_single_account(args)
     effect_id = str(args.effect_id or "").strip()
-    action = str(args.effect_action or "").strip()
+    action = _resolve_business_effect_action(args)
     preview_hash = str(args.preview_hash or "").strip()
     if not bool(args.confirm):
         raise CashFlowApiError(
@@ -924,6 +1093,7 @@ def _cmd_effect_confirm(args: argparse.Namespace, service: Any) -> CommandResult
         external_action=action,
         historical_apply=bool(args.historical_apply),
         futu_posting=futu_posting,
+        entry_surface="business",
     )
     eff = res.get("effect") or {}
     return CommandResult(
@@ -931,12 +1101,14 @@ def _cmd_effect_confirm(args: argparse.Namespace, service: Any) -> CommandResult
             "effect_id": effect_id,
             "record_id": eff.get("record_id"),
             "account_id": account_id,
+            "account_verified": True,
             "action": action,
             "status": eff.get("state") or "applied",
             "applied": True,
             "idempotent_replay": bool(res.get("idempotent_replay", False)),
             "preview_hash": preview_hash,
             "effect": _format_effect_summary(eff) if eff else None,
+            "receipts": _pending_receipts_status(),
         },
         meta={"command": "mino cash-flow effect confirm", "account_id": account_id, "dry_run": False},
     )
@@ -1124,39 +1296,46 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         CommandSchema(
             resource="cash-flow",
             action="effect preview",
-            description="Preview a cash-flow holding effect action and compute preview_hash.",
+            description="Preview a cash-flow holding effect action, actual balance deltas per affected account, and preview_hash. Omit --action for pure Futu effects.",
             mutating=False,
             requires_confirmation=False,
             parameters=(
-                ParameterSpec("account", ("--account",), "string", required=True, description="Owning account ID."),
+                ParameterSpec("account", ("--account",), "string", required=True, description="Owning/locating account ID."),
                 ParameterSpec("effect_id", ("--effect-id",), "string", required=True, description="Effect ID."),
-                ParameterSpec("action", ("--action",), "string", required=True, enum=_EFFECT_ACTIONS, description="Reconciliation action."),
-                ParameterSpec("posting_reference", ("--posting-reference",), "string", description="Broker posting reference (for Futu posting proof)."),
-                ParameterSpec("posting_at", ("--posting-at",), "string", description="Broker posting timestamp ISO-8601."),
-                ParameterSpec("historical_apply", ("--historical-apply",), "boolean", default=False, description="Allow historical apply if applicable."),
+                ParameterSpec("action", ("--action",), "string", required=False, enum=_BUSINESS_EFFECT_ACTIONS, description="Manual action (apply_delta or already_reflected). Omit for pure Futu effects."),
+                ParameterSpec("posted_date", ("--posted-date",), "date", description="Routine Futu arrival date (YYYY-MM-DD, pair with --arrival-confirmed)."),
+                ParameterSpec("arrival_confirmed", ("--arrival-confirmed",), "boolean", default=False, description="Confirm funds arrived for routine Futu posting."),
+                ParameterSpec("posting_reference", ("--posting-reference",), "string", description="Broker posting voucher reference (required for anomaly/voucher Futu proof)."),
+                ParameterSpec("posting_at", ("--posting-at",), "string", description="Broker posting timestamp ISO-8601 with timezone."),
+                ParameterSpec("historical_apply", ("--historical-apply",), "boolean", default=False, description="Allow historical apply if applicable (never overrides superseded versions)."),
             ),
-            response_schema={"type": "object", "required": ["effect_id", "status", "preview_hash", "before", "after"]},
-            examples=("mino cash-flow effect preview --account demo --effect-id eff_123 --action apply_delta --json",),
+            response_schema={"type": "object", "required": ["effect_id", "status", "preview_hash", "before", "after", "target_changes", "actual_delta"]},
+            examples=(
+                "mino cash-flow effect preview --account demo --effect-id eff_123 --action apply_delta --json",
+                "mino cash-flow effect preview --account demo --effect-id eff_futu --posted-date 2026-08-01 --arrival-confirmed --json",
+            ),
         )
     )
     registry.register_command(
         CommandSchema(
             resource="cash-flow",
             action="effect confirm",
-            description="Confirm and apply a previewed cash-flow holding effect (requires --confirm and --preview-hash).",
+            description="Confirm and apply a previewed cash-flow holding effect (requires --confirm and --preview-hash; does not batch-dispatch receipts).",
             mutating=True,
             requires_confirmation=True,
             parameters=(
-                ParameterSpec("account", ("--account",), "string", required=True, description="Owning account ID."),
+                ParameterSpec("account", ("--account",), "string", required=True, description="Owning/locating account ID."),
                 ParameterSpec("effect_id", ("--effect-id",), "string", required=True, description="Effect ID."),
-                ParameterSpec("action", ("--action",), "string", required=True, enum=_EFFECT_ACTIONS, description="Reconciliation action."),
+                ParameterSpec("action", ("--action",), "string", required=False, enum=_BUSINESS_EFFECT_ACTIONS, description="Manual action (apply_delta or already_reflected). Omit for pure Futu effects."),
                 ParameterSpec("preview_hash", ("--preview-hash",), "string", required=True, description="Preview hash from effect preview."),
-                ParameterSpec("posting_reference", ("--posting-reference",), "string", description="Broker posting reference."),
-                ParameterSpec("posting_at", ("--posting-at",), "string", description="Broker posting timestamp ISO-8601."),
+                ParameterSpec("posted_date", ("--posted-date",), "date", description="Routine Futu arrival date (YYYY-MM-DD, pair with --arrival-confirmed)."),
+                ParameterSpec("arrival_confirmed", ("--arrival-confirmed",), "boolean", default=False, description="Confirm funds arrived for routine Futu posting."),
+                ParameterSpec("posting_reference", ("--posting-reference",), "string", description="Broker posting voucher reference."),
+                ParameterSpec("posting_at", ("--posting-at",), "string", description="Broker posting timestamp ISO-8601 with timezone."),
                 ParameterSpec("historical_apply", ("--historical-apply",), "boolean", default=False, description="Allow historical apply."),
                 ParameterSpec("confirm", ("--confirm",), "boolean", required=True, default=False, description="Explicit confirmation flag."),
             ),
-            response_schema={"type": "object", "required": ["effect_id", "status", "applied", "preview_hash"]},
+            response_schema={"type": "object", "required": ["effect_id", "status", "applied", "preview_hash", "receipts"]},
             examples=("mino cash-flow effect confirm --account demo --effect-id eff_123 --action apply_delta --preview-hash <HASH> --confirm --json",),
         )
     )
@@ -1272,19 +1451,23 @@ def register_cash_flow_resource(
     p_ep = eff_sub.add_parser("preview", parents=[shared_parent], help="Preview a cash-flow holding effect action.")
     add_write_account_arg(p_ep, required=True)
     p_ep.add_argument("--effect-id", required=True, help="Effect ID.")
-    p_ep.add_argument("--action", dest="effect_action", required=True, choices=_EFFECT_ACTIONS, help="Effect action.")
-    p_ep.add_argument("--posting-reference", default=None, help="Broker posting reference.")
-    p_ep.add_argument("--posting-at", default=None, help="Broker posting timestamp.")
+    p_ep.add_argument("--action", dest="effect_action", default=None, help="Manual action: apply_delta or already_reflected (omit for pure Futu).")
+    p_ep.add_argument("--posted-date", default=None, help="Routine Futu arrival date (YYYY-MM-DD).")
+    p_ep.add_argument("--arrival-confirmed", action="store_true", default=False, help="Confirm funds arrived for routine Futu posting.")
+    p_ep.add_argument("--posting-reference", default=None, help="Broker posting voucher reference.")
+    p_ep.add_argument("--posting-at", default=None, help="Broker posting timestamp with timezone.")
     p_ep.add_argument("--historical-apply", action="store_true", default=False, help="Allow historical apply.")
     p_ep.set_defaults(handler=_cmd_effect_preview)
 
     p_ec = eff_sub.add_parser("confirm", parents=[shared_parent], help="Confirm a previewed cash-flow holding effect.")
     add_write_account_arg(p_ec, required=True)
     p_ec.add_argument("--effect-id", required=True, help="Effect ID.")
-    p_ec.add_argument("--action", dest="effect_action", required=True, choices=_EFFECT_ACTIONS, help="Effect action.")
+    p_ec.add_argument("--action", dest="effect_action", default=None, help="Manual action: apply_delta or already_reflected (omit for pure Futu).")
     p_ec.add_argument("--preview-hash", required=True, help="Preview hash from effect preview.")
-    p_ec.add_argument("--posting-reference", default=None, help="Broker posting reference.")
-    p_ec.add_argument("--posting-at", default=None, help="Broker posting timestamp.")
+    p_ec.add_argument("--posted-date", default=None, help="Routine Futu arrival date (YYYY-MM-DD).")
+    p_ec.add_argument("--arrival-confirmed", action="store_true", default=False, help="Confirm funds arrived for routine Futu posting.")
+    p_ec.add_argument("--posting-reference", default=None, help="Broker posting voucher reference.")
+    p_ec.add_argument("--posting-at", default=None, help="Broker posting timestamp with timezone.")
     p_ec.add_argument("--historical-apply", action="store_true", default=False, help="Allow historical apply.")
     p_ec.add_argument("--confirm", action="store_true", default=False, help="Explicit confirmation flag.")
     p_ec.set_defaults(handler=_cmd_effect_confirm)

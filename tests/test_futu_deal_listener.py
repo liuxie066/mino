@@ -1166,7 +1166,10 @@ def test_listener_compaction_leaves_same_account_non_listener_pending_failures_u
                    'cash_mmf': {'cash_observations': {'USD': 123}}, 'error': 'synthetic'}
         settle(store, item, payload)
         before[source] = store.get_futu_refresh(account='alice', request_id=source)
-        assert before[source]['state'] == 'pending'
+        # Item 24 / S1: manual_cli failures settle to terminal completed (result.success=False);
+        # om_durable failures remain pending for retry backoff. Listener compaction leaves both untouched.
+        expected_state = 'completed' if source == 'manual_cli' else 'pending'
+        assert before[source]['state'] == expected_state
         assert before[source]['result'] == payload
     settle(store, listener_item, result(positions=[{'quantity_changed': True}]))
     for source in before:

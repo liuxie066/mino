@@ -645,7 +645,7 @@ def test_cash_flow_effects_custom_path_scan_runs_receipts_compensation_and_stric
     # Malicious account downgraded safely
     comp_ev = next(i for i in res["incidents"] if i["error_code"] == "CASH_FLOW_EFFECT_COMPENSATION_PENDING")
     assert comp_ev["account"] is None
-    assert comp_ev["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --json"
+    assert comp_ev["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --all --json"
 
     # Zero canary leakage across entire JSON payload
     dumped = json.dumps(res)
@@ -2101,7 +2101,7 @@ def test_p1_3_p1_4_p1_5_launcher_readback_custom_override_quality_feishu_and_zer
         assert cli_main(["admin", "audit", "holdings", "cases", "--account", "lx", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["data"]["cases"] == []
 
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["data"]["effects"] == []
 
         assert cli_main(["cash-flow", "effect", "list", "--account", "lx", "--json"]) == 0
@@ -2111,13 +2111,11 @@ def test_p1_3_p1_4_p1_5_launcher_readback_custom_override_quality_feishu_and_zer
     finally:
         os.chmod(var_data, 0o755)
 
-    # P1-4 (SQLite): nonexistent --account returns partial + unavailable + ACCOUNT_NOT_FOUND warning (never ok/empty!)
-    assert cli_main(["quality", "status", "--account", "ghost", "--json"]) == 0
+    # P1-4 / Item 06 (SQLite): nonexistent --account fails closed with ACCOUNT_NOT_FOUND (never ok/empty!)
+    assert cli_main(["quality", "status", "--account", "ghost", "--json"]) == 1
     ghost_sq = json.loads(capsys.readouterr().out)
-    assert ghost_sq["status"] == "partial"
-    assert len(ghost_sq["data"]["checks"]) == 6
-    assert all(c["status"] == "unavailable" for c in ghost_sq["data"]["checks"])
-    assert any(w["code"] == "ACCOUNT_NOT_FOUND" for w in ghost_sq["warnings"])
+    assert ghost_sq["success"] is False
+    assert ghost_sq["error"]["code"] == "ACCOUNT_NOT_FOUND"
 
     # P1-4 (Feishu): NEVER calls FeishuStorage / list_account_sources; missing domains & missing accounts are unavailable!
     feishu_data = tmp_path / "feishu_only_data"
@@ -2134,11 +2132,14 @@ def test_p1_3_p1_4_p1_5_launcher_readback_custom_override_quality_feishu_and_zer
         raise AssertionError("FeishuStorage must NOT be constructed or called during read-only quality status")
 
     monkeypatch.setattr("src.feishu_storage.FeishuStorage.__init__", _forbid_feishu)
-    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-25", "--json"]) == 0
+    # Item 06: legacy --as-of is rejected
+    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-25", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "UNSUPPORTED_OPTION"
+
+    assert cli_main(["quality", "status", "--account", "lx", "--json"]) == 0
     fq_out = json.loads(capsys.readouterr().out)
     assert fq_out["success"] is True
     assert fq_out["status"] == "partial"
-    assert fq_out["data"]["expected_nav_date"] == "2026-12-25"
     checks_by_dom = {c["domain"]: c for c in fq_out["data"]["checks"]}
     assert checks_by_dom["holdings"]["status"] == "blocked"
     # Domains missing from quality/status.v1.json MUST be unavailable, NEVER ok!
@@ -2146,7 +2147,6 @@ def test_p1_3_p1_4_p1_5_launcher_readback_custom_override_quality_feishu_and_zer
         assert checks_by_dom[missing_dom]["status"] == "unavailable"
         assert checks_by_dom[missing_dom]["gaps"][0]["code"] == "QUALITY_DOMAIN_EVIDENCE_MISSING"
     assert any(w["code"] == "QUALITY_STATUS_ARTIFACT_FALLBACK" for w in fq_out["warnings"])
-    assert any(w["code"] == "QUALITY_ARTIFACT_AS_OF_MISMATCH" for w in fq_out["warnings"])
 
     # Feishu missing requested account -> partial + unavailable + ACCOUNT_NOT_IN_QUALITY_ARTIFACT warning
     assert cli_main(["quality", "status", "--account", "ghost", "--json"]) == 0
@@ -2167,7 +2167,7 @@ def test_p1_3_p1_4_p1_5_launcher_readback_custom_override_quality_feishu_and_zer
     # Zero-write on absent data_dir for holdings cases, cash-flow effects list, compensation list
     assert cli_main(["admin", "audit", "holdings", "cases", "--json"]) == 0
     capsys.readouterr()
-    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
     capsys.readouterr()
     assert cli_main(["admin", "audit", "compensation", "list", "--json"]) == 0
     capsys.readouterr()
@@ -2779,12 +2779,10 @@ def test_r3_p1_3_p1_4_p2_1_feishu_nav_readback_sqlite_quality_check_and_domains_
         account_id="lx", display_name="LX", base_currency="CNY"
     )
 
-    assert cli_main(["quality", "check", "--account", "ghost", "--json"]) == 0
+    assert cli_main(["quality", "check", "--account", "ghost", "--json"]) == 1
     ghost_out = json.loads(capsys.readouterr().out)
-    assert ghost_out["status"] == "partial"
-    assert any(w["code"] == "ACCOUNT_NOT_FOUND" and w["account_id"] == "ghost" for w in ghost_out["warnings"])
-    assert len(ghost_out["data"]["checks"]) == 6
-    assert all(c["status"] == "unavailable" for c in ghost_out["data"]["checks"])
+    assert ghost_out["success"] is False
+    assert ghost_out["error"]["code"] == "ACCOUNT_NOT_FOUND"
 
     # Write valid local quality/status.v1.json and confirm SQLite `quality check` consumes prices/fx evidence
     (sq_data / "quality" / "status.v1.json").write_text(
@@ -5870,7 +5868,7 @@ def test_r25_tb_prefix_truncated_flag_storage_override_readback_comp_lifecycle_i
     assert len(scan_incs) == 1
     assert scan_incs[0]["state"] == "resolved"
     scan_rb_cmd = scan_incs[0]["suggested_readback_cmd"]
-    assert scan_rb_cmd == "mino admin audit cash-flow effects list --json"
+    assert scan_rb_cmd == "mino admin audit cash-flow effects list --all --json"
 
     capsys.readouterr()
     assert cli_main(shlex.split(scan_rb_cmd)[1:]) == 0
@@ -5915,7 +5913,7 @@ def test_r26_scan_scope_redaction_sql_account_filter_global_pin_and_report_routi
     evil_store.finish_scan(evil_scan, status="failed", error="upstream: token=DUMMY")
 
     capsys.readouterr()
-    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
     evil_out = json.loads(capsys.readouterr().out)
     assert len(evil_out["data"]["scan_runs"]) == 1
     assert evil_out["data"]["scan_runs"][0]["scope"] == "scoped"
@@ -5940,7 +5938,7 @@ def test_r26_scan_scope_redaction_sql_account_filter_global_pin_and_report_routi
     all_inc_payload = IncidentService(data_dir=cf_all_dir).list_incidents()
     all_scan_inc = next(i for i in all_inc_payload["incidents"] if i["error_code"] == "CASH_FLOW_SCAN_FAILED")
     assert all_scan_inc["account"] is None
-    assert all_scan_inc["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --json"
+    assert all_scan_inc["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --all --json"
     capsys.readouterr()
     assert cli_main(shlex.split(all_scan_inc["suggested_readback_cmd"])[1:]) == 0
     all_rb_out = json.loads(capsys.readouterr().out)
@@ -6095,7 +6093,7 @@ def test_r27_camelcase_auth_token_redaction_global_scan_slot_reservation_and_sco
         assert http_by_scope[key] == expected_reason
 
     capsys.readouterr()
-    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+    assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
     rb_p1 = json.loads(capsys.readouterr().out)
     assert "DUMMY" not in json.dumps(rb_p1)
     rb_by_id = {r["scan_run_id"]: r["error_reason"] for r in rb_p1["data"]["scan_runs"]}
@@ -6263,7 +6261,7 @@ def test_r28_word_segment_secret_keys_sql_scope_trim_and_running_recovery(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        rc = cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"])
+        rc = cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"])
         assert rc == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
@@ -6292,7 +6290,7 @@ def test_r28_word_segment_secret_keys_sql_scope_trim_and_running_recovery(
         assert inc_neg[0]["error_reason"] == ctrl_err
 
         capsys.readouterr()
-        rc = cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"])
+        rc = cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"])
         assert rc == 0
         cli_neg = json.loads(capsys.readouterr().out)
         assert cli_neg["data"]["scan_runs"][0]["error_reason"] == ctrl_err
@@ -6481,7 +6479,7 @@ def test_r29_hyphenated_secret_keys_case_sensitive_scan_fingerprints_and_unicode
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -6512,7 +6510,7 @@ def test_r29_hyphenated_secret_keys_case_sensitive_scan_fingerprints_and_unicode
         assert inc_neg[0]["error_reason"] == ctrl_err
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_neg = json.loads(capsys.readouterr().out)
         assert cli_neg["data"]["scan_runs"][0]["error_reason"] == ctrl_err
 
@@ -6695,7 +6693,7 @@ def test_r30_subscripted_secret_keys_and_global_vs_account_all_fingerprints(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -6726,7 +6724,7 @@ def test_r30_subscripted_secret_keys_and_global_vs_account_all_fingerprints(
         assert inc_neg[0]["error_reason"] == ctrl_err
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_neg = json.loads(capsys.readouterr().out)
         assert cli_neg["data"]["scan_runs"][0]["error_reason"] == ctrl_err
 
@@ -6763,7 +6761,7 @@ def test_r30_subscripted_secret_keys_and_global_vs_account_all_fingerprints(
         "cash_flow_scan", "CASH_FLOW_SCAN_FAILED", "all"
     )
     assert init_by_acc["all"]["fingerprint"] != init_by_acc[None]["fingerprint"]
-    assert init_by_acc[None]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --json"
+    assert init_by_acc[None]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --all --json"
     assert init_by_acc["all"]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --account all --json"
     cursor_init = body_init["next_cursor"]
 
@@ -6857,7 +6855,7 @@ def test_r31_quoted_and_spaced_subscripts_and_real_scan_account_all_encoding(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -6888,7 +6886,7 @@ def test_r31_quoted_and_spaced_subscripts_and_real_scan_account_all_encoding(
         assert inc_neg[0]["error_reason"] == ctrl_err
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_neg = json.loads(capsys.readouterr().out)
         assert cli_neg["data"]["scan_runs"][0]["error_reason"] == ctrl_err
 
@@ -6942,7 +6940,7 @@ def test_r31_quoted_and_spaced_subscripts_and_real_scan_account_all_encoding(
     }
     assert set(scan_incs.keys()) == {None, "all", "alice"}
     assert len({i["fingerprint"] for i in scan_incs.values()}) == 3
-    assert scan_incs[None]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --json"
+    assert scan_incs[None]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --all --json"
     assert scan_incs["all"]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --account all --json"
     assert scan_incs["alice"]["suggested_readback_cmd"] == "mino admin audit cash-flow effects list --account alice --json"
 
@@ -7014,7 +7012,7 @@ def test_r32_bracket_inner_spaces_json_subscript_keys_and_reject_account_prefix(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7106,7 +7104,7 @@ def test_r33_quoted_inner_bracket_subscripts_and_quoted_key_inner_spaces(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7178,7 +7176,7 @@ def test_r34_generic_base_key_and_bounded_linear_path_scanner(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7254,7 +7252,7 @@ def test_r35_unicode_dot_paths_case_sensitive_account_fingerprints_and_non_finit
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7498,7 +7496,7 @@ def test_r36_uax31_combining_mark_paths_and_nav_explicit_global_isolation(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7667,7 +7665,7 @@ def test_r37_json_dotted_key_segments_and_zwnj_zwj_path_chars(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7740,7 +7738,7 @@ def test_r38_named_subscript_and_any_segment_sensitive_paths_with_linear_perf(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7824,7 +7822,7 @@ def test_r39_key_path_token_re_unicode_roots_and_escaped_subscript_quotes(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         cli_payload = json.loads(cli_raw)
@@ -7896,7 +7894,7 @@ def test_r40_underscore_root_paths_and_quoted_or_subscripted_financial_keys(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         assert "DUMMY" not in cli_raw, f"CLI leaked DUMMY for {raw_err!r}: {cli_raw}"
         assert "123.45" not in cli_raw, f"CLI leaked 123.45 for {raw_err!r}: {cli_raw}"
@@ -7975,7 +7973,7 @@ def test_r41_unicode_termination_spaced_financial_subscripts_and_numeric_formats
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in ("DUMMY", "123.45", ".45", "1.2e5", "e5"):
@@ -8048,7 +8046,7 @@ def test_r42_standalone_bracket_paths_and_currency_code_scientific_amounts(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in ("DUMMY", "123.45", ".45", "1.2e5", "e5"):
@@ -8129,7 +8127,7 @@ def test_r43_numeric_prefix_subscripts_trailing_dot_sci_quoted_financial_and_lau
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in ("DUMMY", "123.45", "1.2e5", "1.e+05", "1.e5", "100."):
@@ -8263,7 +8261,7 @@ def test_r44_escaped_subscript_keys_unicode_minus_spaced_sign_and_narrow_space_g
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in ("DUMMY", "123.45", "1.e+05", "234.56", "100."):
@@ -8349,7 +8347,7 @@ def test_r45_sandwiched_currency_accounting_parens_phone_order_and_fullwidth_dig
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in (
@@ -8452,7 +8450,7 @@ def test_r46_financial_kv_following_amount_fullwidth_punct_overlap_phone_and_kmb
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in (
@@ -8526,7 +8524,7 @@ def test_r47_tight_currency_suffix_and_financial_kv_phone_overlap(
         assert inc[0]["error_reason"] == expected_reason
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_scrubbed = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "", cli_raw)
         for forbidden in ("1,234.56", "0013", "8000", "500USD"):
@@ -8593,7 +8591,7 @@ def test_r48_phone_cjk_currency_bounds_nav_code_switch_and_default_data_dir_warn
                 assert forbidden not in http_scrubbed, f"HTTP leaked {forbidden!r}: {resp.text}"
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_payload = json.loads(cli_raw)
         assert len(cli_payload["data"]["scan_runs"]) == 1
@@ -8748,7 +8746,7 @@ def test_r49_phone_right_currency_code_boundary(
                 assert forbidden not in http_scrubbed, f"HTTP leaked {forbidden!r}: {resp.text}"
 
         capsys.readouterr()
-        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--json"]) == 0
+        assert cli_main(["admin", "audit", "cash-flow", "effects", "list", "--all", "--json"]) == 0
         cli_raw = capsys.readouterr().out
         cli_payload = json.loads(cli_raw)
         assert len(cli_payload["data"]["scan_runs"]) == 1
@@ -9336,29 +9334,24 @@ def test_sqlite_quality_nav_freshness_e2e_across_midnight_stale_missing_and_cli_
     assert cli_stale["data"]["summary"]["fresh_account_count"] == 0
     assert cli_stale["data"]["summary"]["stale_account_count"] == 0
 
-    # R1-3 & R1-8: explicit same-day --as-of 2026-12-30 matches expected_nav_date=2026-12-29 identically
-    svc_as_of = PortfolioService(storage=storage)
-    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
-    cli_same_day = json.loads(capsys.readouterr().out)
-    cli_same_day_by_dom = {c["domain"]: c for c in cli_same_day["data"]["checks"]}
-    assert cli_same_day["status"] == "partial"
-    assert cli_same_day_by_dom["nav"]["status"] == "blocked"
-    assert [b["code"] for b in cli_same_day_by_dom["nav"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
-    assert cli_same_day["data"]["summary"]["total_blockers"] == 1
-    assert cli_same_day["data"]["summary"]["blocked_account_count"] == 1
+    # Item 06: legacy --as-of is rejected on both status and check; current-state check matches status verdict
+    svc_cur = PortfolioService(storage=storage)
+    for act in ("status", "check"):
+        assert cli_main(["quality", act, "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_cur) == 2
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "UNSUPPORTED_OPTION"
 
-    assert cli_main(["quality", "check", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
-    cli_check_same_day = json.loads(capsys.readouterr().out)
-    assert cli_check_same_day["status"] == "partial"
-    assert [b["code"] for b in cli_check_same_day["data"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
-    assert cli_check_same_day["data"]["summary"]["total_blockers"] == 1
-    assert cli_check_same_day["data"]["summary"]["blocked_account_count"] == 1
+    assert cli_main(["quality", "check", "--account", "lx", "--json"], service=svc_cur) == 0
+    cli_check_cur = json.loads(capsys.readouterr().out)
+    assert cli_check_cur["status"] == "partial"
+    assert [b["code"] for b in cli_check_cur["data"]["blockers"]] == ["NAV_EVIDENCE_STALE"]
+    assert cli_check_cur["data"]["summary"]["total_blockers"] == 1
+    assert cli_check_cur["data"]["summary"]["blocked_account_count"] == 1
 
-    # R2-P2-1 / R1-8: --domains filtering boundary (prices,fx excludes nav blocker vs --domains nav includes it)
-    for extra_args in ([], ["--as-of", "2026-12-30"]):
+    # R2-P2-1 / R1-8: --domain / --domains filtering boundary (prices,fx excludes nav blocker vs nav includes it)
+    for flag in ("--domain", "--domains"):
         assert cli_main(
-            ["quality", "status", "--account", "lx", "--domains", "prices,fx", *extra_args, "--json"],
-            service=svc_as_of,
+            ["quality", "status", "--account", "lx", flag, "prices,fx", "--json"],
+            service=svc_cur,
         ) == 0
         cli_pf = json.loads(capsys.readouterr().out)
         assert cli_pf["status"] == "ok"
@@ -9371,8 +9364,8 @@ def test_sqlite_quality_nav_freshness_e2e_across_midnight_stale_missing_and_cli_
         assert cli_pf["data"]["summary"]["blocked_account_count"] == 0
 
         assert cli_main(
-            ["quality", "status", "--account", "lx", "--domains", "nav", *extra_args, "--json"],
-            service=svc_as_of,
+            ["quality", "status", "--account", "lx", flag, "nav", "--json"],
+            service=svc_cur,
         ) == 0
         cli_nav_only = json.loads(capsys.readouterr().out)
         assert cli_nav_only["status"] == "partial"
@@ -9383,22 +9376,13 @@ def test_sqlite_quality_nav_freshness_e2e_across_midnight_stale_missing_and_cli_
         assert cli_nav_only["data"]["summary"]["total_blockers"] == 1
         assert cli_nav_only["data"]["summary"]["blocked_account_count"] == 1
 
-    # R1-3: mismatched historical --as-of 2026-12-29 (expected_nav_date=2026-12-28) does NOT merge Dec 30's blocker
-    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-29", "--json"], service=svc_as_of) == 0
-    cli_hist = json.loads(capsys.readouterr().out)
-    cli_hist_by_dom = {c["domain"]: c for c in cli_hist["data"]["checks"]}
-    assert cli_hist["status"] == "ok"
-    assert cli_hist_by_dom["nav"]["status"] == "ok"
-    assert cli_hist_by_dom["nav"]["blockers"] == []
-    assert cli_hist["data"]["summary"]["total_blockers"] == 0
-
     # R1-3: fallback window derivation from observed_at_utc when extensions.pm.expected_nav_date is absent
     legacy_artifact = json.loads((data_dir / "quality" / "status.v1.json").read_text(encoding="utf-8"))
     for ds in legacy_artifact["datasets"]:
         if ds["dataset_id"] == "pm.nav":
             ds.pop("extensions", None)
     (data_dir / "quality" / "status.v1.json").write_text(json.dumps(legacy_artifact), encoding="utf-8")
-    assert cli_main(["quality", "status", "--account", "lx", "--as-of", "2026-12-30", "--json"], service=svc_as_of) == 0
+    assert cli_main(["quality", "status", "--account", "lx", "--json"], service=svc_cur) == 0
     cli_legacy_match = json.loads(capsys.readouterr().out)
     cli_legacy_nav = next(c for c in cli_legacy_match["data"]["checks"] if c["domain"] == "nav")
     assert cli_legacy_match["status"] == "partial"

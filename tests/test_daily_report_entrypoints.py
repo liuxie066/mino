@@ -103,6 +103,8 @@ def test_publish_daily_report_build_report_data_passes_account():
     finally:
         app_module.PortfolioService = old_service
 
+    from src.time_utils import bj_today
+
     assert bundle["account"] == "alice"
     assert bundle["run_id"] == "run-report-1"
     assert bundle["snapshot"]["run_id"] == "run-report-1"
@@ -118,6 +120,7 @@ def test_publish_daily_report_build_report_data_passes_account():
             "sync_futu_cash_mmf": False,
             "sync_futu_dry_run": True,
             "run_id": "run-report-1",
+            "nav_date": bj_today().isoformat(),
         }),
     ]
 
@@ -150,6 +153,8 @@ def test_publish_daily_report_futu_sync_defaults_to_dry_run():
     finally:
         app_module.PortfolioService = old_service
 
+    from src.time_utils import bj_today
+
     assert bundle["futu_sync_result"] == {"success": True, "dry_run": True}
     assert calls == [("daily_report_bundle", {
         "account": "alice",
@@ -161,6 +166,7 @@ def test_publish_daily_report_futu_sync_defaults_to_dry_run():
         "sync_futu_cash_mmf": True,
         "sync_futu_dry_run": True,
         "run_id": bundle["run_id"],
+        "nav_date": bj_today().isoformat(),
     })]
 
 

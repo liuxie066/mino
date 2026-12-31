@@ -2191,6 +2191,7 @@ class CashFlowApiService:
         external_action: Optional[str] = None,
         historical_apply: bool = False,
         futu_posting: Optional[Dict[str, str]] = None,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._assert_effect_account(effect_id, expected_account)
         effect_svc = self._get_effect_service()
@@ -2200,6 +2201,7 @@ class CashFlowApiService:
             historical_apply=historical_apply,
             futu_posting=futu_posting,
             require_explicit_manual_action=True,
+            entry_surface=entry_surface,
         )
 
     def confirm_effect(
@@ -2213,6 +2215,7 @@ class CashFlowApiService:
         historical_apply: bool = False,
         run_id: Optional[str] = None,
         futu_posting: Optional[Dict[str, str]] = None,
+        entry_surface: Optional[str] = None,
     ) -> Dict[str, Any]:
         self._assert_effect_account(effect_id, expected_account)
         if not confirm:
@@ -2237,6 +2240,7 @@ class CashFlowApiService:
             run_id=run_id,
             futu_posting=futu_posting,
             require_explicit_manual_action=True,
+            entry_surface=entry_surface,
         )
 
     def recover_effect(

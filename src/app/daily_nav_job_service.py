@@ -173,6 +173,11 @@ class DailyNavJobService:
         self,
         account: str,
         nav_date: date,
+        *,
+        explicit_named: bool = False,
+        overwrite_existing: bool = False,
+        allow_named_nav_disabled: bool = False,
+        include_disabled_accounts: bool = False,
     ) -> Optional[Dict[str, Any]]:
         if getattr(self.storage, "backend_name", None) != "sqlite":
             return None
@@ -184,7 +189,27 @@ class DailyNavJobService:
             return None
         status = str(meta.get("status") or "active")
         nav_enabled = bool(meta.get("nav_enabled", True))
-        if status == "archived" or not nav_enabled:
+        if status == "archived":
+            # Archived accounts allow historical revision of an existing row,
+            # but strictly forbid new formal NAV settlement (even under --include-disabled-accounts).
+            if overwrite_existing and explicit_named:
+                get_nav_on_date = getattr(self.storage, "get_nav_on_date", None)
+                if callable(get_nav_on_date) and get_nav_on_date(account, nav_date) is not None:
+                    return None
+            if include_disabled_accounts or (explicit_named and allow_named_nav_disabled):
+                return {
+                    "status": "account_archived_nav_forbidden",
+                    "success": False,
+                    "error_code": "ACCOUNT_ARCHIVED_NAV_FORBIDDEN",
+                    "account": account,
+                    "date": nav_date.isoformat(),
+                    "account_status": status,
+                    "nav_enabled": nav_enabled,
+                    "error": (
+                        f"archived account {account!r} forbids new formal NAV settlement; "
+                        "only historical query and existing-record revision are allowed"
+                    ),
+                }
             return {
                 "status": "skipped_account_disabled",
                 "success": True,
@@ -192,7 +217,19 @@ class DailyNavJobService:
                 "date": nav_date.isoformat(),
                 "account_status": status,
                 "nav_enabled": nav_enabled,
-                "reason": "archived" if status == "archived" else "nav_disabled",
+                "reason": "archived",
+            }
+        if not nav_enabled:
+            if include_disabled_accounts or (explicit_named and allow_named_nav_disabled):
+                return None
+            return {
+                "status": "skipped_account_disabled",
+                "success": True,
+                "account": account,
+                "date": nav_date.isoformat(),
+                "account_status": status,
+                "nav_enabled": nav_enabled,
+                "reason": "nav_disabled",
             }
         return None
 
@@ -292,6 +329,8 @@ class DailyNavJobService:
         run_quote_pool: RunQuotePool,
         valuation_ref: Optional[str],
         job_calendar: Any = None,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
     ) -> Dict[str, Any]:
         stage = "account_nav"
         try:
@@ -307,6 +346,11 @@ class DailyNavJobService:
                 nav_date=resolved_nav_date,
                 run_id=item_run_id,
             )
+            extra_run_kwargs: dict[str, Any] = {}
+            if reason is not None:
+                extra_run_kwargs["reason"] = reason
+            if expected_plan_sha256 is not None:
+                extra_run_kwargs["expected_plan_sha256"] = expected_plan_sha256
             result = self._account_runner(
                 target_account,
                 calendar=job_calendar,
@@ -323,6 +367,7 @@ class DailyNavJobService:
                 nav_write_context=write_context,
                 run_quote_pool=run_quote_pool,
                 valuation_ref=valuation_ref,
+                **extra_run_kwargs,
             )
             result.setdefault("account", target_account)
             result.setdefault("date", resolved_nav_date.isoformat())
@@ -418,6 +463,9 @@ class DailyNavJobService:
         operation_state_store: Any = None,
         gap_recovery_service: Any = None,
         enforce_target_mode_gate: bool = True,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        allow_named_nav_disabled: bool = False,
     ) -> Dict[str, Any]:
         from src.run_id import new_run_id
 
@@ -457,6 +505,9 @@ class DailyNavJobService:
                 operation_state_store=operation_state_store or self.operation_state_store,
                 gap_recovery_service=gap_recovery_service or self.gap_recovery_service,
                 enforce_target_mode_gate=enforce_target_mode_gate,
+                reason=reason,
+                expected_plan_sha256=expected_plan_sha256,
+                allow_named_nav_disabled=allow_named_nav_disabled,
             )
         except Exception as exc:
             if not hasattr(exc, "resolved_nav_date"):
@@ -659,8 +710,50 @@ class DailyNavJobService:
         operation_state_store: Any = None,
         gap_recovery_service: Any = None,
         enforce_target_mode_gate: bool = True,
+        reason: Optional[str] = None,
+        expected_plan_sha256: Optional[str] = None,
+        allow_named_nav_disabled: bool = False,
     ) -> Dict[str, Any]:
+        if overwrite_existing:
+            explicit_raw = accounts if accounts is not None else account
+            explicit_accounts = normalize_accounts(explicit_raw)
+            if (
+                not explicit_accounts
+                or len(explicit_accounts) != 1
+                or nav_date is None
+                or str(nav_date).strip() in ("", "auto")
+            ):
+                return {
+                    "success": False,
+                    "status": "failed",
+                    "error_code": "NAV_OVERWRITE_SCOPE_INVALID",
+                    "stage": "overwrite_preflight",
+                    "error": (
+                        "NAV overwrite requires exactly one explicit account and one explicit nav_date; "
+                        "batch or implicit-date overwrite is forbidden"
+                    ),
+                    "date": resolved_nav_date.isoformat(),
+                    "run_id": resolved_run_id,
+                    "dry_run": dry_run,
+                    "confirm": confirm,
+                    "items": [],
+                }
+
         calendar_info = job_calendar.explain(resolved_nav_date)
+        if not calendar_info.get("business_day") and force_non_business_day:
+            try:
+                latest_market_day = job_calendar.previous_business_day(before=resolved_nav_date)
+                calendar_info = {
+                    **calendar_info,
+                    "forced_non_business_day": True,
+                    "actual_market_date": latest_market_day.isoformat(),
+                }
+            except Exception:
+                calendar_info = {
+                    **calendar_info,
+                    "forced_non_business_day": True,
+                    "actual_market_date": None,
+                }
 
         if valuation_ref is not None:
             replay_accounts = normalize_accounts(account)
@@ -773,15 +866,19 @@ class DailyNavJobService:
 
         items_by_account: Dict[str, Dict[str, Any]] = {}
         ready_accounts: list[str] = []
+        explicit_named = account_result.get("source") == "input"
         for target_account in target_accounts:
-            if not include_disabled_accounts:
-                disabled_item = self._disabled_account_item(
-                    target_account,
-                    resolved_nav_date,
-                )
-                if disabled_item is not None:
-                    items_by_account[target_account] = disabled_item
-                    continue
+            disabled_item = self._disabled_account_item(
+                target_account,
+                resolved_nav_date,
+                explicit_named=explicit_named,
+                overwrite_existing=overwrite_existing,
+                allow_named_nav_disabled=allow_named_nav_disabled,
+                include_disabled_accounts=include_disabled_accounts,
+            )
+            if disabled_item is not None:
+                items_by_account[target_account] = disabled_item
+                continue
             precheck = self._precheck_account(
                 target_account=target_account,
                 resolved_nav_date=resolved_nav_date,
@@ -1214,6 +1311,8 @@ class DailyNavJobService:
                             run_quote_pool=run_quote_pool,
                             valuation_ref=(cap or {}).get("valuation_ref") if (not dry_run and confirm) else None,
                             job_calendar=job_calendar,
+                            reason=reason,
+                            expected_plan_sha256=expected_plan_sha256,
                         )
                         if recovery_result is not None:
                             settled["prior_recovery"] = recovery_result
@@ -1382,6 +1481,22 @@ class DailyNavJobService:
                                 }
                                 continue
 
+                        if (
+                            overwrite_existing
+                            and not dry_run
+                            and not str(expected_plan_sha256 or "").strip()
+                        ):
+                            items_by_account[target_account] = {
+                                "success": False,
+                                "status": "failed",
+                                "error_code": "NAV_OVERWRITE_PLAN_REQUIRED",
+                                "stage": "overwrite_preflight",
+                                "account": target_account,
+                                "date": resolved_nav_date.isoformat(),
+                                "error": "NAV overwrite write requires --expected-plan-sha256 from overwrite preview",
+                            }
+                            continue
+
                         items_by_account[target_account] = self._run_account(
                             target_account=target_account,
                             resolved_nav_date=resolved_nav_date,
@@ -1396,6 +1511,8 @@ class DailyNavJobService:
                             run_quote_pool=run_quote_pool,
                             valuation_ref=valuation_ref,
                             job_calendar=job_calendar,
+                            reason=reason,
+                            expected_plan_sha256=expected_plan_sha256,
                         )
                     except Exception as exc:
                         items_by_account[target_account] = {
@@ -1504,6 +1621,7 @@ class DailyNavJobService:
             "nav_history_duplicate",
             "recovery_required",
             "existing_nav_not_final",
+            "account_archived_nav_forbidden",
             "holdings_confirmation_required",
             "holdings_evidence_unavailable",
             "holdings_preflight_failed",

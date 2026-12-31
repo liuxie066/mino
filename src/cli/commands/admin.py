@@ -15,9 +15,10 @@ from src.maintenance.legacy_migration import (
 )
 
 from .. import admin_ops
-from ..formatting import render_key_values
+from ..formatting import render_key_values, render_table
 from ..runtime import CliError
 from ..schema import CommandSchema, ParameterSpec, SchemaRegistry
+from ..scope import StrictChoiceAction
 from . import CommandResult
 
 
@@ -26,11 +27,11 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def _normalize_legacy_args(args: argparse.Namespace) -> argparse.Namespace:
     """Build a Namespace carrying defaults expected by extracted admin_ops handlers."""
-    data = dict(vars(args))
+    data = {k: v for k, v in vars(args).items() if not k.startswith("_strict_seen_")}
     data["json"] = False  # Always let Mino CLI format the unified 1.0 envelope
     data.setdefault("account", None)
     data.setdefault("service_url", None)
-    data.setdefault("service_timeout", 0.5)
+    data.setdefault("service_timeout", None)
     data.setdefault("no_service", False)
     data.setdefault("require_service", False)
     data["debug_internal"] = bool(getattr(args, "debug", False))
@@ -41,6 +42,7 @@ def _wrap_admin_op(
     op_fn: Callable[[argparse.Namespace], Any],
     *,
     command_label: str,
+    suppress_debug_traceback: bool = False,
 ) -> Callable[[argparse.Namespace, Any], CommandResult]:
     def _handler(args: argparse.Namespace, _service: Any) -> CommandResult:
         ns = _normalize_legacy_args(args)
@@ -54,7 +56,32 @@ def _wrap_admin_op(
                     meta={"command": command_label, "admin_only": True},
                 )
             code = "CONFIRMATION_REQUIRED" if "confirm" in msg.lower() else "ADMIN_OPERATION_FAILED"
+            if suppress_debug_traceback:
+                raise CliError(code, msg or "admin operation aborted", exit_code=1) from None
             raise CliError(code, msg or "admin operation aborted", exit_code=1) from exc
+        except Exception as exc:
+            if not suppress_debug_traceback:
+                raise
+            from src.storage.protocol import UnsupportedStorageOperationError
+
+            if isinstance(exc, (CliError, UnsupportedStorageOperationError)):
+                raise
+            from src.app.feishu_events_ops import format_event_failure_summary
+
+            summary = format_event_failure_summary(
+                stage="config",
+                error_code="EVENT_OPERATION_FAILED",
+                exc=exc,
+            )
+            raise CliError(
+                summary["code"],
+                summary["error"],
+                exit_code=1,
+                details={
+                    "reason": summary["reason"],
+                    "exception_class": summary["exception_class"],
+                },
+            ) from None
 
         if isinstance(res, dict):
             if res.get("success") is False:
@@ -78,6 +105,8 @@ def _wrap_admin_op(
                     for k, v in res.items()
                     if k not in {"success", "error", "error_code", "code"}
                 }
+                if suppress_debug_traceback:
+                    raise CliError(err_code, err_msg, exit_code=1, details=details or None) from None
                 raise CliError(err_code, err_msg, exit_code=1, details=details or None)
             payload = {k: v for k, v in res.items() if k != "success"}
             return CommandResult(
@@ -85,13 +114,92 @@ def _wrap_admin_op(
                 meta={"command": command_label, "admin_only": True},
             )
         if isinstance(res, int) and res != 0:
-            raise CliError("ADMIN_OPERATION_FAILED", f"admin operation exited with code {res}", exit_code=res)
+            raise CliError("ADMIN_OPERATION_FAILED", f"admin operation exited with code {res}", exit_code=res) from None
         return CommandResult(
             data={"result": res},
             meta={"command": command_label, "admin_only": True},
         )
 
     return _handler
+
+
+def _cmd_admin_instance(args: argparse.Namespace, _service: Any) -> CommandResult:
+    ns = _normalize_legacy_args(args)
+    res = admin_ops.cmd_instance(ns)
+    if isinstance(res, dict) and res.get("success") is False:
+        err_code = str(res.get("code") or "INVALID_CONFIG_FILE")
+        err_msg = str(res.get("error") or "failed to resolve instance metadata")
+        details = {k: v for k, v in res.items() if k not in {"success", "error", "code"}}
+        raise CliError(err_code, err_msg, exit_code=1, details=details or None)
+    payload = {k: v for k, v in res.items() if k != "success"}
+    status = "partial" if payload.get("issues") else "ok"
+
+    def _render_instance(env_obj: dict[str, Any]) -> str:
+        d = env_obj.get("data") or {}
+        return render_key_values([
+            ("version", d.get("version")),
+            ("hostname", d.get("hostname")),
+            ("install_dir", d.get("install_dir")),
+            ("config_file", d.get("config_file")),
+            ("config_file_exists", d.get("config_file_exists")),
+            ("data_dir", d.get("data_dir")),
+            ("storage_backend", d.get("storage_backend")),
+            ("db_path", d.get("db_path")),
+            ("default_account", d.get("default_account")),
+            ("default_account_source", d.get("default_account_source")),
+            ("service_online_inferred", d.get("service_online_inferred")),
+        ])
+
+    return CommandResult(
+        data=payload,
+        meta={"command": "mino admin instance", "admin_only": True, "offline": True},
+        status=status,
+        table_renderer=_render_instance,
+    )
+
+
+def _cmd_admin_config_inspect(args: argparse.Namespace, _service: Any) -> CommandResult:
+    ns = _normalize_legacy_args(args)
+    res = admin_ops.cmd_config_inspect(ns)
+    if isinstance(res, dict) and res.get("code") in {
+        "INVALID_CONFIG_FILE",
+        "UNKNOWN_CONFIG_KEY",
+        "INVALID_ARGUMENTS",
+        "CONFLICTING_ENV_CONFIGURATION",
+    }:
+        err_code = str(res["code"])
+        exit_code = 2 if err_code in {"UNKNOWN_CONFIG_KEY", "INVALID_ARGUMENTS"} else 1
+        details = {k: v for k, v in res.items() if k not in {"success", "error", "code"}}
+        raise CliError(err_code, str(res.get("error") or err_code), exit_code=exit_code, details=details or None)
+
+    payload = {k: v for k, v in res.items() if k != "success"}
+    warnings = tuple(payload.get("warnings") or ())
+    status = "partial" if payload.get("issues") else "ok"
+
+    def _render_inspect_table(env_obj: dict[str, Any]) -> str:
+        vals = (env_obj.get("data") or {}).get("values") or {}
+        headers = ("KEY", "VALUE", "DEFAULT", "SOURCE", "STATUS", "OVERRIDDEN")
+        rows = []
+        for k, entry in vals.items():
+            if entry.get("sensitive"):
+                val_disp = "configured" if entry.get("configured") else "unset"
+                def_disp = "—"
+            else:
+                v = entry.get("value")
+                val_disp = "—" if v is None else v
+                dv = entry.get("default")
+                def_disp = "—" if dv is None else dv
+            overridden = ",".join(entry.get("overridden_sources") or ()) or "—"
+            rows.append([k, val_disp, def_disp, entry.get("source"), entry.get("status"), overridden])
+        return render_table(headers, rows, empty_message="(no explicit config keys)")
+
+    return CommandResult(
+        data=payload,
+        meta={"command": "mino admin config inspect", "admin_only": True, "scope": payload.get("scope")},
+        warnings=warnings,
+        status=status,
+        table_renderer=_render_inspect_table,
+    )
 
 
 def _cmd_admin_auth_status(args: argparse.Namespace, _service: Any) -> CommandResult:
@@ -514,13 +622,17 @@ def _add_service_args(subparser: argparse.ArgumentParser) -> None:
 
 def _add_nav_write_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--timeout", type=int, default=30, help="Price timeout seconds (default 30).")
+    subparser.add_argument("--price-timeout", dest="price_timeout", type=int, default=None, help="Price timeout seconds (default 30).")
+    subparser.add_argument("--execution", choices=("service", "direct"), default=None, help="Execution mode: service or direct.")
     subparser.add_argument("--nav-date", default=None, help="NAV date (YYYY-MM-DD).")
     subparser.add_argument("--dry-run", action="store_true", default=True, help="Preview only (default).")
     subparser.add_argument("--write", dest="dry_run", action="store_false", help="Write nav_history.")
     subparser.add_argument("--confirm", action="store_true", help="Required with --write.")
     overwrite_group = subparser.add_mutually_exclusive_group()
-    overwrite_group.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing NAV row.")
+    overwrite_group.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing NAV row (requires single explicit --account and --nav-date).")
     overwrite_group.add_argument("--no-overwrite", dest="overwrite", action="store_false", help=argparse.SUPPRESS)
+    subparser.add_argument("--expected-plan-sha256", default=None, help="SHA-256 hash from --overwrite preview required when writing an overwrite.")
+    subparser.add_argument("--reason", default=None, help="Non-empty audit reason required when modifying an existing NAV record.")
     subparser.add_argument("--use-bulk-persist", action="store_true", help="Use bulk persist path.")
     subparser.add_argument("--run-id", default=None, help="Operator-supplied run ID.")
     subparser.add_argument("--account", default=None, help="Account ID.")
@@ -551,7 +663,8 @@ def _register_schemas(registry: SchemaRegistry) -> None:
             )
         )
 
-    _reg("ls", "Show local configuration and environment summary (offline, zero network).", examples=("mino admin ls --json",))
+    _reg("instance", "Show offline instance version, host, install/config/data paths, backend, DB path, and default account.", examples=("mino admin instance --json",))
+    _reg("ls", "Show local configuration and environment summary (offline, zero network; legacy compat).", examples=("mino admin ls --json",))
     _reg(
         "config init",
         "Preview or create config.yaml without overwriting (byte-identical template when called without personal options; unified personal SQLite config when personal options are passed).",
@@ -573,7 +686,15 @@ def _register_schemas(registry: SchemaRegistry) -> None:
             "mino admin config init --account main --cutover-date 2026-12-27 --manual-only --apply --confirm --json",
         ),
     )
-    _reg("config inspect", "Show effective config values and sources (redacted by default).", examples=("mino admin config inspect --json",))
+    _reg(
+        "config inspect",
+        "Explain effective config values and sources (explicitly configured keys by default; pass --all for all supported keys; never discloses secrets).",
+        params=(
+            ParameterSpec("key", ("--key",), "string", description="Exact comma-separated config keys to inspect.", mutually_exclusive_group="inspect_scope"),
+            ParameterSpec("all", ("--all",), "boolean", default=False, description="Inspect all supported config keys.", mutually_exclusive_group="inspect_scope"),
+        ),
+        examples=("mino admin config inspect --json", "mino admin config inspect --all --json", "mino admin config inspect --key account,nav.accounts --json"),
+    )
     _reg("config doctor", "Validate deployment configuration.", examples=("mino admin config doctor --json",))
     _reg("config quality-preflight", "Validate quality token and account scope.", examples=("mino admin config quality-preflight --json",))
     _reg("config futu-preflight", "Read-only OpenD and Futu profile readiness check.", examples=("mino admin config futu-preflight --json",))
@@ -693,13 +814,15 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         )
 
     for job_act, desc, mut, conf in (
-        ("daily", "Calculate daily NAV and position distribution (dry-run by default).", True, True),
-        ("daily-job", "Run unified single/multi-account daily NAV job (dry-run by default).", True, True),
+        ("nav-summary", "Read-only single-account NAV and position distribution summary.", False, False),
+        ("nav-close", "Formal daily NAV settlement for explicit accounts or --all (dry-run by default).", True, True),
+        ("daily", "Calculate daily NAV and position distribution (dry-run by default; legacy compat).", True, True),
+        ("daily-job", "Run unified single/multi-account daily NAV job (dry-run by default; legacy compat).", True, True),
         ("init-nav", "Initialize first nav_history row for a new account (dry-run by default).", True, True),
-        ("nav-record", "Calculate and record NAV (dry-run by default).", True, True),
+        ("nav-record", "Calculate and record manual NAV (dry-run by default).", True, True),
         ("nav-duplicates", "Audit duplicate nav_history account/date rows.", False, False),
         ("nav-evidence", "Prepare immutable historical NAV valuation evidence.", True, True),
-        ("quality-refresh", "Rebuild and atomically publish local quality artifact.", True, False),
+        ("quality-refresh", "Rebuild and atomically publish local quality artifact (legacy compat).", True, False),
         ("report", "Preview report data (read-only).", False, False),
     ):
         _reg(f"job {job_act}", desc, mutating=mut, confirm=conf)
@@ -713,6 +836,95 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         ("futu", "Futu operational commands: accounts, sync, mmf-record, mmf-reconcile, mmf-publish."),
     ):
         _reg(f"audit {aud_act}", desc, mutating=True, confirm=True)
+
+    _reg(
+        "events status",
+        "Inspect local/config Feishu event ingress readiness for the selected scope (read-only, no Feishu request).",
+        mutating=False,
+        confirm=False,
+        params=(
+            ParameterSpec(
+                "scope",
+                ("--scope",),
+                "string",
+                required=True,
+                enum=("holdings", "holdings-and-cash-flow"),
+                description="Event ingress scope: holdings or holdings-and-cash-flow.",
+            ),
+        ),
+        examples=(
+            "mino admin events status --scope holdings --json",
+            "mino admin events status --scope holdings-and-cash-flow --json",
+        ),
+    )
+    _reg(
+        "events subscribe",
+        "Subscribe Feishu Bitable record-change events for the selected scope (requires --confirm).",
+        mutating=True,
+        confirm=True,
+        params=(
+            ParameterSpec(
+                "scope",
+                ("--scope",),
+                "string",
+                required=True,
+                enum=("holdings", "holdings-and-cash-flow"),
+                description="Event ingress scope: holdings or holdings-and-cash-flow.",
+            ),
+            ParameterSpec(
+                "confirm",
+                ("--confirm",),
+                "boolean",
+                default=False,
+                description="Explicit confirmation required for Feishu subscription mutation.",
+            ),
+        ),
+        examples=(
+            "mino admin events subscribe --scope holdings --confirm --json",
+            "mino admin events subscribe --scope holdings-and-cash-flow --confirm --json",
+        ),
+    )
+    _reg(
+        "events listen",
+        "Run the Feishu event long-connection listener and worker loop for the selected scope (requires --confirm).",
+        mutating=True,
+        confirm=True,
+        params=(
+            ParameterSpec(
+                "scope",
+                ("--scope",),
+                "string",
+                required=True,
+                enum=("holdings", "holdings-and-cash-flow"),
+                description="Event ingress scope: holdings or holdings-and-cash-flow.",
+            ),
+            ParameterSpec(
+                "confirm",
+                ("--confirm",),
+                "boolean",
+                default=False,
+                description="Explicit confirmation required to run listener workers.",
+            ),
+            ParameterSpec(
+                "poll_seconds",
+                ("--poll-seconds",),
+                "number",
+                default=1.0,
+                description="Inbox worker poll interval in seconds (CLI-only, no config source).",
+            ),
+            ParameterSpec(
+                "limit",
+                ("--limit",),
+                "integer",
+                default=100,
+                description="Maximum inbox items claimed per worker cycle (CLI-only, no config source).",
+            ),
+        ),
+        examples=(
+            "mino admin events listen --scope holdings --confirm --json",
+            "mino admin events listen --scope holdings-and-cash-flow --poll-seconds 1.0 --limit 100 --confirm --json",
+        ),
+    )
 
     _reg(
         "auth init",
@@ -754,8 +966,11 @@ def register_admin_resource(
     )
     admin_sub = p_admin.add_subparsers(dest="action", title="admin actions", metavar="<admin-action>")
 
-    # 1. ls
-    p_ls = admin_sub.add_parser("ls", parents=[shared_parent], help="Local configuration and environment summary (offline).")
+    # 1. instance & legacy ls
+    p_inst = admin_sub.add_parser("instance", parents=[shared_parent], help="Show offline instance identity, paths, backend, and default account.")
+    p_inst.set_defaults(handler=_cmd_admin_instance, needs_service=False)
+
+    p_ls = admin_sub.add_parser("ls", parents=[shared_parent], help="Local configuration and environment summary (offline; legacy compat).")
     p_ls.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_ls, command_label="mino admin ls"), needs_service=False)
 
     # 2. config {init, inspect, doctor, quality-preflight, futu-preflight, scheduled-scope}
@@ -773,10 +988,11 @@ def register_admin_resource(
     p_cfg_init.add_argument("--confirm", action="store_true")
     p_cfg_init.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_config_init, command_label="mino admin config init"), needs_service=False)
 
-    p_cfg_insp = cfg_sub.add_parser("inspect", parents=[shared_parent], help="Show effective config values and sources.")
-    p_cfg_insp.add_argument("--keys", default=None)
-    p_cfg_insp.add_argument("--show-secrets", action="store_true")
-    p_cfg_insp.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_config_inspect, command_label="mino admin config inspect"), needs_service=False)
+    p_cfg_insp = cfg_sub.add_parser("inspect", parents=[shared_parent], help="Explain effective config values and sources (explicit keys by default; --all for full table).")
+    p_cfg_insp.add_argument("--key", default=None, help="Exact comma-separated config keys to inspect.")
+    p_cfg_insp.add_argument("--keys", default=None, help=argparse.SUPPRESS)
+    p_cfg_insp.add_argument("--all", dest="all_keys", action="store_true", default=False, help="List all supported config keys.")
+    p_cfg_insp.set_defaults(handler=_cmd_admin_config_inspect, needs_service=False)
 
     p_cfg_doc = cfg_sub.add_parser("doctor", parents=[shared_parent], help="Validate deployment configuration.")
     p_cfg_doc.add_argument("--require-futu", action="store_true")
@@ -891,9 +1107,35 @@ def register_admin_resource(
             p_act.add_argument("--wait", type=float, default=10.0, help="Seconds to wait for /login HTTP 200 readiness.")
         p_act.set_defaults(handler=_cmd_admin_service_web(web_act), needs_service=False)
 
-    # 8. job {daily, daily-job, init-nav, nav-record, nav-duplicates, nav-evidence, quality-refresh, report}
+    # 8. job {nav-summary, nav-close, daily, daily-job, init-nav, nav-record, nav-duplicates, nav-evidence, nav-holdings-evidence, nav-coverage, nav-recover, quality-refresh, report}
     p_job = admin_sub.add_parser("job", parents=[shared_parent], help="Scheduled NAV, quality-refresh, and report jobs.")
     job_sub = p_job.add_subparsers(dest="subaction", metavar="<job-action>")
+
+    p_jns = job_sub.add_parser("nav-summary", parents=[shared_parent], help="Read-only NAV and position distribution for one account.")
+    p_jns.add_argument("--account", required=True, help="Single explicit account ID.")
+    p_jns.add_argument("--nav-date", default=None, help="NAV date (YYYY-MM-DD, default Beijing today).")
+    p_jns.add_argument("--execution", choices=("service", "direct"), default=None, help="Execution mode: service or direct.")
+    p_jns.add_argument("--price-timeout", dest="price_timeout", type=int, default=30, help="Price timeout seconds (default 30).")
+    p_jns.add_argument("--run-id", default=None, help="Optional run ID for tracing.")
+    p_jns.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_nav_summary, command_label="mino admin job nav-summary"), needs_service=False)
+
+    p_jnc = job_sub.add_parser("nav-close", parents=[shared_parent], help="Formal daily NAV settlement (dry-run by default).")
+    nc_scope = p_jnc.add_mutually_exclusive_group(required=True)
+    nc_scope.add_argument("--account", default=None, help="One or more comma-separated account IDs within nav.accounts.")
+    nc_scope.add_argument("--all", dest="all_accounts", action="store_true", default=False, help="Close all active nav-enabled accounts in nav.accounts.")
+    p_jnc.add_argument("--nav-date", default=None, help="NAV date (YYYY-MM-DD; default previous business day).")
+    p_jnc.add_argument("--dry-run", action="store_true", default=True, help="Preview only (default).")
+    p_jnc.add_argument("--write", dest="dry_run", action="store_false", help="Write official final NAV.")
+    p_jnc.add_argument("--confirm", action="store_true", help="Required with --write.")
+    p_jnc.add_argument("--overwrite", action="store_true", default=False, help="Overwrite existing NAV row (requires single explicit --account and --nav-date).")
+    p_jnc.add_argument("--expected-plan-sha256", default=None, help="SHA-256 hash from --overwrite preview required when writing an overwrite.")
+    p_jnc.add_argument("--reason", default=None, help="Non-empty audit reason required when modifying an existing NAV record.")
+    p_jnc.add_argument("--allow-non-business-day", action="store_true", default=False, help="Allow non-business-day settlement (requires explicit --nav-date).")
+    p_jnc.add_argument("--valuation-ref", default=None, help="Replay valuation evidence ref (requires single explicit --account and --nav-date).")
+    p_jnc.add_argument("--execution", choices=("service", "direct"), default=None, help="Execution mode: service or direct.")
+    p_jnc.add_argument("--price-timeout", dest="price_timeout", type=int, default=30, help="Price timeout seconds (default 30).")
+    p_jnc.add_argument("--run-id", default=None, help="Optional run ID for tracing.")
+    p_jnc.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_nav_close, command_label="mino admin job nav-close"), needs_service=False)
 
     p_jd = job_sub.add_parser("daily", parents=[shared_parent], help="Calculate daily NAV and position distribution (dry-run by default).")
     _add_nav_write_args(p_jd)
@@ -902,6 +1144,8 @@ def register_admin_resource(
 
     p_jdj = job_sub.add_parser("daily-job", parents=[shared_parent], help="Run unified single/multi-account daily NAV job.")
     p_jdj.add_argument("--timeout", type=int, default=30)
+    p_jdj.add_argument("--price-timeout", dest="price_timeout", type=int, default=None)
+    p_jdj.add_argument("--execution", choices=("service", "direct"), default=None)
     p_jdj.add_argument("--nav-date", default=None)
     p_jdj.add_argument("--run-date", default=None)
     p_jdj.add_argument("--accounts", default=None)
@@ -910,10 +1154,42 @@ def register_admin_resource(
     p_jdj.add_argument("--write", dest="dry_run", action="store_false")
     p_jdj.add_argument("--confirm", action="store_true")
     p_jdj.add_argument("--overwrite", action="store_true")
+    p_jdj.add_argument("--expected-plan-sha256", default=None)
+    p_jdj.add_argument("--reason", default=None)
     p_jdj.add_argument("--use-bulk-persist", action="store_true")
-    p_jdj.add_argument("--sync-futu-cash-mmf", action="store_true")
-    p_jdj.add_argument("--sync-futu-dry-run", dest="sync_futu_dry_run", action="store_true", default=None)
-    p_jdj.add_argument("--sync-futu-write", dest="sync_futu_dry_run", action="store_false")
+    p_jdj.add_argument(
+        "--sync-futu-cash-mmf",
+        action="store_true",
+        help=(
+            "Optional legacy pre-NAV Futu sync (sync_futu_dry_run defaults to None here, "
+            "resolving to dry-run in preview and write under --write --confirm): "
+            "in dry-run runs sync_cash_and_mmf(dry_run=True); under --write --confirm, "
+            "accounts configured in futu.profiles run full Futu portfolio sync "
+            "(sync_portfolio: securities + cash/MMF/pending), while unprofiled accounts "
+            "attempt sync_cash_and_mmf(dry_run=False) (still failing closed on real OpenD "
+            "without a configured profile)."
+        ),
+    )
+    p_jdj.add_argument(
+        "--sync-futu-dry-run",
+        dest="sync_futu_dry_run",
+        action="store_true",
+        default=None,
+        help=(
+            "Force dry-run for the optional pre-NAV Futu sync (sync_cash_and_mmf(dry_run=True); "
+            "rejected by daily-job holdings preflight when combined with --write --confirm)."
+        ),
+    )
+    p_jdj.add_argument(
+        "--sync-futu-write",
+        dest="sync_futu_dry_run",
+        action="store_false",
+        help=(
+            "Explicitly set sync_futu_dry_run=False for the optional pre-NAV Futu sync when "
+            "--write --confirm is set (runs full sync_portfolio for accounts in futu.profiles; "
+            "attempts sync_cash_and_mmf(dry_run=False) otherwise)."
+        ),
+    )
     p_jdj.add_argument("--force-non-business-day", action="store_true")
     p_jdj.add_argument("--include-disabled-accounts", action="store_true")
     p_jdj.add_argument("--run-id", default=None)
@@ -1072,15 +1348,15 @@ def register_admin_resource(
     p_ah_ev = ah_sub.add_parser("events", parents=[shared_parent], help="Feishu holdings event ingress.")
     ah_ev_sub = p_ah_ev.add_subparsers(dest="holdings_events_cmd", metavar="<op>")
     p_ah_ev_s = ah_ev_sub.add_parser("status", parents=[shared_parent])
-    p_ah_ev_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_status, command_label="mino admin audit holdings events status"), needs_service=False)
+    p_ah_ev_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_status, command_label="mino admin audit holdings events status", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
     p_ah_ev_sub = ah_ev_sub.add_parser("subscribe", parents=[shared_parent])
     p_ah_ev_sub.add_argument("--confirm", action="store_true")
-    p_ah_ev_sub.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_subscribe, command_label="mino admin audit holdings events subscribe"), needs_service=False)
+    p_ah_ev_sub.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_subscribe, command_label="mino admin audit holdings events subscribe", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
     p_ah_ev_l = ah_ev_sub.add_parser("listen", parents=[shared_parent])
     p_ah_ev_l.add_argument("--confirm", action="store_true")
     p_ah_ev_l.add_argument("--poll-seconds", type=float, default=1.0)
     p_ah_ev_l.add_argument("--limit", type=int, default=100)
-    p_ah_ev_l.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_listen, command_label="mino admin audit holdings events listen"), needs_service=False)
+    p_ah_ev_l.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_holdings_events_listen, command_label="mino admin audit holdings events listen", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
 
     # 9b. audit cash-flow
     p_acf = aud_sub.add_parser("cash-flow", parents=[shared_parent], help="Cash-flow ledger maintenance and effects workflow.")
@@ -1116,27 +1392,36 @@ def register_admin_resource(
     p_es.add_argument("--account", default=None)
     p_es.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_effects_scan, command_label="mino admin audit cash-flow effects scan"), needs_service=False)
 
-    p_el = eff_sub.add_parser("list", parents=[shared_parent])
-    p_el.add_argument("--account", default=None)
+    p_el = eff_sub.add_parser("list", parents=[shared_parent], help="List cash-flow effects for one account (--account) or across all accounts (--all).")
+    p_el_scope = p_el.add_mutually_exclusive_group(required=True)
+    p_el_scope.add_argument("--account", default=None, help="Filter by account ID.")
+    p_el_scope.add_argument("--all", dest="all_accounts", action="store_true", default=False, help="List across all accounts.")
     p_el.add_argument("--all-versions", action="store_true")
     p_el.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_effects_list, command_label="mino admin audit cash-flow effects list"), needs_service=False)
 
-    p_esh = eff_sub.add_parser("show", parents=[shared_parent])
+    p_esh = eff_sub.add_parser("show", parents=[shared_parent], help="Show one cash-flow effect (pass --account to verify ownership).")
+    p_esh.add_argument("--account", default=None, help="Expected owning account ID for ownership verification.")
     p_esh.add_argument("--effect-id", required=True)
     p_esh.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_effects_show, command_label="mino admin audit cash-flow effects show"), needs_service=False)
 
-    p_ep = eff_sub.add_parser("preview", parents=[shared_parent])
+    p_ep = eff_sub.add_parser("preview", parents=[shared_parent], help="Preview one cash-flow effect (requires --account to verify ownership).")
+    p_ep.add_argument("--account", required=True, help="Expected owning account ID for ownership verification.")
     p_ep.add_argument("--effect-id", required=True)
-    p_ep.add_argument("--external-action", choices=("accept_current", "restore", "apply_delta", "already_reflected"))
+    p_ep.add_argument("--external-action", default=None, help="Action: apply_delta, already_reflected, accept_current, or restore (omit for pure Futu).")
+    p_ep.add_argument("--posted-date", default=None, help="Routine Futu arrival date (YYYY-MM-DD).")
+    p_ep.add_argument("--arrival-confirmed", action="store_true", default=False, help="Confirm funds arrived for routine Futu posting.")
     p_ep.add_argument("--futu-entry-ref")
     p_ep.add_argument("--futu-posted-at")
     p_ep.add_argument("--historical-apply", action="store_true")
     p_ep.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_cash_flow_effects_preview, command_label="mino admin audit cash-flow effects preview"), needs_service=False)
 
-    p_ec = eff_sub.add_parser("confirm", parents=[shared_parent])
+    p_ec = eff_sub.add_parser("confirm", parents=[shared_parent], help="Confirm one previewed cash-flow effect (requires --account; does not batch-dispatch receipts).")
+    p_ec.add_argument("--account", required=True, help="Expected owning account ID for ownership verification.")
     p_ec.add_argument("--effect-id", required=True)
     p_ec.add_argument("--preview-hash", required=True)
-    p_ec.add_argument("--external-action", choices=("accept_current", "restore", "apply_delta", "already_reflected"))
+    p_ec.add_argument("--external-action", default=None, help="Action: apply_delta, already_reflected, accept_current, or restore (omit for pure Futu).")
+    p_ec.add_argument("--posted-date", default=None, help="Routine Futu arrival date (YYYY-MM-DD).")
+    p_ec.add_argument("--arrival-confirmed", action="store_true", default=False, help="Confirm funds arrived for routine Futu posting.")
     p_ec.add_argument("--futu-entry-ref")
     p_ec.add_argument("--futu-posted-at")
     p_ec.add_argument("--historical-apply", action="store_true")
@@ -1203,15 +1488,15 @@ def register_admin_resource(
     p_ae = aud_sub.add_parser("events", parents=[shared_parent], help="Combined Feishu Bitable event ingress.")
     ae_sub = p_ae.add_subparsers(dest="events_cmd", metavar="<op>")
     p_ae_s = ae_sub.add_parser("status", parents=[shared_parent])
-    p_ae_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_status, command_label="mino admin audit events status"), needs_service=False)
+    p_ae_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_status, command_label="mino admin audit events status", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
     p_ae_sub = ae_sub.add_parser("subscribe", parents=[shared_parent])
     p_ae_sub.add_argument("--confirm", action="store_true")
-    p_ae_sub.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_subscribe, command_label="mino admin audit events subscribe"), needs_service=False)
+    p_ae_sub.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_subscribe, command_label="mino admin audit events subscribe", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
     p_ae_l = ae_sub.add_parser("listen", parents=[shared_parent])
     p_ae_l.add_argument("--confirm", action="store_true")
     p_ae_l.add_argument("--poll-seconds", type=float, default=1.0)
     p_ae_l.add_argument("--limit", type=int, default=100)
-    p_ae_l.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_listen, command_label="mino admin audit events listen"), needs_service=False)
+    p_ae_l.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_events_listen, command_label="mino admin audit events listen", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
 
     # 9e. audit compensation
     p_ac = aud_sub.add_parser("compensation", parents=[shared_parent], help="Durable compensation tasks.")
@@ -1230,8 +1515,15 @@ def register_admin_resource(
     p_af_a = af_sub.add_parser("accounts", parents=[shared_parent])
     p_af_a.add_argument("--market", required=True, choices=("US", "HK"))
     p_af_a.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_futu_accounts, command_label="mino admin audit futu accounts"), needs_service=False)
-    p_af_s = af_sub.add_parser("sync", parents=[shared_parent])
-    p_af_s.add_argument("--account", default=None)
+    p_af_s = af_sub.add_parser("sync", parents=[shared_parent], help="Synchronize Futu holdings and/or cash/MMF balances (dry-run by default; requires explicit --account).")
+    p_af_s.add_argument("--account", required=True, help="Explicit target account ID.")
+    p_af_s.add_argument(
+        "--scope",
+        action=StrictChoiceAction,
+        choices=("all", "cash-mmf"),
+        default="all",
+        help="Sync scope: all (securities + cash/MMF/pending, default) or cash-mmf (cash/MMF/pending only; never syncs securities).",
+    )
     p_af_s.add_argument("--dry-run", action="store_true", default=True)
     p_af_s.add_argument("--write", dest="dry_run", action="store_false")
     p_af_s.add_argument("--confirm", action="store_true")
@@ -1239,11 +1531,15 @@ def register_admin_resource(
     _add_service_args(p_af_s)
     p_af_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_futu_sync, command_label="mino admin audit futu sync"), needs_service=False)
 
-    p_af_mr = af_sub.add_parser("mmf-record", parents=[shared_parent])
-    p_af_mc = af_sub.add_parser("mmf-reconcile", parents=[shared_parent])
+    p_af_mr = af_sub.add_parser("mmf-record", parents=[shared_parent], help="Preview or record an App MMF transfer receipt (snapshot-id optional on preview, required on --confirm).")
+    p_af_mc = af_sub.add_parser(
+        "mmf-reconcile",
+        parents=[shared_parent],
+        help="List eligible OpenD MMF settlement candidates in preview (snapshot-id optional on preview); pass explicit --snapshot-id, --flow-id, and --confirm to reconcile (never scores, pre-selects, or auto-publishes).",
+    )
     for fp in (p_af_mr, p_af_mc):
         fp.add_argument("--account", required=True)
-        fp.add_argument("--snapshot-id", required=True)
+        fp.add_argument("--snapshot-id", default=None, help="Verified balance snapshot ID (optional on preview; required on --confirm).")
         fp.add_argument("--receipt-id", required=True)
         fp.add_argument("--confirm", action="store_true")
         fp.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_futu_mmf_receipt, command_label="mino admin audit futu mmf"), needs_service=False)
@@ -1257,12 +1553,32 @@ def register_admin_resource(
     p_af_mc.add_argument("--clearing-date", required=True)
     p_af_mc.add_argument("--flow-id", action="append", default=[])
 
-    p_af_mp = af_sub.add_parser("mmf-publish", parents=[shared_parent])
+    p_af_mp = af_sub.add_parser("mmf-publish", parents=[shared_parent], help="Preview or publish shared MMF valuation evidence (--confirm re-reads live evidence and verifies readback).")
     p_af_mp.add_argument("--account", required=True)
     p_af_mp.add_argument("--confirm", action="store_true")
     p_af_mp.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_futu_mmf_publish, command_label="mino admin audit futu mmf-publish"), needs_service=False)
 
-    # 10. auth {init, status}
+    # 10. events {status, subscribe, listen} (unified entrypoint with required --scope)
+    p_ev = admin_sub.add_parser("events", parents=[shared_parent], help="Unified Feishu Bitable event ingress (requires explicit --scope).")
+    ev_sub = p_ev.add_subparsers(dest="subaction", metavar="<events-action>")
+
+    p_ev_s = ev_sub.add_parser("status", parents=[shared_parent], help="Inspect local/config event ingress status for the selected scope.")
+    p_ev_s.add_argument("--scope", required=True, action=StrictChoiceAction, choices=("holdings", "holdings-and-cash-flow"), help="Event ingress scope.")
+    p_ev_s.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_admin_events_status, command_label="mino admin events status", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
+
+    p_ev_sub = ev_sub.add_parser("subscribe", parents=[shared_parent], help="Subscribe Feishu Bitable record-change events for the selected scope.")
+    p_ev_sub.add_argument("--scope", required=True, action=StrictChoiceAction, choices=("holdings", "holdings-and-cash-flow"), help="Event ingress scope.")
+    p_ev_sub.add_argument("--confirm", action="store_true")
+    p_ev_sub.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_admin_events_subscribe, command_label="mino admin events subscribe", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
+
+    p_ev_l = ev_sub.add_parser("listen", parents=[shared_parent], help="Run Feishu Bitable event listener for the selected scope.")
+    p_ev_l.add_argument("--scope", required=True, action=StrictChoiceAction, choices=("holdings", "holdings-and-cash-flow"), help="Event ingress scope.")
+    p_ev_l.add_argument("--confirm", action="store_true")
+    p_ev_l.add_argument("--poll-seconds", type=float, default=1.0)
+    p_ev_l.add_argument("--limit", type=int, default=100)
+    p_ev_l.set_defaults(handler=_wrap_admin_op(admin_ops.cmd_admin_events_listen, command_label="mino admin events listen", suppress_debug_traceback=True), needs_service=False, redact_debug_output=True)
+
+    # 11. auth {init, status}
     p_auth = admin_sub.add_parser("auth", parents=[shared_parent], help="Manage Mino login credentials.")
     auth_sub = p_auth.add_subparsers(dest="subaction", metavar="<auth-action>")
     p_auth_init = auth_sub.add_parser("init", parents=[shared_parent], help="Interactively initialize login account in auth.sqlite3.")

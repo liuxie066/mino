@@ -327,7 +327,8 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
             debug=debug,
         )
 
-    debug = bool(getattr(args, "debug", debug))
+    redact_debug_output = bool(getattr(args, "redact_debug_output", False))
+    debug = False if redact_debug_output else bool(getattr(args, "debug", debug))
     configure_runtime_logging(debug=debug)
 
     try:
@@ -335,7 +336,12 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
     except Exception as exc:
         mapped = map_exception(exc)
         out_fmt = "json" if _wants_json_from_raw_argv(raw_argv) else "table"
-        return _emit_error(mapped, output_format=out_fmt, debug=debug, exc_info=exc)
+        return _emit_error(
+            mapped,
+            output_format=out_fmt,
+            debug=debug,
+            exc_info=None if redact_debug_output else exc,
+        )
 
     handler = getattr(args, "handler", None)
     if handler is None:
@@ -364,6 +370,7 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
 
     needs_service = bool(getattr(args, "needs_service", True))
     suppress_handler_stdout = bool(getattr(args, "suppress_handler_stdout", True))
+    effective_debug = False if redact_debug_output else debug
 
     previous_env: dict[str, Optional[str]] = {}
     try:
@@ -387,7 +394,7 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
         }
         previous_env = apply_runtime_env_overrides(args)
         if suppress_handler_stdout:
-            with suppress_stdout(debug=debug):
+            with suppress_stdout(debug=effective_debug):
                 if needs_service:
                     active_service = service if service is not None else create_portfolio_service(args)
                 else:
@@ -405,8 +412,8 @@ def main(argv: Optional[Sequence[str]] = None, *, service: Any = None) -> int:
             mapped,
             output_format=output_format,
             command=command_name,
-            debug=debug,
-            exc_info=exc,
+            debug=effective_debug,
+            exc_info=None if redact_debug_output else exc,
         )
     finally:
         restore_runtime_env_overrides(previous_env)

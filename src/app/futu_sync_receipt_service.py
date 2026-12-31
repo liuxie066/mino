@@ -116,8 +116,11 @@ class FutuSyncReceiptService:
     @staticmethod
     def build_message(sync_result: dict[str, Any]) -> str:
         success = bool(sync_result.get("success"))
+        scope = str(sync_result.get("scope") or "").strip().lower()
         summary = sync_result.get("summary") or {}
-        cash_mmf = sync_result.get("cash_mmf") or {}
+        cash_mmf = sync_result.get("cash_mmf") or (
+            sync_result if scope == "cash-mmf" else {}
+        )
         stages = sync_result.get("stages") or cash_mmf.get("stages") or {}
         fields: list[tuple[str, Any]] = []
         if not success:
@@ -225,7 +228,10 @@ class FutuSyncReceiptService:
                 f"{failed_stage} 阶段可能已部分写入，请先 dry-run 复核",
             ))
         if not success:
-            fields.append(("下一步", _futu_dry_run_command(sync_result.get("account"))))
+            fields.append((
+                "下一步",
+                _futu_dry_run_command(sync_result.get("account"), scope=scope),
+            ))
 
         changed = [
             item for item in (sync_result.get("positions") or [])
@@ -250,7 +256,7 @@ class FutuSyncReceiptService:
 
         return render_receipt(
             title=sync_result.get("account") or "-",
-            receipt_type="富途持仓同步",
+            receipt_type="富途现金/货基同步" if scope == "cash-mmf" else "富途持仓同步",
             status="✅ 成功" if success else "❌ 失败",
             fields=fields,
             sections=[
@@ -308,7 +314,9 @@ def _stage_rows(stages: Any) -> list[str]:
     return rows
 
 
-def _futu_dry_run_command(account: Any) -> str:
+def _futu_dry_run_command(account: Any, *, scope: str = "") -> str:
     value = str(account or "").strip()
     account_arg = f" --account {shlex.quote(value)}" if value else ""
+    if scope == "cash-mmf":
+        return f"mino admin audit futu sync{account_arg} --scope cash-mmf --dry-run --json"
     return f"pm futu sync{account_arg} --dry-run --json"

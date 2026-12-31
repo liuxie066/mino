@@ -3,16 +3,153 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
-from typing import Any
+from typing import Any, Mapping
 
 from .._json import canonical_json
 from ._receipt_tx import insert_operation_receipt_tx
 
 
+def is_legacy_failed_manual_cli_row(row: Mapping[str, Any]) -> bool:
+    """Identify pre-S1 manual_cli rows settled as failed while left in state='pending'.
+
+    Un-attempted pending manual_cli rows (attempt_count=0, result=None, last_error=None)
+    and recovered in-flight rows (result=None, last_error=None) return False.
+    Non-manual sources (om_durable, futu_listener) always return False.
+    """
+    if str(row.get("source") or "").strip().lower() != "manual_cli":
+        return False
+    if str(row.get("state") or "").strip().lower() != "pending":
+        return False
+    parsed = row.get("result")
+    if parsed is None and row.get("result_json") is not None:
+        try:
+            parsed = json.loads(row["result_json"])
+        except Exception:
+            parsed = None
+    if isinstance(parsed, Mapping) and parsed.get("success") is False:
+        return True
+    if row.get("last_error") is not None and int(row.get("attempt_count") or 0) > 0:
+        return True
+    return False
+
+
+def _finalize_legacy_failed_manual_cli_tx(
+    conn: Any,
+    now_iso: str,
+    *,
+    account: str | None = None,
+) -> int:
+    """Transition legacy failed manual_cli pending rows to terminal state='completed' in place."""
+    if account is not None:
+        rows = conn.execute(
+            """
+            SELECT account, request_id, state, source, attempt_count, result_json, last_error
+            FROM futu_refresh_inbox
+            WHERE account = ? AND source = 'manual_cli' AND state = 'pending'
+              AND (result_json IS NOT NULL OR last_error IS NOT NULL)
+            """,
+            (account,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT account, request_id, state, source, attempt_count, result_json, last_error
+            FROM futu_refresh_inbox
+            WHERE source = 'manual_cli' AND state = 'pending'
+              AND (result_json IS NOT NULL OR last_error IS NOT NULL)
+            """
+        ).fetchall()
+    updated = 0
+    for row in rows:
+        row_dict = dict(row)
+        if not is_legacy_failed_manual_cli_row(row_dict):
+            continue
+        cur = conn.execute(
+            """
+            UPDATE futu_refresh_inbox
+            SET state = 'completed', updated_at = ?
+            WHERE account = ? AND request_id = ? AND source = 'manual_cli' AND state = 'pending'
+            """,
+            (now_iso, row_dict["account"], row_dict["request_id"]),
+        )
+        updated += int(cur.rowcount or 0)
+    return updated
+
+
+class FutuRefreshInflightConflictError(ValueError):
+    """Raised when a manual_cli sync admission conflicts with an existing in-flight request."""
+
+    def __init__(self, *, account: str, request_id: str, inflight_request_id: str, inflight_state: str):
+        self.account = account
+        self.request_id = request_id
+        self.inflight_request_id = inflight_request_id
+        self.inflight_state = inflight_state
+        super().__init__(
+            f"account {account!r} already has an in-flight manual sync request "
+            f"{inflight_request_id!r} (state={inflight_state}); "
+            f"cannot admit a different request_id={request_id!r} until it finishes"
+        )
+
+
 class FutuRefreshMixin:
+    def find_inflight_futu_refresh(
+        self,
+        *,
+        account: str,
+        exclude_request_id: str | None = None,
+        sources: tuple[str, ...] = ("manual_cli",),
+    ) -> dict[str, Any] | None:
+        if not sources:
+            return None
+        placeholders = ", ".join("?" for _ in sources)
+        params: list[Any] = [account, *sources]
+        sql = (
+            f"SELECT * FROM futu_refresh_inbox "
+            f"WHERE account = ? AND state IN ('pending', 'running') AND source IN ({placeholders})"
+        )
+        if exclude_request_id is not None:
+            sql += " AND request_id != ?"
+            params.append(exclude_request_id)
+        sql += " ORDER BY created_at, request_id"
+        conn_ctx = self._connect() if self.read_only else self._connect_inbox_accept()
+        with conn_ctx as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        for row in rows:
+            item = dict(row)
+            raw = item.pop("result_json", None)
+            item["result"] = json.loads(raw) if raw is not None else None
+            if is_legacy_failed_manual_cli_row(item):
+                continue
+            return item
+        return None
+
     def accept_futu_refresh(self, *, account: str, request_id: str, source: str = "om_durable") -> None:
         now = self.now_factory().isoformat()
         with self._connect_inbox_accept() as conn:
+            if source == "manual_cli":
+                conn.execute("BEGIN IMMEDIATE")
+                _finalize_legacy_failed_manual_cli_tx(conn, now, account=account)
+                existing = conn.execute(
+                    "SELECT request_id, state FROM futu_refresh_inbox WHERE account = ? AND request_id = ?",
+                    (account, request_id),
+                ).fetchone()
+                if existing is not None:
+                    return
+                inflight = conn.execute(
+                    """
+                    SELECT request_id, state FROM futu_refresh_inbox
+                    WHERE account = ? AND source = 'manual_cli' AND state IN ('pending', 'running')
+                    ORDER BY created_at, request_id LIMIT 1
+                    """,
+                    (account,),
+                ).fetchone()
+                if inflight is not None:
+                    raise FutuRefreshInflightConflictError(
+                        account=account,
+                        request_id=request_id,
+                        inflight_request_id=str(inflight["request_id"]),
+                        inflight_state=str(inflight["state"]),
+                    )
             conn.execute(
                 """
                 INSERT INTO futu_refresh_inbox(
@@ -27,6 +164,8 @@ class FutuRefreshMixin:
         """Only call under worker lifetime ownership, with no sync in flight."""
         now = self.now_factory().isoformat()
         with self._connect_inbox_accept() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _finalize_legacy_failed_manual_cli_tx(conn, now)
             conn.execute(
                 """
                 UPDATE futu_refresh_inbox SET state = 'pending',
@@ -39,6 +178,7 @@ class FutuRefreshMixin:
         now = self.now_factory().isoformat()
         with self._connect_inbox_accept() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            _finalize_legacy_failed_manual_cli_tx(conn, now)
             from ._futu_listener_mixin import reconcile_listener_tasks
             reconcile_listener_tasks(conn, mode, mappings or {}, now)
             blocked = conn.execute("SELECT 1 FROM futu_refresh_inbox WHERE source='om_durable' AND state!='completed' LIMIT 1").fetchone()
@@ -116,6 +256,13 @@ class FutuRefreshMixin:
                     now=now.isoformat(),
                 )
             delay = (1, 5, 15, 60)[min(int(row["attempt_count"]) - 1, 3)]
+            # manual_cli requests are terminal on failure (state='completed' with result.success=False);
+            # om_durable and futu_listener retain retry backoff (state='pending').
+            next_state = (
+                "completed"
+                if (success or row["source"] == "manual_cli")
+                else "pending"
+            )
             conn.execute(
                 """
                 UPDATE futu_refresh_inbox SET state = ?, result_json = ?,
@@ -123,9 +270,10 @@ class FutuRefreshMixin:
                 WHERE account = ? AND request_id = ? AND state = 'running'
                 """,
                 (
-                    "completed" if success else "pending", canonical_json(stored_result),
+                    next_state, canonical_json(stored_result),
                     None if success else str(result.get("error") or "sync unsuccessful"),
-                    (now + timedelta(minutes=delay)).isoformat(), now.isoformat(),
+                    now.isoformat() if next_state == "completed" else (now + timedelta(minutes=delay)).isoformat(),
+                    now.isoformat(),
                     account, request_id,
                 ),
             )

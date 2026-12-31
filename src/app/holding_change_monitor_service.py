@@ -194,7 +194,13 @@ class HoldingChangeMonitorService:
                         if outcome.get("status") in {"scope_changed", "uninitialized"}:
                             valid = False
                 except Exception as exc:
-                    print(f"holdings change monitor worker: {exc}", file=sys.stderr)
+                    from src.app.feishu_events_ops import safe_exception_class
+
+                    print(
+                        f"holdings change monitor worker cycle failed (exception={safe_exception_class(exc)})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 stop_event.wait(poll_seconds)
         finally:
             self.store.configure_holding_monitor(self.scope_key, settings=self.settings.scope_settings(), enabled=False)

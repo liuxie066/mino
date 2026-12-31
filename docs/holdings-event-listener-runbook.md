@@ -56,10 +56,18 @@ Hong Kong stock-name policies described below.
 - Deleted or already-disappeared records are retained as audited no-ops.
 - Delivery is at-least-once. `header.event_id` plus the full payload digest is
   the transport deduplication and collision boundary.
-- `mino admin audit events status` is local/config evidence only. It deliberately reports
-  remote subscription and connection health as unverified. The legacy
-  `mino admin audit holdings events ...` interface remains available for holdings-only
-  compatibility but is not the combined service entry point.
+- `mino admin events status|subscribe|listen --scope holdings|holdings-and-cash-flow`
+  is the unified CLI entry point (with explicit `--scope`, retaining `--confirm`,
+  `--poll-seconds` default `1.0`, and `--limit` default `100` with no config
+  source). Subscriptions operate at the Feishu Drive Bitable file level: if
+  `holdings` and `cash_flow` share a Base file, `--scope holdings` subscription
+  stops because file-level subscription exceeds holdings-only authorization.
+  Listener execution acquires per-target exclusive locks so overlapping listeners
+  cannot stack. `mino admin audit events status` is local/config evidence only and
+  deliberately reports remote subscription and connection health as unverified.
+  Both existing `mino admin audit events ...` (fixed combined scope, used by
+  service units) and `mino admin audit holdings events ...` (fixed holdings-only
+  scope) remain available without adding required parameters.
 
 ## Preconditions
 

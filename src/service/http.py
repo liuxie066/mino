@@ -49,6 +49,8 @@ class NavRecordRequest(BaseModel):
     overwrite_existing: bool = False
     use_bulk_persist: bool = False
     run_id: Optional[str] = None
+    reason: Optional[str] = None
+    expected_plan_sha256: Optional[str] = None
 
 
 class DailyReportBundleRequest(BaseModel):
@@ -62,6 +64,8 @@ class DailyReportBundleRequest(BaseModel):
     sync_futu_cash_mmf: bool = False
     sync_futu_dry_run: Optional[bool] = None
     run_id: Optional[str] = None
+    reason: Optional[str] = None
+    expected_plan_sha256: Optional[str] = None
 
 
 class FutuHoldingsSyncRequest(BaseModel):
@@ -91,6 +95,9 @@ class DailyNavJobRequest(BaseModel):
     futu_sync_accounts: Optional[Any] = None
     pre_failed_futu_accounts: Optional[Any] = None
     now_utc: Optional[str] = None
+    reason: Optional[str] = None
+    expected_plan_sha256: Optional[str] = None
+    allow_named_nav_disabled: Optional[bool] = None
 
 
 class ValuationEvidenceRequest(BaseModel):

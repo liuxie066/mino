@@ -57,14 +57,20 @@ delivery. The existing durable compensation log owns compensation task state.
 
    ```bash
    mino admin audit cash-flow review --json
-   mino admin audit cash-flow effects preview --effect-id ID \
+   mino admin audit cash-flow effects list --all --json
+   mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
      --external-action apply_delta --json
    mino admin audit cash-flow effects confirm \
-     --effect-id ID --preview-hash HASH \
+     --account ACCOUNT --effect-id ID --preview-hash HASH \
      --external-action apply_delta --confirm
    mino admin audit cash-flow effects record-only --effect-id ID --confirm
    mino admin audit cash-flow effects audit --account ACCOUNT --json
    ```
+
+   Note: `effects list` requires `--account` or `--all`; `effects preview` and
+   `effects confirm` require `--account` (verified against effect ownership),
+   explicit `--external-action` for manual cash-flow effects, and a
+   same-entry `preview_hash` (bound to `entry_surface` and `--historical-apply`).
 
 8. Only after strict schema check and all account audits pass, enable the NAV,
    Futu, and 15-minute Cash Flow timers.
@@ -122,9 +128,9 @@ confirmation. The proof requires a verified sync whose balance read started
 after the posting. Confirmation records the flow for share accounting.
 
 ```bash
-mino admin audit cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
   --futu-entry-ref REFERENCE --futu-posted-at '2026-11-17T13:00:00+08:00' --json
-mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --account ACCOUNT --effect-id ID --preview-hash HASH \
   --futu-entry-ref REFERENCE --futu-posted-at '2026-11-17T13:00:00+08:00' --confirm
 ```
 
@@ -132,14 +138,14 @@ For a non-Futu cash-flow effect, declare whether the current manual CASH
 holding already includes the event:
 
 ```bash
-mino admin audit cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
   --external-action apply_delta --json
-mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --account ACCOUNT --effect-id ID --preview-hash HASH \
   --external-action apply_delta --confirm
 
-mino admin audit cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
   --external-action already_reflected --json
-mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --account ACCOUNT --effect-id ID --preview-hash HASH \
   --external-action already_reflected --confirm
 ```
 
@@ -153,14 +159,14 @@ scanner records it as a terminal audit baseline and does not block NAV. The
 legacy actions below remain only for old unresolved external-change effects:
 
 ```bash
-mino admin audit cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
   --external-action accept_current --json
-mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --account ACCOUNT --effect-id ID --preview-hash HASH \
   --external-action accept_current --confirm
 
-mino admin audit cash-flow effects preview --effect-id ID \
+mino admin audit cash-flow effects preview --account ACCOUNT --effect-id ID \
   --external-action restore --json
-mino admin audit cash-flow effects confirm --effect-id ID --preview-hash HASH \
+mino admin audit cash-flow effects confirm --account ACCOUNT --effect-id ID --preview-hash HASH \
   --external-action restore --confirm
 ```
 

@@ -1237,11 +1237,17 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     monkeypatch.setenv("PM_STORAGE_BACKEND", "sqlite")
     app_config.reload_config()
 
-    svc = PortfolioService(storage=storage)
+    from datetime import UTC, datetime
+
+    svc = PortfolioService(
+        storage=storage,
+        now_utc_factory=lambda: datetime(2026, 1, 2, 1, 0, tzinfo=UTC),
+    )
 
     # Run all 6 commands across the New Year holiday window (2025-12-31 .. 2026-01-02)
-    # 1a. quality status as-of 2026-01-02 (previous weekday is 2026-01-01, latest NAV is 2026-01-02)
-    #     and as-of 2026-01-02 with only 2025-12-31 on acct-b? Let's seed acct-b only on 2025-12-31!
+    # 1a. quality status/check evaluate current date (no --as-of); simulate Beijing today = 2026-01-02 09:00 CST
+    import src.app.business_calendar_service as cal_mod
+    monkeypatch.setattr(cal_mod, "bj_today", lambda: date(2026, 1, 2))
     _seed_nav(
         storage,
         account="acct-b",
@@ -1251,7 +1257,13 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
         nav="1.000000",
     )
 
-    rc_qs = cli_main(["quality", "status", "--account", "acct-b", "--as-of", "2026-01-02", "--json"], service=svc)
+    # Legacy --as-of must be explicitly rejected (never silently ignored)
+    rc_asof = cli_main(["quality", "status", "--account", "acct-b", "--as-of", "2026-01-02", "--json"], service=svc)
+    asof_out = json.loads(capsys.readouterr().out)
+    assert rc_asof == 2
+    assert asof_out["error"]["code"] == "UNSUPPORTED_OPTION"
+
+    rc_qs = cli_main(["quality", "status", "--account", "acct-b", "--json"], service=svc)
     qs_out = json.loads(capsys.readouterr().out)
     assert rc_qs == 0
     assert qs_out["data"]["calendar_basis"] == "offline_weekday_heuristic"
@@ -1262,7 +1274,7 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     assert any(g["code"] == "UNVERIFIED_WEEKDAY_GAP" and g["confirmed"] is False for g in nav_check["gaps"])
     assert any(w["code"] == "OFFLINE_CALENDAR_UNVERIFIED" for w in qs_out["warnings"])
 
-    rc_qc = cli_main(["quality", "check", "--account", "acct-b", "--as-of", "2026-01-02", "--json"], service=svc)
+    rc_qc = cli_main(["quality", "check", "--account", "acct-b", "--json"], service=svc)
     qc_out = json.loads(capsys.readouterr().out)
     assert rc_qc == 0
     assert qc_out["data"]["blockers"] == []
@@ -1307,7 +1319,7 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     )
     app_config.reload_config()
 
-    rc_qs_hol = cli_main(["quality", "status", "--account", "acct-b", "--as-of", "2026-01-02", "--json"], service=svc)
+    rc_qs_hol = cli_main(["quality", "status", "--account", "acct-b", "--json"], service=svc)
     qs_hol = json.loads(capsys.readouterr().out)
     assert rc_qs_hol == 0
     assert qs_hol["data"]["calendar_basis"] == "offline_configured_holidays"
@@ -1325,8 +1337,8 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     # 3. Subprocess check with unreachable FUTU_OPEND_PORT=1 completes in seconds with zero DB creation
     env_unreachable = {**env, "FUTU_OPEND_HOST": "127.0.0.1", "FUTU_OPEND_PORT": "1"}
     t0 = time.monotonic()
-    sub_qs = _run_mino(["quality", "status", "--all", "--as-of", "2026-01-02", "--json"], env=env_unreachable, timeout=15)
-    sub_qc = _run_mino(["quality", "check", "--all", "--as-of", "2026-01-02", "--json"], env=env_unreachable, timeout=15)
+    sub_qs = _run_mino(["quality", "status", "--all", "--json"], env=env_unreachable, timeout=15)
+    sub_qc = _run_mino(["quality", "check", "--all", "--json"], env=env_unreachable, timeout=15)
     elapsed = time.monotonic() - t0
     assert sub_qs.returncode == 0, sub_qs.stderr
     assert sub_qc.returncode == 0, sub_qc.stderr

@@ -31,11 +31,21 @@ If full Futu holdings sync is enabled:
 ./mino admin audit futu sync --account demo --json
 ```
 
-`mino admin audit futu sync` is dry-run by default. It projects Futu `cn_cash/us_cash/hk_cash`
+`mino admin audit futu sync` is dry-run by default and supports `--scope all`
+(default: securities, `CNY-CASH`, `CNY-MMF`, and `CNY-FUTU-PENDING`) or
+`--scope cash-mmf` (`CNY-CASH`, `CNY-MMF`, and `CNY-FUTU-PENDING` only; never
+syncs securities in preview or write, and runs directly locally rather than via
+HTTP `/api/v1/futu/holdings/sync`). It projects Futu `cn_cash/us_cash/hk_cash`
 into the account's `CNY-CASH` holding with evidenced FX and synchronizes the
-separate MMF holding, stock/ETF and long/short option positions. Run it
-independently before `daily-job` so the account is reconciled even when NAV
-skips an existing date.
+separate MMF holding, plus stock/ETF and long/short option positions under
+`--scope all`. Run `--scope all --write --confirm` independently before
+`daily-job` so the account is reconciled even when NAV skips an existing date.
+Only `--scope all` produces the full `holdings_digest` capture required by
+formal NAV (`nav-close` / `daily-job` / `morning-resume`); a `--scope cash-mmf --write --confirm`
+write replaces `futu_sync_receipts/<account>/latest.json` without
+`holdings_digest` (`position_snapshot_included=false`), so formal NAV requires
+a subsequent `--scope all --write --confirm` run. Asynchronous `mino sync submit` / `mino sync run`
+supports `--scope all` only and explicitly rejects `--scope cash-mmf`.
 
 A real write sends a success/failure receipt from the configured Feishu
 app (`receipt.bot="mino"`). Dry-runs do not send. Check `receipt.status` in JSON output;

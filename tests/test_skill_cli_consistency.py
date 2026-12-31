@@ -791,6 +791,31 @@ def test_real_cli_invariants_behind_skill_risk_rules():
     ne_flags = {flag for a in ne_parser._actions for flag in a.option_strings}
     assert {"--write", "--confirm", "--expected-digest"} <= ne_flags
 
+    # 5. Mino CLI 28-item invariants documented in SKILL.md & docs/skill-operations.md.
+    sync_submit_schema = registry.render_command_schema("sync", "submit", cli_version=cli_version)
+    sync_submit_params = {p["name"]: p for p in sync_submit_schema["parameters"]}
+    assert sync_submit_params["broker"]["required"] is False
+    assert sync_submit_params["request_id"]["required"] is True
+    assert sync_submit_params["scope"]["enum"] == ["all", "cash-mmf"]
+
+    q_refresh_schema = registry.render_command_schema("quality", "refresh", cli_version=cli_version)
+    q_refresh_flags = {flag for p in q_refresh_schema["parameters"] for flag in p["flags"]}
+    assert not (q_refresh_flags & {"--account", "--accounts", "--group", "--domain", "--domains", "--all"})
+
+    insp_schema = registry.render_command_schema("admin", "config inspect", cli_version=cli_version)
+    insp_flags = {flag for p in insp_schema["parameters"] for flag in p["flags"]}
+    assert {"--key", "--all"} <= insp_flags
+    assert "--show-secrets" not in insp_flags
+
+    ev_status_schema = registry.render_command_schema("admin", "events status", cli_version=cli_version)
+    ev_scope = next(p for p in ev_status_schema["parameters"] if p["name"] == "scope")
+    assert ev_scope["required"] is True
+    assert ev_scope["enum"] == ["holdings", "holdings-and-cash-flow"]
+
+    _, nc_parser = _walk_subparsers(parser, ["admin", "job", "nav-close"])
+    nc_flags = {flag for a in nc_parser._actions for flag in a.option_strings}
+    assert {"--account", "--all", "--nav-date", "--overwrite", "--expected-plan-sha256", "--reason", "--allow-non-business-day", "--valuation-ref"} <= nc_flags
+
 
 def test_negative_withdrawal_amount_passes_while_unknown_flag_fails():
     valid_withdraw = (
@@ -1047,6 +1072,24 @@ def test_mutated_real_docs_dropping_write_locks_are_rejected():
             "运行 `./.venv/bin/python scripts/publish_daily_report.py --account demo --publish-public`。\n",
             False,
             "publish_daily_report.py rejected args",
+        ),
+        (
+            "removed_show_secrets_on_config_inspect",
+            "```bash\n./mino admin config inspect --key account --show-secrets --json\n```\n",
+            False,
+            "unrecognized arguments: --show-secrets",
+        ),
+        (
+            "removed_require_csv_on_config_doctor",
+            "```bash\n./mino admin config doctor --require futu,quality --json\n```\n",
+            False,
+            "ambiguous option: --require",
+        ),
+        (
+            "missing_required_scope_on_admin_events",
+            "```bash\n./mino admin events status --json\n```\n",
+            False,
+            "the following arguments are required: --scope",
         ),
     ],
 )

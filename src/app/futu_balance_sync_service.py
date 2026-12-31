@@ -242,7 +242,7 @@ class FutuOpenApiBalanceProvider:
 
     @classmethod
     def from_account(cls, account: str) -> "FutuOpenApiBalanceProvider":
-        settings = config.get_futu_profile(account)
+        settings = config.validate_unique_futu_profile(account, require_real_env=False)
         return cls(
             host=settings["host"],
             port=settings["port"],
@@ -820,8 +820,13 @@ class FutuBalanceSyncService:
     ) -> dict[str, Any]:
         if not dry_run and not confirm:
             return self._failure(account, broker, dry_run, "Futu holdings write requires confirm=True")
-        if allow_empty_stock_snapshot and not confirm:
-            return self._failure(account, broker, dry_run, "allow-empty-stock-snapshot requires confirm=True")
+        if allow_empty_stock_snapshot and (dry_run or not confirm):
+            return self._failure(
+                account,
+                broker,
+                dry_run,
+                "allow-empty-stock-snapshot is only permitted on confirmed write (dry_run=False, confirm=True)",
+            )
 
         resolved_run_id = sync_run_id or f"futu-sync-{uuid.uuid4().hex}"
         with process_lock(account_lock_key(account)), localcontext(FUTU_DECIMAL_CONTEXT):
