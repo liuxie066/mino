@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.56 - 2026-12-31
+
+- Fix US batch quote `TypeError` by removing the stale `canonical_names` argument from the `fetch_us_batch` call site (#218).
+- Enforce full holding pricing completeness before sealing Phase 1 `daily_pending_prior_gap` evidence or `nav_run_ledger` records (#218).
+- Route `EXCHANGE_FUND` historical pricing fail-closed across USD/HKD/CNY markets and treat incomplete legacy `daily_pending_prior_gap` archives as non-reusable to prevent `nav-recover` deadlocks (#218).
+- Add `mino admin job nav-evidence --source-valuation-ref` and `--allow-prior-fund-nav-days` with read-only zero-mutation preview and historical close completion for blocked morning-sealed archives (#218).
+
 ## 0.2.55 - 2026-12-31
 
 - Remove duplicate `currency` key in the Futu `accinfo_query` test stub (#212).
