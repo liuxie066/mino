@@ -1399,9 +1399,27 @@ class PortfolioService:
         )
 
         try:
+            is_write = bool(kwargs.get("write", False))
+            if (
+                not is_write
+                and self._storage is None
+                and self._storage_factory is None
+                and self._portfolio is None
+                and self._portfolio_factory is None
+                and self._price_fetcher is None
+            ):
+                from src import config
+
+                if config.get_storage_backend() == "sqlite":
+                    return HistoricalNavValuationEvidenceService(
+                        storage=None,
+                        portfolio=None,
+                        operation_state_store=self._operation_state_store,
+                    ).prepare(**kwargs)
             return HistoricalNavValuationEvidenceService(
                 storage=self.storage,
                 portfolio=self.portfolio,
+                operation_state_store=self._operation_state_store,
             ).prepare(**kwargs)
         except Exception as exc:
             return {

@@ -7,6 +7,7 @@ and are never guessed as open or closed.
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
+import re
 from typing import Any, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -400,6 +401,141 @@ class StaticExchangeCalendar:
         }
 
 
+_US_EXCHANGE_CODE_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:[.-][A-Z0-9]+)*$", re.ASCII)
+_CN_COMPACT_RE = re.compile(r"^(SH|SZ)([0-9]{6})$", re.ASCII)
+_HK_COMPACT_RE = re.compile(r"^(HK)([0-9]{1,5})$", re.ASCII)
+_EXPLICIT_PREFIX_RE = re.compile(r"^(US|HK|SH|SZ)\.(.+)$", re.ASCII)
+_EXPLICIT_SUFFIX_RE = re.compile(r"^(.+)\.(US|HK|SH|SZ)$", re.ASCII)
+
+
+def _is_ascii_digits(text: str, length: int) -> bool:
+    return bool(text) and text.isascii() and text.isdigit() and len(text) == length
+
+
+def _is_cn_etf_code(base: str) -> bool:
+    if not _is_ascii_digits(base, 6):
+        return False
+    return base.startswith("5") or (base.startswith("15") and not base.startswith("16"))
+
+
+def _split_explicit_exchange_code(raw_asset_id: Any) -> tuple[Optional[str], str]:
+    """Parse explicit market prefix/suffix without rewriting invalid cross-market prefixes."""
+    raw = str(raw_asset_id or "").strip().upper()
+    if not raw or not raw.isascii() or any(ch.isspace() for ch in raw):
+        raise ValueError(f"invalid exchange asset code: {raw_asset_id!r}")
+
+    prefix: Optional[str] = None
+    suffix: Optional[str] = None
+    base = raw
+
+    m_pre = _EXPLICIT_PREFIX_RE.fullmatch(base)
+    if m_pre:
+        prefix = m_pre.group(1)
+        base = m_pre.group(2)
+    else:
+        m_cn = _CN_COMPACT_RE.fullmatch(base)
+        if m_cn:
+            prefix = m_cn.group(1)
+            base = m_cn.group(2)
+        else:
+            m_hk = _HK_COMPACT_RE.fullmatch(base)
+            if m_hk:
+                prefix = m_hk.group(1)
+                base = m_hk.group(2)
+
+    m_suf = _EXPLICIT_SUFFIX_RE.fullmatch(base)
+    if m_suf:
+        suffix = m_suf.group(2)
+        base = m_suf.group(1)
+
+    if prefix and suffix and prefix != suffix:
+        raise ValueError(f"conflicting exchange market prefix/suffix: {raw_asset_id!r}")
+    explicit_market = prefix or suffix
+    if not base or any(ch.isspace() for ch in base):
+        raise ValueError(f"invalid exchange asset code: {raw_asset_id!r}")
+    if _EXPLICIT_PREFIX_RE.fullmatch(base):
+        raise ValueError(f"nested market prefix not allowed: {raw_asset_id!r}")
+    return explicit_market, base
+
+
+def resolve_exchange_security_target(
+    asset_id: Any,
+    asset_type: Any,
+    currency: Any,
+) -> tuple[str, str, str]:
+    """Single fail-closed resolver returning ``(market, opend_symbol, expected_currency)``.
+
+    Enforces ASCII-only codes, rejects cross-market/wrong-exchange prefixes
+    (e.g. ``HK.SPY``+USD, ``SZ.513500``+CNY), fullwidth digits, blank codes,
+    and mismatched currencies across CN/HK/US equities and ``exchange_fund``.
+    """
+    explicit_prefix, base = _split_explicit_exchange_code(asset_id)
+    atype = str(getattr(asset_type, "value", asset_type) or "").strip().lower()
+    ccy = str(currency or "").strip().upper()
+
+    if atype == "exchange_fund":
+        if ccy == "USD":
+            if explicit_prefix not in (None, "US"):
+                raise ValueError(f"cross-market prefix for USD exchange fund: {asset_id!r}")
+            if not _US_EXCHANGE_CODE_RE.fullmatch(base):
+                raise ValueError(f"invalid US exchange fund code: {asset_id!r}")
+            return "US", f"US.{base}", "USD"
+        if ccy == "HKD":
+            if explicit_prefix not in (None, "HK"):
+                raise ValueError(f"cross-market prefix for HKD exchange fund: {asset_id!r}")
+            if not _is_ascii_digits(base, 5):
+                raise ValueError(f"invalid HK exchange fund code: {asset_id!r}")
+            return "HK", f"HK.{base}", "HKD"
+        if ccy == "CNY":
+            if explicit_prefix not in (None, "SH", "SZ"):
+                raise ValueError(f"cross-market prefix for CNY exchange fund: {asset_id!r}")
+            if not _is_ascii_digits(base, 6):
+                raise ValueError(f"invalid mainland exchange code: {asset_id!r}")
+            expected_ex = "SH" if base.startswith(("5", "6")) else "SZ"
+            if explicit_prefix is not None and explicit_prefix != expected_ex:
+                raise ValueError(
+                    f"wrong mainland exchange prefix {explicit_prefix} for {asset_id!r}"
+                )
+            return "CN", f"{expected_ex}.{base}", "CNY"
+        raise ValueError(
+            f"unsupported exchange fund currency/code: {asset_id!r} ({ccy or 'MISSING'})"
+        )
+
+    if atype == "hk_stock":
+        if explicit_prefix not in (None, "HK"):
+            raise ValueError(f"cross-market prefix for HK stock: {asset_id!r}")
+        if not (base.isascii() and base.isdigit() and 1 <= len(base) <= 5):
+            raise ValueError(f"invalid HK stock code: {asset_id!r}")
+        if ccy and ccy != "HKD":
+            raise ValueError(f"HK stock currency mismatch for {asset_id!r}: {ccy}")
+        return "HK", f"HK.{base.zfill(5)}", "HKD"
+
+    if atype == "us_stock":
+        if explicit_prefix not in (None, "US"):
+            raise ValueError(f"cross-market prefix for US stock: {asset_id!r}")
+        if not _US_EXCHANGE_CODE_RE.fullmatch(base):
+            raise ValueError(f"invalid US stock code: {asset_id!r}")
+        if ccy and ccy != "USD":
+            raise ValueError(f"US stock currency mismatch for {asset_id!r}: {ccy}")
+        return "US", f"US.{base}", "USD"
+
+    if atype == "a_stock" or _is_cn_etf_code(base):
+        if explicit_prefix not in (None, "SH", "SZ"):
+            raise ValueError(f"cross-market prefix for mainland exchange asset: {asset_id!r}")
+        if not _is_ascii_digits(base, 6):
+            raise ValueError(f"invalid mainland exchange code: {asset_id!r}")
+        expected_ex = "SH" if base.startswith(("5", "6")) else "SZ"
+        if explicit_prefix is not None and explicit_prefix != expected_ex:
+            raise ValueError(
+                f"wrong mainland exchange prefix {explicit_prefix} for {asset_id!r}"
+            )
+        if ccy and ccy != "CNY":
+            raise ValueError(f"mainland exchange currency mismatch for {asset_id!r}: {ccy}")
+        return "CN", f"{expected_ex}.{base}", "CNY"
+
+    raise ValueError(f"unsupported historical exchange asset: {asset_id!r}")
+
+
 def markets_for_holdings(holdings: Sequence[Any]) -> tuple[str, ...]:
     """Derive the set of exchange markets held by an account's non-zero positions."""
     markets: set[str] = set()
@@ -414,7 +550,14 @@ def markets_for_holdings(holdings: Sequence[Any]) -> tuple[str, ...]:
         asset_type = str(getattr(raw_type, "value", raw_type) or "").strip().lower()
         asset_id = str(getattr(holding, "asset_id", "") or "").upper()
         currency = str(getattr(holding, "currency", "") or "").upper()
-        if asset_type in {"a_stock", "exchange_fund", "otc_fund", "cn_fund", "fund"}:
+        if asset_type == "exchange_fund":
+            market, _, _ = resolve_exchange_security_target(
+                getattr(holding, "asset_id", None),
+                raw_type,
+                currency,
+            )
+            markets.add(market)
+        elif asset_type in {"a_stock", "otc_fund", "cn_fund", "fund"}:
             markets.add("CN")
         elif asset_type == "hk_stock":
             markets.add("HK")

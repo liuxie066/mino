@@ -19,6 +19,7 @@ from decimal import Decimal
 from typing import Any, Mapping, Optional, Sequence
 
 from src.asset_utils import normalize_code
+from src.domain.nav.exchange_calendar import resolve_exchange_security_target
 from src.domain.nav.quote_evidence import (
     RawSourceEvidence,
     TrustedAdapterBinding,
@@ -42,18 +43,11 @@ from .tencent_fqkline import TencentFqKlineHistoricalProvider
 
 def _exchange_target_for_holding(holding: Any) -> tuple[str, str, str]:
     """Return ``(market, opend_symbol, expected_currency)`` for an exchange equity/ETF."""
-    code = normalize_code(str(holding.asset_id or ""))
-    asset_type = holding.asset_type
-    if asset_type == AssetType.HK_STOCK and code.isdigit() and len(code) == 5:
-        return "HK", f"HK.{code}", str(holding.currency or "HKD").upper()
-    if asset_type == AssetType.US_STOCK and code:
-        return "US", f"US.{code}", str(holding.currency or "USD").upper()
-    if asset_type in {AssetType.A_STOCK, AssetType.EXCHANGE_FUND} or is_etf(code):
-        if not (code.isdigit() and len(code) == 6):
-            raise ValueError(f"invalid mainland exchange code: {holding.asset_id}")
-        prefix = "SH" if code.startswith(("5", "6")) else "SZ"
-        return "CN", f"{prefix}.{code}", str(holding.currency or "CNY").upper()
-    raise ValueError(f"unsupported historical exchange asset: {holding.asset_id}")
+    return resolve_exchange_security_target(
+        getattr(holding, "asset_id", None),
+        getattr(holding, "asset_type", None),
+        getattr(holding, "currency", None),
+    )
 
 
 @dataclass(frozen=True)
@@ -237,6 +231,12 @@ class HistoricalQuoteResolver:
             else:
                 inst_kind = "fixed"
 
+            # R1-3: Strictly validate exchange security code/currency BEFORE checking
+            # existing_verified_prices so invalid combinations can never bypass validation.
+            resolved_exchange_target: Optional[tuple[str, str, str]] = None
+            if inst_kind == "exchange_security":
+                resolved_exchange_target = _exchange_target_for_holding(holding)
+
             typed_ev_key = f"{inst_kind}:{code}"
             reused_existing: Optional[dict[str, Any]] = None
             if existing_verified_prices:
@@ -275,13 +275,9 @@ class HistoricalQuoteResolver:
             elif holding.asset_type == AssetType.OPTION:
                 option_holdings.append(holding)
                 continue
-            elif holding.asset_type in {
-                AssetType.A_STOCK,
-                AssetType.HK_STOCK,
-                AssetType.US_STOCK,
-                AssetType.EXCHANGE_FUND,
-            } or is_etf(normalize_code(code)):
-                market, opend_sym, expected_ccy = _exchange_target_for_holding(holding)
+            elif inst_kind == "exchange_security":
+                assert resolved_exchange_target is not None
+                market, opend_sym, expected_ccy = resolved_exchange_target
                 exchange_items.append((holding, market, opend_sym, expected_ccy))
                 continue
             elif holding.asset_type in fund_types:

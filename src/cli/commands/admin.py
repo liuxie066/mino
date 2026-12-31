@@ -821,7 +821,6 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         ("init-nav", "Initialize first nav_history row for a new account (dry-run by default).", True, True),
         ("nav-record", "Calculate and record manual NAV (dry-run by default).", True, True),
         ("nav-duplicates", "Audit duplicate nav_history account/date rows.", False, False),
-        ("nav-evidence", "Prepare immutable historical NAV valuation evidence.", True, True),
         ("nav-holdings-evidence", "Submit, list, or inspect local historical holdings evidence.", True, True),
         ("nav-coverage", "Read-only per-account daily NAV coverage audit.", False, False),
         ("nav-recover", "Preview or execute chronological historical NAV gap recovery.", True, True),
@@ -829,6 +828,79 @@ def _register_schemas(registry: SchemaRegistry) -> None:
         ("report", "Preview report data (read-only).", False, False),
     ):
         _reg(f"job {job_act}", desc, mutating=mut, confirm=conf)
+
+    _reg(
+        "job nav-evidence",
+        "Prepare immutable historical NAV valuation evidence (preview by default; requires --write --confirm --expected-digest to persist).",
+        mutating=True,
+        confirm=True,
+        params=(
+            ParameterSpec("account", ("--account",), "string", required=True, description="Account ID."),
+            ParameterSpec("nav_date", ("--nav-date",), "date", required=True, description="Target NAV date (YYYY-MM-DD)."),
+            ParameterSpec(
+                "source_valuation_ref",
+                ("--source-valuation-ref",),
+                "string",
+                description="Verified daily_pending_prior_gap valuation_ref to repair with historical closing prices (makes legacy scope/FX flags optional unless cross-checking).",
+            ),
+            ParameterSpec(
+                "allow_prior_fund_nav_days",
+                ("--allow-prior-fund-nav-days",),
+                "integer",
+                default=0,
+                description="Bounded lookback window (0..15 days) for Eastmoney OTC fund NAV when exact nav-date is not yet published.",
+            ),
+            ParameterSpec(
+                "source_run_id",
+                ("--source-run-id",),
+                "string",
+                description="Original failed run ID (required when --source-valuation-ref is omitted; must match source artifact when supplied).",
+            ),
+            ParameterSpec(
+                "expected_holdings_digest",
+                ("--expected-holdings-digest",),
+                "string",
+                description="Expected normalized holdings sha256 digest (required when --source-valuation-ref is omitted; must match source artifact when supplied).",
+            ),
+            ParameterSpec(
+                "expected_cash_flow_fingerprint",
+                ("--expected-cash-flow-fingerprint",),
+                "string",
+                description="Expected cash-flow financial sha256 fingerprint (required when --source-valuation-ref is omitted; must match source artifact when supplied).",
+            ),
+            ParameterSpec(
+                "source_effect_store_revision",
+                ("--source-effect-store-revision",),
+                "string",
+                description="Source cash-flow effect store revision (required when --source-valuation-ref is omitted; must match source artifact when supplied).",
+            ),
+            ParameterSpec(
+                "valuation_as_of",
+                ("--valuation-as-of",),
+                "string",
+                description="Original valuation ISO-8601 timestamp (required when --source-valuation-ref is omitted; must match source artifact when supplied).",
+            ),
+            ParameterSpec(
+                "usdcny",
+                ("--usdcny",),
+                "string",
+                description="Verified USDCNY FX rate (required when --source-valuation-ref is omitted; must match archived FX when supplied).",
+            ),
+            ParameterSpec(
+                "hkdcny",
+                ("--hkdcny",),
+                "string",
+                description="Verified HKDCNY FX rate (required when --source-valuation-ref is omitted; must match archived FX when supplied).",
+            ),
+            ParameterSpec("write", ("--write",), "boolean", default=False, description="Persist artifact to local store (requires --confirm and non-empty --expected-digest)."),
+            ParameterSpec("confirm", ("--confirm",), "boolean", default=False, description="Confirm artifact write when --write is set."),
+            ParameterSpec("expected_digest", ("--expected-digest",), "string", description="Preview artifact_digest CAS lock (required non-empty when --write is set)."),
+        ),
+        examples=(
+            "mino admin job nav-evidence --account demo --nav-date 2026-12-30 --source-valuation-ref nav-valuation-evidence:v1:demo:2026-12-30:<DIGEST> --allow-prior-fund-nav-days 5 --json",
+            "mino admin job nav-evidence --account demo --nav-date 2026-12-30 --source-valuation-ref nav-valuation-evidence:v1:demo:2026-12-30:<DIGEST> --allow-prior-fund-nav-days 5 --write --confirm --expected-digest <PREVIEW_DIGEST> --json",
+        ),
+    )
 
     _reg(
         "nav-recovery status",
@@ -1290,13 +1362,24 @@ def register_admin_resource(
     p_jne = job_sub.add_parser("nav-evidence", parents=[shared_parent], help="Prepare immutable historical NAV valuation evidence.")
     p_jne.add_argument("--account", required=True)
     p_jne.add_argument("--nav-date", required=True)
-    p_jne.add_argument("--source-run-id", required=True)
-    p_jne.add_argument("--expected-holdings-digest", required=True)
-    p_jne.add_argument("--expected-cash-flow-fingerprint", required=True)
-    p_jne.add_argument("--source-effect-store-revision", required=True)
-    p_jne.add_argument("--valuation-as-of", required=True)
-    p_jne.add_argument("--usdcny", required=True)
-    p_jne.add_argument("--hkdcny", required=True)
+    p_jne.add_argument(
+        "--source-valuation-ref",
+        default=None,
+        help="Verified daily_pending_prior_gap valuation_ref to repair with historical closing prices.",
+    )
+    p_jne.add_argument(
+        "--allow-prior-fund-nav-days",
+        type=int,
+        default=0,
+        help="Bounded lookback window (0..15 days) for Eastmoney OTC fund NAV when exact nav-date is not yet published.",
+    )
+    p_jne.add_argument("--source-run-id", default=None)
+    p_jne.add_argument("--expected-holdings-digest", default=None)
+    p_jne.add_argument("--expected-cash-flow-fingerprint", default=None)
+    p_jne.add_argument("--source-effect-store-revision", default=None)
+    p_jne.add_argument("--valuation-as-of", default=None)
+    p_jne.add_argument("--usdcny", default=None)
+    p_jne.add_argument("--hkdcny", default=None)
     p_jne.add_argument("--write", action="store_true")
     p_jne.add_argument("--confirm", action="store_true")
     p_jne.add_argument("--expected-digest", default=None)

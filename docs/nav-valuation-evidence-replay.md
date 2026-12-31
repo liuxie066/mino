@@ -81,3 +81,45 @@ Preview 必须返回顶层 `status=ok` 且 `data.status=preview`（不写 artifa
 任一日期、历史/预期 digest、provider fact、FX、当前 Holdings preflight 失败或
 cash-flow fingerprint/gate 不符都会 fail closed（普通重放要求当前 Holdings digest 一致，`historical_receipt_recovery` 仅允许在当前 preflight 通过且历史回执摘要精确匹配的前提下与当前 Holdings digest 不同）；
 不要修改 artifact 文件或改用当前价格规避失败。
+
+## 从受阻晨间封存（`daily_pending_prior_gap`）补齐历史收盘价
+
+当定时晨跑 Phase 1 已封存 `daily_pending_prior_gap` 证据（保留当日持仓、富途汇率与期权收盘价），但历史遗留版本导致部分股票/ETF/场外基金价格缺失时，可通过 `--source-valuation-ref` 基于已验签的源封存件补齐历史收盘价，生成 `historical_gap_recovery` 正式估值证据：
+
+- 仅接受通过完整摘要与作用域校验且 `preparation == "daily_pending_prior_gap"` 的源证据；
+- 若同时传入 `--expected-holdings-digest`、`--usdcny`、`--hkdcny` 等显式参数，必须与源封存件一致，否则 fail closed；
+- 仍会实时重建当前 cash-flow 数据集，校验金融指纹与汇率确认指纹均未漂移；
+- 对 T+2 QDII 等尚未公布目标日净值的场外基金，可显式传入有界回看窗口 `--allow-prior-fund-nav-days N`（默认 `0`，仅允许 `0..15` 且绝不读取晚于 `nav-date` 的未来净值），结果中如实保留各基金实际 `fact_date`。
+
+先预览并核对 `artifact_digest`、总资产、持仓数与 `fund_fact_dates`：
+
+```bash
+./mino admin job nav-evidence \
+  --account demo \
+  --nav-date 2026-12-30 \
+  --source-valuation-ref 'nav-valuation-evidence:v1:demo:2026-12-30:0000000000000000000000000000000000000000000000000000000000000000' \
+  --allow-prior-fund-nav-days 5 \
+  --json
+```
+
+核对后携带预览返回的 `artifact_digest` 落盘，再通过 `mino admin job nav-close`（传入 `--valuation-ref`）先预览后正式入账：
+
+```bash
+./mino admin job nav-evidence \
+  --account demo \
+  --nav-date 2026-12-30 \
+  --source-valuation-ref 'nav-valuation-evidence:v1:demo:2026-12-30:0000000000000000000000000000000000000000000000000000000000000000' \
+  --allow-prior-fund-nav-days 5 \
+  --write --confirm \
+  --expected-digest '<PREVIEW_ARTIFACT_DIGEST>' \
+  --json
+```
+
+```bash
+./mino admin job nav-close \
+  --account demo \
+  --nav-date 2026-12-30 \
+  --valuation-ref 'nav-valuation-evidence:v1:demo:2026-12-30:<NEW_ARTIFACT_DIGEST>' \
+  --execution direct \
+  --write --confirm --json
+```

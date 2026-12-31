@@ -10,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from src.domain.cash_flow_effect_inputs import (
@@ -599,11 +600,12 @@ class CashFlowEffectService:
         enqueue_receipts: bool = False,
         cash_flow_dataset: Any = None,
         calendar: Any = None,
+        lock_data_dir: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Complete Feishu scan; partial reads never become successful runs."""
         scope = _encode_scan_scope(account)
         with (
-            process_lock("cash-flow-effects:scanner"),
+            process_lock("cash-flow-effects:scanner", data_dir=lock_data_dir),
             self._operation_calendar_scope(calendar=calendar),
         ):
             self._nav_history_cache.clear()
@@ -5142,12 +5144,69 @@ class CashFlowEffectService:
         nav_date: date,
         cash_flow_dataset: Any = None,
         calendar: Any = None,
+        read_only: bool = False,
     ) -> Dict[str, Any]:
         if cash_flow_dataset is not None:
             if cash_flow_dataset.account != account:
                 raise ValueError("cash_flow_dataset account does not match NAV gate")
             if cash_flow_dataset.nav_date != nav_date:
                 raise ValueError("cash_flow_dataset nav_date does not match NAV gate")
+        if read_only:
+            import shutil
+            import tempfile
+
+            src_db = Path(self.store.db_path)
+            with tempfile.TemporaryDirectory(prefix="mino-cf-ro-") as tmp_dir:
+                tmp_dir_path = Path(tmp_dir)
+                tmp_db = tmp_dir_path / src_db.name
+                if src_db.exists():
+                    shutil.copy2(src_db, tmp_db)
+                    wal_sidecar = Path(f"{src_db}-wal")
+                    if wal_sidecar.exists():
+                        shutil.copy2(wal_sidecar, Path(f"{tmp_db}-wal"))
+                tmp_store = CashFlowEffectStore(tmp_db)
+                prior_scan = tmp_store.latest_scan(scope=_encode_scan_scope(account))
+                tmp_svc = CashFlowEffectService(
+                    storage=self.storage,
+                    store=tmp_store,
+                    calendar=self.calendar,
+                    futu_provider_factory=self.futu_provider_factory,
+                    compensation=self.compensation,
+                )
+                scan = tmp_svc.scan(
+                    account=account,
+                    enqueue_receipts=False,
+                    cash_flow_dataset=cash_flow_dataset,
+                    calendar=calendar,
+                    lock_data_dir=tmp_dir_path,
+                )
+                blockers = tmp_svc._blockers_for_account(
+                    account=account,
+                    nav_date=nav_date,
+                )
+                revision = (
+                    str(prior_scan["scan_run_id"])
+                    if isinstance(prior_scan, dict) and prior_scan.get("scan_run_id")
+                    else str(scan["scan_run"]["scan_run_id"])
+                )
+                return {
+                    "success": not blockers,
+                    "account": account,
+                    "nav_date": nav_date.isoformat(),
+                    "scan_run_id": revision,
+                    "effect_store_revision": revision,
+                    "read_only": True,
+                    "cash_flow_financial_fingerprint": (
+                        cash_flow_dataset.financial_fingerprint
+                        if cash_flow_dataset is not None
+                        else None
+                    ),
+                    "blocker_count": len(blockers),
+                    "blockers": [
+                        tmp_svc._nav_blocker_payload(item, account=account)
+                        for item in blockers
+                    ],
+                }
         scan = self.scan(
             account=account,
             enqueue_receipts=False,

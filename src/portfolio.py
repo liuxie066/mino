@@ -304,6 +304,7 @@ class PortfolioManager:
         nav_date: date,
         run_id: str,
         calendar: Any = None,
+        read_only: bool = False,
     ) -> Any:
         """Build official run facts at the approved application boundary."""
 
@@ -313,6 +314,7 @@ class PortfolioManager:
             run_id=run_id,
             start_year=config.get_start_year(),
             calendar=calendar,
+            read_only=read_only,
             **self.nav_record_service.cash_flow_dataset_dependencies(),
         )
 
