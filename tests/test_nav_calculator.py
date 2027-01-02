@@ -1,4 +1,6 @@
 from datetime import date
+from decimal import Decimal
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -293,3 +295,268 @@ def test_nav_metrics_rejects_incomplete_previous_nav_evidence():
             start_year=2025,
             initial_value=1000.0,
         )
+
+
+def _make_cash_nav(
+    nav_date: date,
+    *,
+    total_value: Decimal,
+    shares: Decimal,
+    nav: Decimal,
+) -> NAVHistory:
+    return NAVHistory(
+        date=nav_date,
+        account="a",
+        total_value=total_value,
+        cash_value=total_value,
+        stock_value=Decimal("0.00"),
+        stock_weight=Decimal("0"),
+        cash_weight=Decimal("1"),
+        shares=shares,
+        nav=nav,
+        cash_flow=Decimal("0.00"),
+        share_change=Decimal("0.00"),
+    )
+
+
+def _calc_and_build_cash_nav(
+    *,
+    today: date,
+    total_value: Decimal,
+    last_nav,
+    cash_flow: Decimal,
+):
+    calc = NavCalculator.calc_nav_metrics(
+        today=today,
+        total_value=total_value,
+        yesterday_nav=last_nav,
+        prev_year_end_nav=None,
+        prev_month_end_nav=None,
+        last_nav=last_nav,
+        yearly_data={},
+        daily_cash_flow=cash_flow,
+        monthly_cash_flow=cash_flow,
+        yearly_cash_flow=cash_flow,
+        cumulative_cash_flow=cash_flow,
+        start_year=today.year,
+        initial_value=None,
+        gap_cash_flow=cash_flow,
+    )
+    persisted_total = NavCalculator.quantize_money(total_value)
+    valuation = PortfolioValuation(
+        account="a",
+        total_value_cny=float(persisted_total),
+        cash_value_cny=float(persisted_total),
+        stock_value_cny=0.0,
+    )
+    nav_record = NavCalculator.build_nav_record(
+        today=today,
+        account="a",
+        valuation=valuation,
+        stock_value=Decimal("0.00"),
+        cash_value=persisted_total,
+        total_value=persisted_total,
+        stock_ratio=Decimal("0"),
+        cash_ratio=Decimal("1") if persisted_total > 0 else Decimal("0"),
+        daily_cash_flow=cash_flow,
+        monthly_cash_flow=cash_flow,
+        yearly_cash_flow=cash_flow,
+        yearly_data={},
+        cumulative_cash_flow=cash_flow,
+        start_year=today.year,
+        **calc,
+    )
+    return calc, nav_record
+
+
+def _assert_cash_nav_invariants(
+    nav_record: NAVHistory,
+    *,
+    last_nav,
+    cash_flow: Decimal,
+) -> None:
+    cf = float(cash_flow)
+    NavCalculator.assert_nav_invariants(
+        nav_record=nav_record,
+        last_nav=last_nav,
+        daily_cash_flow=cf,
+        monthly_cash_flow=cf,
+        yearly_cash_flow=cf,
+        gap_cash_flow=cf,
+        cumulative_cash_flow=cf,
+    )
+
+
+def _assert_share_and_nav(
+    calc: dict,
+    nav_record: NAVHistory,
+    *,
+    share_change: Decimal,
+    shares: Decimal,
+    nav: Decimal,
+) -> None:
+    assert calc["shares_change"] == float(share_change)
+    assert calc["shares"] == float(shares)
+    assert calc["nav"] == float(nav)
+    assert calc["exact_decimals"]["share_change"] == share_change
+    assert calc["exact_decimals"]["shares"] == shares
+    assert calc["exact_decimals"]["nav"] == nav
+    assert nav_record.share_change == float(share_change)
+    assert nav_record.shares == float(shares)
+    assert nav_record.nav == float(nav)
+
+
+@pytest.mark.parametrize(
+    "prev_shares,cash_flow,total_value,expected_change,expected_shares,expected_nav,expected_pnl",
+    [
+        (Decimal("0.01"), Decimal("0.01"), Decimal("0.03"), Decimal("0.01"), Decimal("0.02"), Decimal("1.500000"), 0.0),
+        (Decimal("10.00"), Decimal("-0.01"), Decimal("19.99"), Decimal("-0.01"), Decimal("9.99"), Decimal("2.001001"), 0.0),
+        (Decimal("0.01"), Decimal("0.00"), Decimal("0.024"), Decimal("0.00"), Decimal("0.01"), Decimal("2.000000"), 0.004),
+    ],
+)
+def test_nav_metrics_quantizes_shares_before_nav(
+    prev_shares: Decimal,
+    cash_flow: Decimal,
+    total_value: Decimal,
+    expected_change: Decimal,
+    expected_shares: Decimal,
+    expected_nav: Decimal,
+    expected_pnl: float,
+):
+    last_nav = _make_cash_nav(
+        date(2026, 3, 18),
+        total_value=prev_shares * Decimal("2"),
+        shares=prev_shares,
+        nav=Decimal("2.000000"),
+    )
+
+    calc, nav_record = _calc_and_build_cash_nav(
+        today=date(2026, 3, 19),
+        total_value=total_value,
+        last_nav=last_nav,
+        cash_flow=cash_flow,
+    )
+
+    _assert_share_and_nav(
+        calc, nav_record,
+        share_change=expected_change, shares=expected_shares, nav=expected_nav,
+    )
+    assert calc["daily_appreciation"] == pytest.approx(expected_pnl)
+    _assert_cash_nav_invariants(nav_record, last_nav=last_nav, cash_flow=cash_flow)
+
+    if cash_flow == Decimal("-0.01"):
+        unaligned = nav_record.model_copy(
+            update={
+                "shares": prev_shares,
+                "nav": NavCalculator.quantize_nav(Decimal("19.99") / prev_shares),
+            }
+        )
+        with pytest.raises(ValueError, match="shares 与上期份额及 gap cash flow 不一致"):
+            _assert_cash_nav_invariants(unaligned, last_nav=last_nav, cash_flow=cash_flow)
+
+
+@pytest.mark.parametrize(
+    "initial_shares,expected_nav",
+    [
+        (Decimal("1000.00"), Decimal("1.999990")),
+        (Decimal("4999.00"), Decimal("1.999998")),
+    ],
+)
+def test_nav_metrics_round_trip_small_deposit_and_next_day_zero_flow_no_jump(
+    initial_shares: Decimal,
+    expected_nav: Decimal,
+):
+    day0_total = initial_shares * Decimal("2")
+    day0 = _make_cash_nav(
+        date(2026, 3, 18),
+        total_value=day0_total,
+        shares=initial_shares,
+        nav=Decimal("2.000000"),
+    )
+
+    day1_total = day0_total + Decimal("0.01")
+    day1_shares = initial_shares + Decimal("0.01")
+    calc1, rec1 = _calc_and_build_cash_nav(
+        today=date(2026, 3, 19),
+        total_value=day1_total,
+        last_nav=day0,
+        cash_flow=Decimal("0.01"),
+    )
+    _assert_share_and_nav(
+        calc1, rec1,
+        share_change=Decimal("0.01"), shares=day1_shares, nav=expected_nav,
+    )
+    _assert_cash_nav_invariants(rec1, last_nav=day0, cash_flow=Decimal("0.01"))
+
+    reloaded_day1 = NAVHistory.model_validate(rec1.model_dump())
+    calc2, rec2 = _calc_and_build_cash_nav(
+        today=date(2026, 3, 20),
+        total_value=day1_total,
+        last_nav=reloaded_day1,
+        cash_flow=Decimal("0.00"),
+    )
+    _assert_share_and_nav(
+        calc2, rec2,
+        share_change=Decimal("0.00"), shares=day1_shares, nav=expected_nav,
+    )
+    assert rec2.nav == reloaded_day1.nav
+    _assert_cash_nav_invariants(rec2, last_nav=reloaded_day1, cash_flow=Decimal("0.00"))
+
+
+def test_nav_metrics_withdrawal_zeroing_shares_warns_defaults_and_is_rejected(caplog):
+    last_nav = _make_cash_nav(
+        date(2026, 3, 18),
+        total_value=Decimal("0.02"),
+        shares=Decimal("0.01"),
+        nav=Decimal("2.000000"),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="src.domain.nav_calculator"):
+        calc, nav_record = _calc_and_build_cash_nav(
+            today=date(2026, 3, 19),
+            total_value=Decimal("0.01"),
+            last_nav=last_nav,
+            cash_flow=Decimal("-0.01"),
+        )
+
+    _assert_share_and_nav(
+        calc, nav_record,
+        share_change=Decimal("-0.01"), shares=Decimal("0.00"), nav=Decimal("1.000000"),
+    )
+    assert "NAV defaulted to 1.0" in caplog.text
+    with pytest.raises(ValueError, match="非 CLOSED NAV 要求 shares > 0 且 nav 存在"):
+        _assert_cash_nav_invariants(nav_record, last_nav=last_nav, cash_flow=Decimal("-0.01"))
+
+
+@pytest.mark.parametrize(
+    "raw_amount,expected_quantized,should_pass",
+    [
+        (Decimal("0.005"), Decimal("0.01"), True),
+        (Decimal("100.004"), Decimal("100.00"), True),
+        (Decimal("0.004"), Decimal("0.00"), False),
+    ],
+)
+def test_nav_metrics_first_day_sub_cent_quantization_and_zero_rejection(
+    raw_amount: Decimal,
+    expected_quantized: Decimal,
+    should_pass: bool,
+    caplog,
+):
+    with caplog.at_level(logging.WARNING, logger="src.domain.nav_calculator"):
+        calc, nav_record = _calc_and_build_cash_nav(
+            today=date(2026, 3, 19),
+            total_value=raw_amount,
+            last_nav=None,
+            cash_flow=raw_amount,
+        )
+    _assert_share_and_nav(
+        calc, nav_record,
+        share_change=expected_quantized, shares=expected_quantized, nav=Decimal("1.000000"),
+    )
+    if should_pass:
+        assert "NAV defaulted to 1.0" not in caplog.text
+        _assert_cash_nav_invariants(nav_record, last_nav=None, cash_flow=raw_amount)
+    else:
+        assert "NAV defaulted to 1.0" in caplog.text
+        with pytest.raises(ValueError, match="非 CLOSED NAV 要求 shares > 0 且 nav 存在"):
+            _assert_cash_nav_invariants(nav_record, last_nav=None, cash_flow=raw_amount)

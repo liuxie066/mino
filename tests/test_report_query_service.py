@@ -1,7 +1,9 @@
 from datetime import date, datetime
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from src.app.nav_preview_service import NavPreviewService
 from src.app.report_query_service import ReportQueryService
 from src.domain.nav_calculator import NavCalculator
 from src.models import NAVHistory
@@ -218,3 +220,61 @@ def test_full_report_distribution_returns_list_across_empty_and_multi_category()
     report_empty = svc_empty.full_report(snapshot=empty_snapshot, navs=[])
     assert report_empty["success"] is True
     assert report_empty["distribution"] == []
+
+
+def test_full_report_skips_synthetic_nav_when_confirmed_shares_non_positive(caplog):
+    today = date(2026, 3, 20)
+    previous = NAVHistory(
+        date=date(2026, 3, 19),
+        account="a",
+        total_value=0.02,
+        cash_value=0.02,
+        stock_value=0.0,
+        shares=0.01,
+        nav=2.0,
+    )
+    build_mock = Mock(side_effect=lambda **kwargs: NavCalculator.build_nav_record(**kwargs))
+    portfolio = SimpleNamespace(
+        _find_latest_nav_before=lambda navs, before_date: previous,
+        _summarize_cash_flows=Mock(return_value={
+            "daily": -0.01,
+            "monthly": -0.01,
+            "yearly": {"2026": -0.01},
+            "cumulative": -0.01,
+            "gap": -0.01,
+        }),
+        _build_nav_record=build_mock,
+    )
+    snapshot = _snapshot(total_value=0.01, cash_value=0.01, stock_value=0.0)
+
+    with caplog.at_level(logging.WARNING, logger="src.domain.nav_calculator"):
+        preview = NavPreviewService(account="a", portfolio=portfolio, start_year=2026).build(
+            today=today,
+            history_navs=[previous],
+            valuation=snapshot["valuation"],
+            live_total=0.01,
+            live_cash=0.01,
+            live_stock=0.0,
+        )
+    assert preview is None
+    assert "NAV defaulted to 1.0" in caplog.text
+
+    service = ReportQueryService(
+        account="a",
+        storage=SimpleNamespace(),
+        portfolio=portfolio,
+        read_service=_read_service(),
+    )
+    with (
+        patch("src.app.report_query_service.bj_today", return_value=today),
+        patch("src.app.report_query_service.bj_now_naive", return_value=datetime(2026, 3, 20, 15, 0, 0)),
+        patch("src.app.report_query_service.config.get_start_year", return_value=2026),
+    ):
+        report = service.full_report(snapshot=snapshot, navs=[previous])
+
+    assert report["success"] is True
+    assert report["nav"]["date"] == "2026-03-19"
+    assert report["nav"]["nav"] == 2.0
+    assert report["nav"]["shares"] == 0.01
+    assert report["returns"]["monthly"]["return_pct"] == 0.0
+    build_mock.assert_not_called()
