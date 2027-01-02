@@ -146,7 +146,11 @@ diff. Review all task changes against the frozen design and isolated base.
   static official CN/HK/US exchange calendar (`src/domain/nav/exchange_calendar.py`),
   which covers verified official holiday schedules for **2024–2027**
   (any date outside verified coverage returns `calendar_unknown` fail-closed and is
-  never guessed as closed).
+  never guessed as closed). Offline Web NAV gap and daily-change projections
+  (`src/web/repository.py`) enforce the same static calendar
+  `provider.is_in_coverage` boundary across both endpoints and all intermediate
+  dates (including weekends), failing closed with `calendar_verified=False` without
+  allowing stored hints to bypass out-of-coverage spans.
 - Multi-day historical coverage scans (`NavCoverageAuditService`, `DailyNavJobService`
   coverage checks, `NavGapRecoveryService`, and `SyncStatusService` coverage summary)
   default to static-first (`2024-01-01..2027-12-31`, zero OpenD RPC) with on-demand

@@ -1631,6 +1631,31 @@ class HistoricalNavValuationEvidenceService:
                 "historical evidence write requires confirm and expected digest"
             )
 
+        source_run_id_str = ""
+        expected_holdings_digest_str = ""
+        expected_cash_flow_fingerprint_str = ""
+        source_effect_store_revision_str = ""
+        valuation_as_of_str = ""
+        if source_valuation_ref is None:
+            source_run_id_str = str(source_run_id or "").strip()
+            expected_holdings_digest_str = str(expected_holdings_digest or "").strip()
+            expected_cash_flow_fingerprint_str = str(
+                expected_cash_flow_fingerprint or ""
+            ).strip()
+            source_effect_store_revision_str = str(
+                source_effect_store_revision or ""
+            ).strip()
+            valuation_as_of_str = str(valuation_as_of or "").strip()
+            if not source_run_id_str or not source_effect_store_revision_str:
+                raise ValueError("historical evidence scope is incomplete")
+            if not _DIGEST_RE.fullmatch(expected_holdings_digest_str):
+                raise ValueError("historical evidence holdings digest is invalid")
+            if not _DIGEST_RE.fullmatch(expected_cash_flow_fingerprint_str):
+                raise ValueError("historical evidence cash-flow fingerprint is invalid")
+            datetime.fromisoformat(valuation_as_of_str.replace("Z", "+00:00"))
+            positive_finite_decimal(usdcny, "USDCNY")
+            positive_finite_decimal(hkdcny, "HKDCNY")
+
         preparation_run_id = (
             f"nav-valuation-evidence-prepare:{account}:{target_date.isoformat()}"
         )
@@ -1662,25 +1687,6 @@ class HistoricalNavValuationEvidenceService:
                     write=write,
                     expected_digest=expected_digest,
                 )
-
-            source_run_id_str = str(source_run_id or "").strip()
-            expected_holdings_digest_str = str(expected_holdings_digest or "").strip()
-            expected_cash_flow_fingerprint_str = str(
-                expected_cash_flow_fingerprint or ""
-            ).strip()
-            source_effect_store_revision_str = str(
-                source_effect_store_revision or ""
-            ).strip()
-            valuation_as_of_str = str(valuation_as_of or "").strip()
-            if not source_run_id_str or not source_effect_store_revision_str:
-                raise ValueError("historical evidence scope is incomplete")
-            if not _DIGEST_RE.fullmatch(expected_holdings_digest_str):
-                raise ValueError("historical evidence holdings digest is invalid")
-            if not _DIGEST_RE.fullmatch(expected_cash_flow_fingerprint_str):
-                raise ValueError("historical evidence cash-flow fingerprint is invalid")
-            datetime.fromisoformat(valuation_as_of_str.replace("Z", "+00:00"))
-            positive_finite_decimal(usdcny, "USDCNY")
-            positive_finite_decimal(hkdcny, "HKDCNY")
 
             if self.holdings_preflight is not None:
                 preflight = self.holdings_preflight

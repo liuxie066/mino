@@ -176,37 +176,71 @@ def _refresh_schedule_state_projection(schedule_state, *, now_utc: datetime):
     return sc
 
 
+def _calendar_coverage_checker(calendar):
+    if calendar is None:
+        return None
+    direct = getattr(calendar, 'is_in_coverage', None)
+    if callable(direct):
+        return direct
+    for attr in ('_provider', 'provider', '_static_provider'):
+        provider = getattr(calendar, attr, None)
+        checker = getattr(provider, 'is_in_coverage', None)
+        if callable(checker):
+            return checker
+    return None
+
+
 def gap(previous, current, *, calendar_verified_hint=False, calendar=None):
-    missing = []
-    if previous:
-        day = date.fromisoformat(previous) + timedelta(days=1)
-        while day < date.fromisoformat(current):
-            if day.weekday() < 5:
-                missing.append(day.isoformat())
-            day += timedelta(days=1)
     if previous is None:
         return {'gap_type': 'first_record', 'is_anomalous_gap': False, 'gap_dates': [],
                 'calendar_verified': False, 'previous_nav_date': None}
+    prev_date = date.fromisoformat(previous)
+    curr_date = date.fromisoformat(current)
+    is_in_coverage = _calendar_coverage_checker(calendar)
+    span_in_coverage = True
+    if is_in_coverage is not None and not is_in_coverage(prev_date):
+        span_in_coverage = False
+    missing = []
+    if prev_date < curr_date:
+        day = prev_date + timedelta(days=1)
+        while day < curr_date:
+            if is_in_coverage is not None and not is_in_coverage(day):
+                span_in_coverage = False
+            if day.weekday() < 5:
+                missing.append(day.isoformat())
+            if day == date.max:
+                break
+            day += timedelta(days=1)
+    if is_in_coverage is not None and not is_in_coverage(curr_date):
+        span_in_coverage = False
     if not missing:
-        kind = 'continuous' if (date.fromisoformat(current) - date.fromisoformat(previous)).days == 1 else 'weekend_bridge'
+        kind = 'continuous' if (curr_date - prev_date).days == 1 else 'weekend_bridge'
         return {'gap_type': kind, 'is_anomalous_gap': False, 'gap_dates': [],
-                'calendar_verified': True, 'previous_nav_date': previous}
+                'calendar_verified': span_in_coverage, 'previous_nav_date': previous}
+    if not span_in_coverage:
+        return {'gap_type': 'weekday_gap', 'is_anomalous_gap': True, 'gap_dates': missing,
+                'calendar_verified': False, 'previous_nav_date': previous}
     if calendar_verified_hint:
         return {'gap_type': 'holiday_bridge', 'is_anomalous_gap': False, 'gap_dates': [],
                 'holiday_dates': missing, 'calendar_verified': True, 'previous_nav_date': previous}
     if calendar is not None:
+        from src.domain.nav.exchange_calendar import CalendarUnavailableError
+
         confirmed_holidays = []
         remaining_missing = []
         for day_str in missing:
             day_obj = date.fromisoformat(day_str)
-            if callable(getattr(calendar, "explain", None)):
-                explained = calendar.explain(day_obj) or {}
-                is_bday = explained.get("business_day")
-                if is_bday is None:
-                    is_bday = explained.get("is_business_day")
-            elif callable(getattr(calendar, "is_business_day", None)):
-                is_bday = calendar.is_business_day(day_obj)
-            else:
+            try:
+                if callable(getattr(calendar, "explain", None)):
+                    explained = calendar.explain(day_obj) or {}
+                    is_bday = explained.get("business_day")
+                    if is_bday is None:
+                        is_bday = explained.get("is_business_day")
+                elif callable(getattr(calendar, "is_business_day", None)):
+                    is_bday = calendar.is_business_day(day_obj)
+                else:
+                    is_bday = None
+            except CalendarUnavailableError:
                 is_bday = None
             if is_bday is False:
                 confirmed_holidays.append(day_str)
@@ -671,9 +705,12 @@ class WebRepository:
             if previous_record is None:
                 record['daily_nav_change'] = None
                 record['metric_null_reasons']['daily_nav_change'] = reason('FIRST_NAV_RECORD', '首日无前日基准')
-            elif record['gap_meta']['is_anomalous_gap'] or not record['gap_meta'].get('calendar_verified'):
+            elif record['gap_meta']['is_anomalous_gap']:
                 record['daily_nav_change'] = None
                 record['metric_null_reasons']['daily_nav_change'] = reason('NON_CONSECUTIVE_WEEKDAY_GAP', '间隔包含工作日，可能休市或缺少记录')
+            elif not record['gap_meta'].get('calendar_verified'):
+                record['daily_nav_change'] = None
+                record['metric_null_reasons']['daily_nav_change'] = reason('CALENDAR_UNVERIFIED', '交易日历暂未核实')
             elif curr_nav is not None and curr_nav > 0 and prev_nav is not None and prev_nav > 0:
                 record['daily_nav_change'] = number((curr_nav / prev_nav) - Decimal(1), 6)
             else:
