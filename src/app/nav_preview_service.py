@@ -67,6 +67,14 @@ class NavPreviewService:
             gap_cash_flow=cash_flow_summary["gap"],
             all_navs=history_navs,
         )
+        exact_decimals = calc.get("exact_decimals")
+        confirmed_shares = (
+            exact_decimals.get("shares")
+            if isinstance(exact_decimals, dict) and exact_decimals.get("shares") is not None
+            else calc.get("shares")
+        )
+        if confirmed_shares is None or NavCalculator.quantize_money(confirmed_shares) <= 0:
+            return None
 
         nav_record = self._build_nav_record(
             date=today,

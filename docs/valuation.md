@@ -26,6 +26,11 @@ Within tolerance:
 ## Timezone
 All business dates are Beijing time (Asia/Shanghai).
 
+## Shares and unit NAV precision
+- `share_change` is confirmed first at persisted money precision (`0.01`, `ROUND_HALF_UP`): `quantize_money(gap_cash_flow / previous_nav)` (or `quantize_money(gap_cash_flow)` on the initial NAV day).
+- `shares` is then confirmed at persisted money precision (`0.01`, `ROUND_HALF_UP`): `quantize_money(previous_shares + share_change)` (or `quantize_money(total_value)` on the initial NAV day).
+- Unit `nav` is computed from persisted `total_value` and confirmed `shares`, then quantized to 6 decimal places (`0.000001`, `ROUND_HALF_UP`). Non-CLOSED records require `shares > 0`; if confirmed `shares <= 0`, `calc_nav_metrics` logs a warning (when `total_value > 0`) and defaults `nav` to `1.000000`, `assert_nav_invariants` rejects the record, and read-only synthetic NAV preview (`NavPreviewService.build`) omits the preview point (`None`).
+
 ## Futu daily NAV
 
 The scheduled morning run captures verified Futu cash, MMF and positions
