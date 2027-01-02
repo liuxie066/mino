@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import atexit
+import math
 import os
 import shutil
 import tempfile
@@ -48,10 +49,15 @@ settings.load_profile(os.environ.get("MINO_HYPOTHESIS_PROFILE", "ci").strip() or
 _ACCOUNT = "acct_prop"
 _FETCHED_AT = datetime(2026, 3, 20, 8, 30, tzinfo=timezone(timedelta(hours=8)))
 _CENT = Decimal("0.01")
-
-
-class _KnownSharesQuantizationSplitError(Exception):
-    """Exact known producer/validator split when 2dp shares rounding shifts nav."""
+_HALF_CENT = Decimal("0.005")
+_NAV_QUANT = Decimal("0.000001")
+_HALF_CENT_NAVS = (
+    (Decimal("2.000000"), 1),
+    (Decimal("4.000000"), 2),
+    (Decimal("6.000000"), 3),
+    (Decimal("8.000000"), 4),
+    (Decimal("0.400000"), 1),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +76,100 @@ def _nonzero_cents(limit: int = 50_000_000) -> st.SearchStrategy[Decimal]:
 
 def _nav_dec(lo: int = 100_000, hi: int = 10_000_000) -> st.SearchStrategy[Decimal]:
     return st.integers(lo, hi).map(lambda v: Decimal(v).scaleb(-6))
+
+
+def _oracle_q2(value: Decimal) -> Decimal:
+    q = value.quantize(_CENT, rounding=ROUND_HALF_UP)
+    return Decimal("0.00") if q == 0 else q
+
+
+def _oracle_q6(value: Decimal) -> Decimal:
+    return value.quantize(_NAV_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _oracle_confirmed_nav(
+    *,
+    prev_shares: Decimal,
+    prev_nav: Decimal,
+    total_value: Decimal,
+    gap_cf: Decimal,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Independent Plan-A Decimal ROUND_HALF_UP oracle: share_change -> shares -> nav."""
+    share_change = _oracle_q2(gap_cf / prev_nav)
+    shares = _oracle_q2(prev_shares + share_change)
+    persisted_total = _oracle_q2(total_value)
+    nav = _oracle_q6(persisted_total / shares) if shares > 0 else Decimal("1.000000")
+    return share_change, shares, nav
+
+
+def _stratified_shares() -> st.SearchStrategy[Decimal]:
+    return st.one_of(
+        st.sampled_from([
+            Decimal("0.01"), Decimal("0.02"), Decimal("0.05"),
+            Decimal("0.10"), Decimal("1.00"), Decimal("10.00"),
+        ]),
+        _cents(1, 100),
+        _cents(101, 1_000_000),
+        _cents(1_000_001, 100_000_000),
+    )
+
+
+def _max_valid_outflow_cents(
+    prev_shares: Decimal,
+    prev_nav: Decimal,
+    *,
+    max_total_out_cents: int | None = None,
+) -> int:
+    limit = (prev_shares - _HALF_CENT) * prev_nav
+    max_cents = max(0, int(limit * Decimal("100")))
+    if max_total_out_cents is not None:
+        max_cents = min(max_cents, max(0, max_total_out_cents))
+    while max_cents > 0:
+        cf = -Decimal(max_cents).scaleb(-2)
+        if _oracle_q2(prev_shares + _oracle_q2(cf / prev_nav)) > 0:
+            break
+        max_cents -= 1
+    return max_cents
+
+
+def _min_zeroing_outflow(prev_shares: Decimal, prev_nav: Decimal) -> Decimal:
+    limit = (prev_shares - _HALF_CENT) * prev_nav
+    cents = max(1, int(limit * Decimal("100")))
+    while _oracle_q2(prev_shares + _oracle_q2(-Decimal(cents).scaleb(-2) / prev_nav)) > 0:
+        cents += 1
+    return Decimal(cents).scaleb(-2)
+
+
+def _draw_prev_nav_and_valid_flow(
+    draw: st.DrawFn,
+    prev_shares: Decimal,
+    *,
+    half_cent: bool,
+    require_positive_total: bool = False,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """Return (prev_nav, prev_total, nonzero_gap_cf) with confirmed shares > 0."""
+    if half_cent:
+        prev_nav, step = draw(st.sampled_from(_HALF_CENT_NAVS))
+    else:
+        prev_nav, step = draw(_nav_dec()), 1
+    prev_total = max(_CENT, _oracle_q2(prev_shares * prev_nav))
+    max_total_out = int(prev_total * Decimal("100")) - 1 if require_positive_total else None
+    max_out = _max_valid_outflow_cents(prev_shares, prev_nav, max_total_out_cents=max_total_out)
+
+    if half_cent:
+        if max_out >= step and draw(st.booleans()):
+            max_k = (max_out // step - 1) // 2
+            k = draw(st.one_of(st.integers(0, min(max_k, 5)), st.integers(0, min(max_k, 500_000))))
+            gap_cf = -Decimal((2 * k + 1) * step).scaleb(-2)
+        else:
+            k = draw(st.one_of(st.integers(0, 5), st.integers(0, 500_000)))
+            gap_cf = Decimal((2 * k + 1) * step).scaleb(-2)
+    else:
+        if max_out >= 1 and draw(st.booleans()):
+            gap_cf = -draw(st.one_of(_cents(1, min(max_out, 100)), _cents(1, max_out)))
+        else:
+            gap_cf = draw(st.one_of(_cents(1, 100), _cents(1, 50_000_000)))
+    return prev_nav, prev_total, gap_cf
 
 
 def _make_flow(
@@ -268,63 +368,163 @@ def test_property_half_open_cash_flow_windows_partition(
 # ---------------------------------------------------------------------------
 
 @st.composite
-def _capital_bridge_strategy(draw: st.DrawFn) -> tuple[Decimal, Decimal, Decimal, int]:
-    shares = Decimal(draw(st.integers(1, 50_000))) * Decimal("100.00")
-    unit_nav = Decimal(draw(st.integers(1_000, 50_000))).scaleb(-4)
-    total_0 = (shares * unit_nav).quantize(_CENT, rounding=ROUND_HALF_UP)
-    min_cf = -max(0, int((total_0 * Decimal("100")) - Decimal("1")))
-    return shares, unit_nav, draw(_cents(min_cf, 50_000_000)), draw(st.integers(1, 14))
+def _exact_2dp_capital_bridge_strategy(draw: st.DrawFn) -> tuple[Decimal, Decimal, Decimal, int]:
+    scale = draw(st.sampled_from([0, 1, 2, 4, 6]))
+    lo_p, hi_p = {
+        0: (1, 10),
+        1: (1, 100),
+        2: (10, 1_000),
+        4: (1_000, 100_000),
+        6: (100_000, 10_000_000),
+    }[scale]
+    p = draw(st.integers(lo_p, hi_p))
+    denom = 10**scale
+    step_cents = denom // math.gcd(p, denom)
+    nav_0 = _oracle_q6(Decimal(p).scaleb(-scale))
+
+    max_m = max(1, 50_000_000 // step_cents)
+    m = draw(st.one_of(st.integers(1, min(max_m, 10)), st.integers(1, max_m)))
+    if m > 1 and draw(st.booleans()):
+        dm = -draw(st.one_of(st.integers(1, min(m - 1, 10)), st.integers(1, m - 1)))
+    else:
+        dm = draw(st.one_of(st.integers(0, min(max_m, 10)), st.integers(1, max_m)))
+
+    shares_0 = Decimal(m * step_cents).scaleb(-2)
+    delta_shares = Decimal(dm * step_cents).scaleb(-2)
+    return shares_0, nav_0, delta_shares, draw(st.integers(1, 14))
 
 
-@example(case=(Decimal("1000.00"), Decimal("1.2500"), Decimal("10000.00"), 1))
-@example(case=(Decimal("1000.00"), Decimal("1.2500"), Decimal("-1000.00"), 1))
-@example(case=(Decimal("1000.00"), Decimal("1.2500"), Decimal("10000.00"), 3))
-@given(case=_capital_bridge_strategy())
+@example(case=(Decimal("0.01"), Decimal("2.000000"), Decimal("0.01"), 1))
+@example(case=(Decimal("0.02"), Decimal("2.000000"), Decimal("-0.01"), 1))
+@example(case=(Decimal("1000.00"), Decimal("1.250000"), Decimal("8000.00"), 1))
+@example(case=(Decimal("1000.00"), Decimal("1.250000"), Decimal("-800.00"), 1))
+@example(case=(Decimal("1000.00"), Decimal("1.250000"), Decimal("8000.00"), 3))
+@example(case=(Decimal("10000.00"), Decimal("1.234567"), Decimal("10000.00"), 1))
+@given(case=_exact_2dp_capital_bridge_strategy())
 def test_property_pure_capital_flow_preserves_unit_nav(
     case: tuple[Decimal, Decimal, Decimal, int],
 ) -> None:
-    shares_0, nav_0, gap_cf, gap_days = case
-    total_0 = (shares_0 * nav_0).quantize(_CENT, rounding=ROUND_HALF_UP)
+    shares_0, nav_0, delta_shares, gap_days = case
+    total_0 = shares_0 * nav_0
+    gap_cf = delta_shares * nav_0
+    assert total_0 == _oracle_q2(total_0) and gap_cf == _oracle_q2(gap_cf)
+    total_0, gap_cf = _oracle_q2(total_0), _oracle_q2(gap_cf)
+    total_1 = total_0 + gap_cf
+    exp_shares = shares_0 + delta_shares
+    exp_nav = _oracle_q6(nav_0)
+    assert exp_shares > 0 and total_1 > 0
+
     prev_date = date(2026, 3, 13)
     today = prev_date + timedelta(days=gap_days)
     last_nav = NAVHistory(
         date=prev_date, account=_ACCOUNT, total_value=total_0,
-        shares=shares_0, nav=NavCalculator.quantize_nav(nav_0),
+        shares=shares_0, nav=exp_nav,
     )
-    metrics = NavCalculator.calc_nav_metrics(
-        today=today, total_value=total_0 + gap_cf, yesterday_nav=last_nav,
-        prev_year_end_nav=None, prev_month_end_nav=None, last_nav=last_nav, yearly_data={},
-        daily_cash_flow=gap_cf if gap_days == 1 else Decimal("0.00"), monthly_cash_flow=gap_cf,
-        yearly_cash_flow=gap_cf, cumulative_cash_flow=gap_cf, start_year=today.year,
-        initial_value=float(total_0), gap_cash_flow=gap_cf,
+    daily_cf = gap_cf if gap_days == 1 else Decimal("0.00")
+    record, metrics = _produce_nav(
+        today, _valuation(cash=total_1), last_nav,
+        daily_cf, gap_cf, gap_cf, gap_cf, gap_cf, initial_value=total_0,
     )
-    exp_nav = NavCalculator.quantize_nav(last_nav.nav)
+    assert metrics["exact_decimals"]["share_change"] == delta_shares
+    assert metrics["exact_decimals"]["shares"] == exp_shares
     assert metrics["exact_decimals"]["nav"] == exp_nav
     assert metrics["nav"] == float(exp_nav)
+    assert record.exact_decimal("share_change") == delta_shares
+    assert record.exact_decimal("shares") == exp_shares
+    assert record.exact_decimal("nav") == exp_nav
     assert metrics["daily_appreciation"] == (0.0 if gap_days == 1 else None)
+    NavCalculator.assert_nav_invariants(
+        nav_record=record, last_nav=last_nav, daily_cash_flow=float(daily_cf),
+        monthly_cash_flow=float(gap_cf), yearly_cash_flow=float(gap_cf),
+        gap_cash_flow=float(gap_cf), cumulative_cash_flow=float(gap_cf),
+        initial_value=float(total_0), require_finality=True,
+    )
 
 
+@st.composite
+def _general_capital_bridge_strategy(draw: st.DrawFn) -> tuple[Decimal, Decimal, Decimal, int]:
+    shares_0 = draw(_stratified_shares())
+    nav_0, _total_0, gap_cf = _draw_prev_nav_and_valid_flow(
+        draw, shares_0, half_cent=draw(st.booleans()), require_positive_total=True
+    )
+    return shares_0, nav_0, gap_cf, draw(st.integers(1, 14))
+
+
+@example(case=(Decimal("0.01"), Decimal("2.000000"), Decimal("0.01"), 1))
+@example(case=(Decimal("10.00"), Decimal("2.000000"), Decimal("-0.01"), 1))
+@example(case=(Decimal("0.02"), Decimal("2.000000"), Decimal("-0.01"), 1))
+@example(case=(Decimal("0.01"), Decimal("2.010000"), Decimal("-0.01"), 1))
+@example(case=(Decimal("1000.00"), Decimal("2.000000"), Decimal("0.01"), 3))
+@example(case=(Decimal("500000.00"), Decimal("1.234567"), Decimal("-1234.56"), 1))
+@given(case=_general_capital_bridge_strategy())
+def test_property_pure_capital_flow_general_matches_confirmed_share_oracle(
+    case: tuple[Decimal, Decimal, Decimal, int],
+) -> None:
+    shares_0, nav_0, gap_cf, gap_days = case
+    total_0 = max(_CENT, _oracle_q2(shares_0 * nav_0))
+    total_1 = total_0 + gap_cf
+    oracle_sc, oracle_shares, oracle_nav = _oracle_confirmed_nav(
+        prev_shares=shares_0, prev_nav=nav_0, total_value=total_1, gap_cf=gap_cf
+    )
+    assert oracle_shares > 0 and total_1 > 0
+
+    prev_date = date(2026, 3, 13)
+    today = prev_date + timedelta(days=gap_days)
+    last_nav = NAVHistory(
+        date=prev_date, account=_ACCOUNT, total_value=total_0,
+        shares=shares_0, nav=_oracle_q6(nav_0),
+    )
+    daily_cf = gap_cf if gap_days == 1 else Decimal("0.00")
+    record, metrics = _produce_nav(
+        today, _valuation(cash=total_1), last_nav,
+        daily_cf, gap_cf, gap_cf, gap_cf, gap_cf, initial_value=total_0,
+    )
+    assert metrics["exact_decimals"]["share_change"] == oracle_sc
+    assert metrics["exact_decimals"]["shares"] == oracle_shares
+    assert metrics["exact_decimals"]["nav"] == oracle_nav
+    assert metrics["shares_change"] == float(oracle_sc)
+    assert metrics["shares"] == float(oracle_shares)
+    assert metrics["nav"] == float(oracle_nav)
+    assert record.exact_decimal("share_change") == oracle_sc
+    assert record.exact_decimal("shares") == oracle_shares
+    assert record.exact_decimal("nav") == oracle_nav
+    assert metrics["daily_appreciation"] == (0.0 if gap_days == 1 else None)
+    NavCalculator.assert_nav_invariants(
+        nav_record=record, last_nav=last_nav, daily_cash_flow=float(daily_cf),
+        monthly_cash_flow=float(gap_cf), yearly_cash_flow=float(gap_cf),
+        gap_cash_flow=float(gap_cf), cumulative_cash_flow=float(gap_cf),
+        initial_value=float(total_0), require_finality=True,
+    )
+
+
+@example(shares_0=Decimal("0.01"), nav_0=Decimal("2.000000"), extra=Decimal("0.00"), rem=Decimal("0.01"))
+@example(shares_0=Decimal("10.00"), nav_0=Decimal("2.000000"), extra=Decimal("0.00"), rem=Decimal("0.01"))
 @example(shares_0=Decimal("100.00"), nav_0=Decimal("1.250000"), extra=Decimal("0.00"), rem=Decimal("10.00"))
 @example(shares_0=Decimal("100.00"), nav_0=Decimal("1.250000"), extra=Decimal("75.00"), rem=Decimal("10.00"))
 @given(
-    shares_0=_cents(100, 1_000_000), nav_0=_nav_dec(500_000, 5_000_000),
+    shares_0=_stratified_shares(), nav_0=_nav_dec(100_000, 10_000_000),
     extra=_cents(0, 1_000_000), rem=_cents(1, 1_000_000),
 )
 def test_property_over_redemption_non_positive_shares_fails_closed(
     shares_0: Decimal, nav_0: Decimal, extra: Decimal, rem: Decimal
 ) -> None:
-    full_out = (shares_0 * nav_0).quantize(_CENT, rounding=ROUND_HALF_UP)
-    if full_out < shares_0 * nav_0:
-        full_out += _CENT
-    gap_cf = -(full_out + extra)
+    gap_cf = -(_min_zeroing_outflow(shares_0, nav_0) + extra)
+    oracle_sc, oracle_shares, oracle_nav = _oracle_confirmed_nav(
+        prev_shares=shares_0, prev_nav=nav_0, total_value=rem, gap_cf=gap_cf
+    )
+    assert oracle_shares <= 0 and oracle_nav == Decimal("1.000000")
+
     last_nav = NAVHistory(
         date=date(2026, 3, 13), account=_ACCOUNT,
-        total_value=(shares_0 * nav_0).quantize(_CENT, rounding=ROUND_HALF_UP),
+        total_value=max(_CENT, _oracle_q2(shares_0 * nav_0)),
         shares=shares_0, nav=nav_0,
     )
     record, metrics = _produce_nav(
         date(2026, 3, 14), _valuation(cash=rem), last_nav, gap_cf, gap_cf, gap_cf, gap_cf, gap_cf
     )
+    assert metrics["exact_decimals"]["share_change"] == oracle_sc
+    assert metrics["exact_decimals"]["shares"] == oracle_shares
+    assert metrics["exact_decimals"]["nav"] == Decimal("1.000000")
     assert metrics["shares"] <= 0.0 and metrics["nav"] == 1.0
     with pytest.raises(ValueError, match="非 CLOSED NAV 要求 shares > 0 且 nav 存在"):
         NavCalculator.assert_nav_invariants(
@@ -476,7 +676,7 @@ def _draw_ref_nav(draw: st.DrawFn, nav_date: date) -> NAVHistory | None:
 
 @st.composite
 def _roundtrip_strategy(draw: st.DrawFn) -> dict[str, Any]:
-    mode = draw(st.sampled_from(["initial", "zero_cf", "with_cf"]))
+    mode = draw(st.sampled_from(["initial", "zero_cf", "with_cf_general", "with_cf_half_cent"]))
     today = draw(st.dates(date(2026, 1, 20), date(2026, 12, 20)))
     equity, fund = draw(_cents(0, 5_000_000)), draw(_cents(0, 5_000_000))
     option, pending = draw(_cents(-500_000, 500_000)), draw(_cents(-500_000, 500_000))
@@ -485,30 +685,29 @@ def _roundtrip_strategy(draw: st.DrawFn) -> dict[str, Any]:
     daily_cf = gap_cf = Decimal("0.00")
 
     if mode == "initial":
-        target_total = draw(_cents(1, 50_000_000))
+        target_total = draw(_stratified_shares())
         daily_cf = gap_cf = draw(_cents(-500_000, 500_000))
     elif mode == "zero_cf":
-        prev_s, prev_n = draw(_cents(1, 50_000_000)), draw(_nav_dec())
+        prev_s, prev_n = draw(_stratified_shares()), draw(_nav_dec())
         last_nav = NAVHistory(
             date=today - timedelta(days=draw(st.integers(1, 10))), account=_ACCOUNT,
-            total_value=max(_CENT, (prev_s * prev_n).quantize(_CENT, rounding=ROUND_HALF_UP)),
+            total_value=max(_CENT, _oracle_q2(prev_s * prev_n)),
             shares=prev_s, nav=prev_n,
         )
-        target_total = max(_CENT, (prev_s * draw(_nav_dec())).quantize(_CENT, rounding=ROUND_HALF_UP))
+        target_total = max(_CENT, _oracle_q2(prev_s * draw(_nav_dec())))
     else:
-        # Non-split regime: shares_dec >= 120,000, nav <= 8 => |V/S - V/S_q| < 0.34e-6 < 1e-6.
         gap_days = draw(st.integers(1, 10))
-        prev_s, prev_n = draw(_cents(20_000_000, 100_000_000)), draw(_nav_dec(500_000, 5_000_000))
+        prev_s = draw(_stratified_shares())
+        prev_n, prev_total, gap_cf = _draw_prev_nav_and_valid_flow(
+            draw, prev_s, half_cent=(mode == "with_cf_half_cent"), require_positive_total=False
+        )
         last_nav = NAVHistory(
             date=today - timedelta(days=gap_days), account=_ACCOUNT,
-            total_value=(prev_s * prev_n).quantize(_CENT, rounding=ROUND_HALF_UP),
-            shares=prev_s, nav=prev_n,
+            total_value=prev_total, shares=prev_s, nav=prev_n,
         )
-        gap_cf = draw(_nonzero_cents(4_000_000))
         daily_cf = gap_cf if gap_days == 1 else draw(_cents(-1_000_000, 1_000_000))
-        target_total = (
-            (prev_s + gap_cf / prev_n) * draw(_nav_dec(500_000, 8_000_000))
-        ).quantize(_CENT, rounding=ROUND_HALF_UP)
+        confirmed_shares = _oracle_q2(prev_s + _oracle_q2(gap_cf / prev_n))
+        target_total = max(_CENT, _oracle_q2(confirmed_shares * draw(_nav_dec())))
 
     return {
         "today": today,
@@ -523,10 +722,28 @@ def _roundtrip_strategy(draw: st.DrawFn) -> dict[str, Any]:
 
 def _assert_roundtrip(s: dict[str, Any]) -> tuple[NAVHistory, dict[str, Any]]:
     cf = s["gap_cf"]
-    rec, _ = _produce_nav(
+    rec, calc = _produce_nav(
         s["today"], s["valuation"], s["last_nav"], s["daily_cf"], cf, cf, cf, cf,
         prev_month=s["prev_month"], prev_year=s["prev_year"], initial_value=s["initial_value"],
     )
+    persisted_total = _oracle_q2(Decimal(str(s["valuation"].total_value_cny)))
+    if s["last_nav"] is not None:
+        exp_sc, exp_shares, exp_nav = _oracle_confirmed_nav(
+            prev_shares=s["last_nav"].exact_decimal("shares"),
+            prev_nav=s["last_nav"].exact_decimal("nav"),
+            total_value=persisted_total,
+            gap_cf=cf,
+        )
+    else:
+        exp_sc, exp_shares, exp_nav = _oracle_q2(cf), persisted_total, Decimal("1.000000")
+    assert exp_shares > 0
+    assert calc["exact_decimals"]["share_change"] == exp_sc
+    assert calc["exact_decimals"]["shares"] == exp_shares
+    assert calc["exact_decimals"]["nav"] == exp_nav
+    assert rec.exact_decimal("share_change") == exp_sc
+    assert rec.exact_decimal("shares") == exp_shares
+    assert rec.exact_decimal("nav") == exp_nav
+
     kwargs: dict[str, Any] = {
         "last_nav": s["last_nav"], "prev_month_end_nav": s["prev_month"],
         "prev_year_end_nav": s["prev_year"], "daily_cash_flow": float(s["daily_cf"]),
@@ -551,44 +768,70 @@ def _assert_roundtrip(s: dict[str, Any]) -> tuple[NAVHistory, dict[str, Any]]:
     "prev_month": None, "prev_year": None, "initial_value": Decimal("200000.00"),
     "daily_cf": Decimal("0.00"), "gap_cf": Decimal("10000.00"),
 })
+@example(scenario={
+    "today": date(2026, 3, 14),
+    "valuation": _valuation(Decimal("0.03")),
+    "last_nav": NAVHistory(
+        date=date(2026, 3, 13), account=_ACCOUNT, total_value=Decimal("0.02"),
+        shares=Decimal("0.01"), nav=Decimal("2.000000"),
+    ),
+    "prev_month": None, "prev_year": None, "initial_value": Decimal("0.02"),
+    "daily_cf": Decimal("0.01"), "gap_cf": Decimal("0.01"),
+})
+@example(scenario={
+    "today": date(2026, 3, 14),
+    "valuation": _valuation(Decimal("0.03")),
+    "last_nav": NAVHistory(
+        date=date(2026, 3, 13), account=_ACCOUNT, total_value=Decimal("0.04"),
+        shares=Decimal("0.02"), nav=Decimal("2.000000"),
+    ),
+    "prev_month": None, "prev_year": None, "initial_value": Decimal("0.04"),
+    "daily_cf": Decimal("-0.01"), "gap_cf": Decimal("-0.01"),
+})
+@example(scenario={
+    "today": date(2026, 3, 14),
+    "valuation": _valuation(Decimal("19.99")),
+    "last_nav": NAVHistory(
+        date=date(2026, 3, 13), account=_ACCOUNT, total_value=Decimal("20.00"),
+        shares=Decimal("10.00"), nav=Decimal("2.000000"),
+    ),
+    "prev_month": None, "prev_year": None, "initial_value": Decimal("20.00"),
+    "daily_cf": Decimal("-0.01"), "gap_cf": Decimal("-0.01"),
+})
 @given(scenario=_roundtrip_strategy())
 def test_property_roundtrip_oracle_accepts_valid_generated_nav(scenario: dict[str, Any]) -> None:
     _assert_roundtrip(scenario)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=_KnownSharesQuantizationSplitError,
-    reason=(
-        "Known producer/validator split in src/domain/nav_calculator.py: "
-        "prev(shares=0.01, nav=2.000000, total=0.02) + today(gap_cf=0.01, total=0.03) "
-        "gives shares_dec=0.015 -> persisted shares=0.02 and sole error "
-        "'nav 不等于 total_value / shares: 2.000000 != 1.500000'."
-    ),
-)
-def test_roundtrip_oracle_shrunk_small_shares_split_xfail() -> None:
+def test_roundtrip_oracle_shrunk_small_shares_confirmed_nav() -> None:
     last_nav = NAVHistory(
         date=date(2026, 3, 13), account=_ACCOUNT, total_value=Decimal("0.02"),
         shares=Decimal("0.01"), nav=Decimal("2.000000"),
     )
     gap_cf = Decimal("0.01")
-    # Producer runs outside try/except so any construction-stage ValueError is never masked.
-    record, _ = _produce_nav(
+    record, calc = _produce_nav(
         date(2026, 3, 14), _valuation(cash=Decimal("0.03")), last_nav,
         gap_cf, gap_cf, gap_cf, gap_cf, gap_cf,
     )
-    assert record.shares == 0.02 and record.nav == 2.0
-    expected = "NAV 记录自校验失败: nav 不等于 total_value / shares: 2.000000 != 1.500000"
-    try:
+    assert calc["exact_decimals"]["share_change"] == Decimal("0.01")
+    assert calc["exact_decimals"]["shares"] == Decimal("0.02")
+    assert calc["exact_decimals"]["nav"] == Decimal("1.500000")
+    assert record.exact_decimal("share_change") == Decimal("0.01")
+    assert record.exact_decimal("shares") == Decimal("0.02")
+    assert record.exact_decimal("nav") == Decimal("1.500000")
+    assert record.shares == 0.02 and record.nav == 1.5
+    NavCalculator.assert_nav_invariants(
+        nav_record=record, last_nav=last_nav, daily_cash_flow=float(gap_cf),
+        monthly_cash_flow=float(gap_cf), yearly_cash_flow=float(gap_cf),
+        gap_cash_flow=float(gap_cf), cumulative_cash_flow=float(gap_cf), require_finality=True,
+    )
+    stale_unconfirmed = record.model_copy(deep=True, update={"nav": Decimal("2.000000")})
+    with pytest.raises(ValueError, match="nav 不等于 total_value / shares"):
         NavCalculator.assert_nav_invariants(
-            nav_record=record, last_nav=last_nav, daily_cash_flow=float(gap_cf),
+            nav_record=stale_unconfirmed, last_nav=last_nav, daily_cash_flow=float(gap_cf),
             monthly_cash_flow=float(gap_cf), yearly_cash_flow=float(gap_cf),
             gap_cash_flow=float(gap_cf), cumulative_cash_flow=float(gap_cf), require_finality=True,
         )
-    except ValueError as exc:
-        if str(exc) == expected:
-            raise _KnownSharesQuantizationSplitError(str(exc)) from exc
-        raise
 
 
 @given(
