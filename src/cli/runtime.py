@@ -153,22 +153,23 @@ def _apply_env_and_cli_overrides(args: Any) -> dict[str, Optional[str]]:
 
 
 def build_offline_calendar() -> tuple[BusinessCalendarService, dict[str, Any]]:
-    """Build a strictly offline BusinessCalendarService using local configured holidays only.
+    """Build the strictly offline authoritative static CN/HK/US exchange calendar.
 
     Never invokes ``BusinessCalendarService.from_config()`` or ``futu.OpenQuoteContext``.
     """
     from src.app.quality.nav_freshness import load_offline_nav_calendar
+    from src.domain.nav.exchange_calendar import COVERAGE_END, COVERAGE_START
 
     cal = load_offline_nav_calendar()
-    basis = "offline_configured_holidays" if cal.holidays else "offline_weekday_heuristic"
     meta: dict[str, Any] = {
-        "calendar_basis": basis,
-        "calendar_verified": False,
-        "configured_holidays_count": len(cal.holidays),
+        "calendar_basis": "static_exchange_calendar",
+        "calendar_verified": bool(cal.is_verified),
+        "coverage_start": COVERAGE_START.isoformat(),
+        "coverage_end": COVERAGE_END.isoformat(),
         "note": (
-            "Offline local calendar excludes weekends and configured nav.holidays only; "
-            "without an authoritative 3-market trading calendar, unverified weekday gaps "
-            "are not asserted as confirmed missing-NAV blockers."
+            "Offline authoritative static CN/HK/US exchange trading calendar "
+            f"({COVERAGE_START.isoformat()}..{COVERAGE_END.isoformat()}); "
+            "dates outside verified coverage fail closed."
         ),
     }
     return cal, meta

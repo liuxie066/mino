@@ -52,17 +52,29 @@ def _offline_perf_service(service: Any) -> tuple[PerformanceQueryService, dict[s
 
 
 def _calendar_warnings(res: Mapping[str, Any], cal_meta: Mapping[str, Any]) -> tuple[Any, ...]:
-    unverified = [g for g in res.get("gaps") or () if g.get("code") == "UNVERIFIED_WEEKDAY_GAP"]
-    if not unverified:
-        return ()
-    return (
-        {
-            "code": "OFFLINE_CALENDAR_UNVERIFIED",
-            "calendar_basis": cal_meta.get("calendar_basis"),
-            "calendar_verified": False,
-            "message": cal_meta.get("note"),
-        },
-    )
+    warnings: list[dict[str, Any]] = []
+    gaps = res.get("gaps") or ()
+    unverified = [g for g in gaps if g.get("code") == "UNVERIFIED_WEEKDAY_GAP"]
+    if unverified:
+        warnings.append(
+            {
+                "code": "OFFLINE_CALENDAR_UNVERIFIED",
+                "calendar_basis": cal_meta.get("calendar_basis"),
+                "calendar_verified": False,
+                "message": cal_meta.get("note"),
+            }
+        )
+    cal_invalid = [g for g in gaps if g.get("code") == "NAV_CALENDAR_CONFIG_INVALID"]
+    if cal_invalid:
+        warnings.append(
+            {
+                "code": "NAV_CALENDAR_CONFIG_INVALID",
+                "calendar_basis": cal_meta.get("calendar_basis"),
+                "calendar_verified": False,
+                "message": cal_invalid[0].get("message") or cal_meta.get("note"),
+            }
+        )
+    return tuple(warnings)
 
 
 def _cmd_perf_nav(args: argparse.Namespace, service: Any) -> CommandResult:
@@ -76,6 +88,7 @@ def _cmd_perf_nav(args: argparse.Namespace, service: Any) -> CommandResult:
         frequency=args.frequency,
     )
     status = res.pop("status")
+    effective_verified = bool(res.get("calendar_verified", cal_meta.get("calendar_verified", False)))
     return CommandResult(
         data=res,
         meta={
@@ -83,7 +96,7 @@ def _cmd_perf_nav(args: argparse.Namespace, service: Any) -> CommandResult:
             "account_id": account_id,
             "frequency": args.frequency,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_verified,
         },
         warnings=_calendar_warnings(res, cal_meta),
         status=status,
@@ -103,13 +116,14 @@ def _cmd_perf_return(args: argparse.Namespace, service: Any) -> CommandResult:
         period=tscope.period,
     )
     status = res.pop("status")
+    effective_verified = bool(res.get("calendar_verified", cal_meta.get("calendar_verified", False)))
     return CommandResult(
         data=res,
         meta={
             "command": "mino performance return",
             "account_id": account_id,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_verified,
         },
         warnings=_calendar_warnings(res, cal_meta),
         status=status,
@@ -129,13 +143,14 @@ def _cmd_perf_drawdown(args: argparse.Namespace, service: Any) -> CommandResult:
         end_date=tscope.end_date,
     )
     status = res.pop("status")
+    effective_verified = bool(res.get("calendar_verified", cal_meta.get("calendar_verified", False)))
     return CommandResult(
         data=res,
         meta={
             "command": "mino performance drawdown",
             "account_id": account_id,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_verified,
         },
         warnings=_calendar_warnings(res, cal_meta),
         status=status,
@@ -157,6 +172,7 @@ def _cmd_perf_attribution(args: argparse.Namespace, service: Any) -> CommandResu
         group_by=args.group_by,
     )
     status = res.pop("status")
+    effective_verified = bool(res.get("calendar_verified", cal_meta.get("calendar_verified", False)))
     return CommandResult(
         data=res,
         meta={
@@ -164,7 +180,7 @@ def _cmd_perf_attribution(args: argparse.Namespace, service: Any) -> CommandResu
             "account_id": account_id,
             "group_by": args.group_by,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_verified,
         },
         warnings=_calendar_warnings(res, cal_meta),
         status=status,

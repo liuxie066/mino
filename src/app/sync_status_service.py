@@ -19,6 +19,7 @@ from src import config
 from src.app.account_group_service import derive_account_sync_mode
 from src.app.business_calendar_service import (
     BusinessCalendarService,
+    TradingCalendarUnavailableError,
     fork_operation_calendar,
 )
 from src.app.cash_flow_effect_store import CashFlowEffectStore, UNRESOLVED_STATES
@@ -27,11 +28,18 @@ from src.app.compensation_service import CompensationService
 from src.app.futu_sync_evidence import FutuSyncEvidenceStore
 from src.app.nav_finality import evaluate_nav_finality
 from src.app.operation_state import OperationStateStore
+from src.app.quality.nav_freshness import (
+    check_static_calendar_coverage,
+    load_offline_nav_calendar,
+    resolve_expected_nav_date_strict,
+)
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
     cash_flow_generated_fingerprint,
 )
+from src.domain.nav.exchange_calendar import CalendarUnavailableError
 from src.storage.sqlite.connection import parse_strict_decimal
+from src.time_utils import bj_today
 
 
 DEFAULT_FUTU_SYNC_STALE_HOURS = 36.0
@@ -117,7 +125,7 @@ class SyncStatusService:
         self.operation_store = operation_store
         self.evidence_store = evidence_store or FutuSyncEvidenceStore()
         self.compensation = compensation
-        self.calendar = calendar or BusinessCalendarService.from_config()
+        self.calendar = calendar if calendar is not None else load_offline_nav_calendar()
         self.backup_root = (
             Path(backup_root).expanduser()
             if backup_root is not None
@@ -336,7 +344,27 @@ class SyncStatusService:
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=UTC)
         op_calendar = fork_operation_calendar(self.calendar)
-        expected_nav_date = op_calendar.default_nav_date(run_date=run_date)
+        expected_nav_date: Optional[date] = None
+        calendar_error: Optional[str] = None
+        effective_run_date = (
+            run_date
+            if isinstance(run_date, date) and not isinstance(run_date, datetime)
+            else (
+                run_date.date()
+                if isinstance(run_date, datetime)
+                else (date.fromisoformat(str(run_date)[:10]) if run_date is not None else bj_today())
+            )
+        )
+        try:
+            if getattr(op_calendar, "_static_provider", None) is not None:
+                expected_nav_date = resolve_expected_nav_date_strict(
+                    op_calendar,
+                    run_day=effective_run_date,
+                )
+            else:
+                expected_nav_date = op_calendar.default_nav_date(run_date=run_date)
+        except (TradingCalendarUnavailableError, CalendarUnavailableError) as exc:
+            calendar_error = str(exc)
 
         backend = str(getattr(self.storage, "backend_name", "unknown"))
         schema_version, write_seq = self._schema_and_write_seq()
@@ -380,6 +408,7 @@ class SyncStatusService:
         account_reports: list[dict[str, Any]] = []
         all_blockers: list[dict[str, Any]] = []
         report_by_account: dict[str, dict[str, Any]] = {}
+        account_calendar_error: Optional[str] = None
 
         for row in sorted(meta_rows, key=lambda item: item["account_id"]):
             acc_id = row["account_id"]
@@ -438,14 +467,29 @@ class SyncStatusService:
             latest_nav_finality = None
             nav_lag_days: Optional[int] = None
             nav_up_to_date = False
+            acc_calendar_error = calendar_error
+            if latest_nav is not None and acc_calendar_error is None:
+                latest_cov_err = check_static_calendar_coverage(
+                    op_calendar, latest_nav.date, role="latest_nav_date"
+                )
+                if latest_cov_err is not None:
+                    acc_calendar_error = latest_cov_err
+                    if account_calendar_error is None:
+                        account_calendar_error = latest_cov_err
+
+            acc_expected_nav_date = (
+                expected_nav_date if acc_calendar_error is None else None
+            )
+
             if latest_nav is not None:
                 finality_eval = evaluate_nav_finality(
                     dict(latest_nav.details or {}),
                     target_date=latest_nav.date,
                 )
                 latest_nav_finality = finality_eval.finality
-                nav_lag_days = max(0, (expected_nav_date - latest_nav.date).days)
-                nav_up_to_date = (latest_nav.date >= expected_nav_date) and finality_eval.eligible
+                if acc_expected_nav_date is not None:
+                    nav_lag_days = max(0, (acc_expected_nav_date - latest_nav.date).days)
+                    nav_up_to_date = (latest_nav.date >= acc_expected_nav_date) and finality_eval.eligible
                 if not finality_eval.eligible and status == "active" and nav_enabled:
                     gaps.append({
                         "code": "NAV_NOT_FINAL",
@@ -456,26 +500,39 @@ class SyncStatusService:
                             "reason": finality_eval.reason,
                         },
                     })
-                elif latest_nav.date < expected_nav_date and status == "active" and nav_enabled:
+                elif (
+                    acc_expected_nav_date is not None
+                    and latest_nav.date < acc_expected_nav_date
+                    and status == "active"
+                    and nav_enabled
+                ):
                     gaps.append({
                         "code": "NAV_BEHIND_BUSINESS_DAY",
                         "severity": "warning",
                         "message": (
                             f"latest NAV date {latest_nav.date.isoformat()} is behind expected "
-                            f"business day {expected_nav_date.isoformat()} by {nav_lag_days} day(s)"
+                            f"business day {acc_expected_nav_date.isoformat()} by {nav_lag_days} day(s)"
                         ),
                         "details": {
                             "latest_nav_date": latest_nav.date.isoformat(),
-                            "expected_nav_date": expected_nav_date.isoformat(),
+                            "expected_nav_date": acc_expected_nav_date.isoformat(),
                             "lag_days": nav_lag_days,
                         },
                     })
-            elif status == "active" and nav_enabled and nonzero_rows:
+            elif status == "active" and nav_enabled and nonzero_rows and acc_expected_nav_date is not None:
                 gaps.append({
                     "code": "NAV_MISSING",
                     "severity": "warning",
                     "message": f"active account {acc_id} has holdings but no NAV history yet",
-                    "details": {"expected_nav_date": expected_nav_date.isoformat()},
+                    "details": {"expected_nav_date": acc_expected_nav_date.isoformat()},
+                })
+
+            if acc_calendar_error is not None and status == "active" and nav_enabled:
+                gaps.append({
+                    "code": "NAV_CALENDAR_CONFIG_INVALID",
+                    "severity": "blocker",
+                    "message": f"offline trading calendar unavailable: {acc_calendar_error}",
+                    "details": {"error": acc_calendar_error},
                 })
 
             # Futu online sync freshness
@@ -645,20 +702,19 @@ class SyncStatusService:
                     NavCoverageAuditService,
                     summarize_nav_coverage_for_overview,
                 )
-                from src.time_utils import bj_today
 
-                effective_run_date = run_date or bj_today()
+                cov_run_date = effective_run_date
                 cov_calendar = resolve_coverage_calendar(op_calendar, storage=self.storage)
                 cov_svc = NavCoverageAuditService(
                     storage=self.storage,
                     operation_state_store=op_store,
                     calendar=cov_calendar,
                     now_utc_factory=lambda: now_utc,
-                    run_date_factory=lambda: effective_run_date,
+                    run_date_factory=lambda: cov_run_date,
                 )
                 cov_payload = cov_svc.get_fresh_account_coverage_readonly(
                     acc_id,
-                    run_date=effective_run_date,
+                    run_date=cov_run_date,
                     now_utc=now_utc,
                     calendar=cov_calendar,
                 )
@@ -686,7 +742,9 @@ class SyncStatusService:
                 "manual_snapshot_at_utc": manual_snapshot_at_utc,
                 "latest_nav_date": latest_nav_date.isoformat() if latest_nav_date else None,
                 "latest_nav_finality": latest_nav_finality,
-                "expected_nav_date": expected_nav_date.isoformat(),
+                "expected_nav_date": (
+                    acc_expected_nav_date.isoformat() if acc_expected_nav_date is not None else None
+                ),
                 "nav_lag_days": nav_lag_days,
                 "nav_up_to_date": nav_up_to_date,
                 "nav_coverage_summary": nav_coverage_summary,
@@ -763,6 +821,12 @@ class SyncStatusService:
                     "member_gaps": member_gaps,
                 })
 
+        top_calendar_error = calendar_error or account_calendar_error
+        top_expected_nav_date = (
+            expected_nav_date.isoformat()
+            if (expected_nav_date is not None and top_calendar_error is None)
+            else None
+        )
         return {
             "success": True,
             "read_only": True,
@@ -770,7 +834,8 @@ class SyncStatusService:
             "storage_backend": backend,
             "schema_version": schema_version,
             "write_seq": write_seq,
-            "expected_nav_date": expected_nav_date.isoformat(),
+            "expected_nav_date": top_expected_nav_date,
+            **({"calendar_error": top_calendar_error} if top_calendar_error is not None else {}),
             "checked_at_utc": now_utc.isoformat().replace("+00:00", "Z"),
             "latest_consistent_recovery": latest_recovery,
             "accounts": account_reports,

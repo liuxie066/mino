@@ -3,19 +3,23 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
-from src import config
-from src.app.business_calendar_service import BusinessCalendarService
+from src.app.business_calendar_service import (
+    BusinessCalendarService,
+    TradingCalendarUnavailableError,
+)
 from src.app.capital_facts_service import CapitalFactsService
 from src.app.cash_flow_fx_confirmation import evaluate_cash_flow_fx_confirmation
 from src.app.nav_finality import evaluate_nav_finality
 from src.app.operation_state import OperationStateStore
+from src.app.quality.nav_freshness import load_offline_nav_calendar
 from src.domain.cash_flow_contracts import (
     CompletedCashFlowFacts,
     ManualCashFlowFacts,
     cash_flow_generated_fingerprint,
 )
+from src.domain.nav.exchange_calendar import CalendarUnavailableError
 from src.domain.nav.period_metrics import (
     MONEY_QUANT,
     NavPoint,
@@ -127,6 +131,23 @@ def _extract_nav_point(nav: Any) -> Optional[NavPoint]:
 class PerformanceQueryService:
     """Read-only NAV series, period return, drawdown, and honest attribution service."""
 
+    @staticmethod
+    def _derive_calendar_meta(calendar: Any) -> dict[str, Any]:
+        source = getattr(calendar, "calendar_source", None)
+        is_verified = bool(getattr(calendar, "is_verified", False))
+        if source == "static_exchange_calendar":
+            basis = "static_exchange_calendar"
+        elif source and source != "offline_holidays":
+            basis = str(source)
+        elif getattr(calendar, "holidays", None):
+            basis = "offline_configured_holidays"
+        else:
+            basis = "offline_weekday_heuristic"
+        return {
+            "calendar_basis": basis,
+            "calendar_verified": is_verified,
+        }
+
     def __init__(
         self,
         *,
@@ -138,41 +159,13 @@ class PerformanceQueryService:
         self.storage = storage
         if calendar is not None:
             self.calendar = calendar
-            self.calendar_meta = dict(
-                calendar_meta
-                or {
-                    "calendar_basis": (
-                        "offline_configured_holidays"
-                        if getattr(calendar, "holidays", None)
-                        else "offline_weekday_heuristic"
-                    ),
-                    "calendar_verified": False,
-                }
-            )
         else:
-            holidays: list[str] = []
-            for key in ("nav.holidays", "calendar.holidays"):
-                raw = config.get(key)
-                if raw in (None, ""):
-                    continue
-                if isinstance(raw, str):
-                    holidays.extend(part.strip() for part in raw.split(",") if part.strip())
-                elif isinstance(raw, (list, tuple, set)):
-                    holidays.extend(str(item).strip() for item in raw if str(item or "").strip())
-            self.calendar = BusinessCalendarService(holidays=holidays)
-            self.calendar_meta = dict(
-                calendar_meta
-                or {
-                    "calendar_basis": (
-                        "offline_configured_holidays"
-                        if self.calendar.holidays
-                        else "offline_weekday_heuristic"
-                    ),
-                    "calendar_verified": False,
-                }
-            )
-        self.calendar_basis = str(self.calendar_meta.get("calendar_basis") or "offline_weekday_heuristic")
-        self.calendar_verified = bool(self.calendar_meta.get("calendar_verified", False))
+            self.calendar = load_offline_nav_calendar()
+        derived = self._derive_calendar_meta(self.calendar)
+        merged_meta = {**derived, **dict(calendar_meta or {})}
+        self.calendar_meta = merged_meta
+        self.calendar_basis = str(merged_meta.get("calendar_basis") or derived["calendar_basis"])
+        self.calendar_verified = bool(merged_meta.get("calendar_verified", derived["calendar_verified"]))
         self._operation_store = operation_store
 
     def _require_account(self, account_id: str) -> str:
@@ -211,58 +204,156 @@ class PerformanceQueryService:
             return None
         return OperationStateStore(db_path=db_path, read_only=True)
 
+    def _probe_calendar_boundary(
+        self,
+        *dates: Optional[date],
+    ) -> tuple[list[str], Optional[str]]:
+        out_of_coverage: list[str] = []
+        seen: set[str] = set()
+        first_error: Optional[str] = None
+        static_provider = getattr(self.calendar, "_static_provider", None)
+        for day in dates:
+            if day is None:
+                continue
+            iso = day.isoformat()
+            if static_provider is not None and not static_provider.is_in_coverage(day):
+                if iso not in seen:
+                    seen.add(iso)
+                    out_of_coverage.append(iso)
+                if first_error is None:
+                    first_error = (
+                        f"date {iso} is outside verified static calendar coverage "
+                        f"({static_provider.coverage_start.isoformat()}.."
+                        f"{static_provider.coverage_end.isoformat()})"
+                    )
+                continue
+            try:
+                self.calendar.is_business_day(day)
+            except (TradingCalendarUnavailableError, CalendarUnavailableError) as exc:
+                if iso not in seen:
+                    seen.add(iso)
+                    out_of_coverage.append(iso)
+                if first_error is None:
+                    first_error = str(exc)
+        return out_of_coverage, first_error
+
     def _missing_business_day_gaps(
         self,
         points: list[NavPoint],
         *,
         start_date: Optional[date],
         end_date: Optional[date],
-    ) -> list[dict[str, Any]]:
-        if not points:
-            return []
-        present = {p.nav_date for p in points}
-        lo = start_date if start_date is not None else points[0].nav_date
-        hi = end_date if end_date is not None else points[-1].nav_date
-        if lo > hi:
-            return []
-        # Bound gap inspection within the actual observed series span or requested window
-        lo_bound = max(lo, points[0].nav_date)
-        hi_bound = min(hi, points[-1].nav_date)
+        extra_probe_dates: Sequence[Optional[date]] = (),
+    ) -> tuple[list[dict[str, Any]], bool]:
+        effective_verified = self.calendar_verified
+        unverified_dates: list[str] = []
+        unverified_seen: set[str] = set()
+        calendar_error: Optional[str] = None
         missing_dates: list[str] = []
-        cur = lo_bound
-        while cur <= hi_bound:
-            if self.calendar.is_business_day(cur) and cur not in present:
-                missing_dates.append(cur.isoformat())
-            cur += timedelta(days=1)
-        if not missing_dates:
-            return []
-        if not self.calendar_verified:
-            return [
+
+        boundary_out, boundary_err = self._probe_calendar_boundary(
+            start_date,
+            end_date,
+            *extra_probe_dates,
+        )
+        for iso in boundary_out:
+            if iso not in unverified_seen:
+                unverified_seen.add(iso)
+                unverified_dates.append(iso)
+        if boundary_err is not None:
+            effective_verified = False
+            calendar_error = boundary_err
+
+        if points:
+            present = {p.nav_date for p in points}
+            lo = start_date if start_date is not None else points[0].nav_date
+            hi = end_date if end_date is not None else points[-1].nav_date
+            if lo <= hi:
+                # Bound gap inspection within the actual observed series span or requested window
+                lo_bound = max(lo, points[0].nav_date)
+                hi_bound = min(hi, points[-1].nav_date)
+                static_provider = getattr(self.calendar, "_static_provider", None)
+                cur = lo_bound
+                while cur <= hi_bound:
+                    if static_provider is not None and not static_provider.is_in_coverage(cur):
+                        effective_verified = False
+                        iso = cur.isoformat()
+                        if iso not in unverified_seen:
+                            unverified_seen.add(iso)
+                            unverified_dates.append(iso)
+                        if calendar_error is None:
+                            calendar_error = (
+                                f"date {iso} is outside verified static calendar coverage "
+                                f"({static_provider.coverage_start.isoformat()}.."
+                                f"{static_provider.coverage_end.isoformat()})"
+                            )
+                    else:
+                        try:
+                            is_biz = self.calendar.is_business_day(cur)
+                        except (TradingCalendarUnavailableError, CalendarUnavailableError) as exc:
+                            effective_verified = False
+                            iso = cur.isoformat()
+                            if iso not in unverified_seen:
+                                unverified_seen.add(iso)
+                                unverified_dates.append(iso)
+                            if calendar_error is None:
+                                calendar_error = str(exc)
+                        else:
+                            if is_biz and cur not in present:
+                                missing_dates.append(cur.isoformat())
+                    if cur == date.max:
+                        break
+                    cur += timedelta(days=1)
+
+        gaps: list[dict[str, Any]] = []
+        if missing_dates:
+            if not self.calendar_verified:
+                gaps.append(
+                    {
+                        "code": "UNVERIFIED_WEEKDAY_GAP",
+                        "severity": "info",
+                        "confirmed": False,
+                        "count": len(missing_dates),
+                        "dates": missing_dates,
+                        "calendar_basis": self.calendar_basis,
+                        "message": (
+                            f"{len(missing_dates)} weekday(s) have no persisted NAV row; offline local "
+                            "calendar has no authoritative 3-market holiday schedule so these may be "
+                            "market-wide holidays and are not asserted as confirmed missing-NAV blockers"
+                        ),
+                    }
+                )
+            else:
+                gaps.append(
+                    {
+                        "code": "MISSING_BUSINESS_DAY_NAV",
+                        "severity": "warning",
+                        "confirmed": True,
+                        "count": len(missing_dates),
+                        "dates": missing_dates,
+                        "calendar_basis": self.calendar_basis,
+                        "message": f"{len(missing_dates)} business day(s) have no persisted NAV row in range",
+                    }
+                )
+
+        if calendar_error is not None:
+            sorted_unverified = sorted(unverified_dates)
+            gaps.append(
                 {
-                    "code": "UNVERIFIED_WEEKDAY_GAP",
-                    "severity": "info",
-                    "confirmed": False,
-                    "count": len(missing_dates),
-                    "dates": missing_dates,
+                    "code": "NAV_CALENDAR_CONFIG_INVALID",
+                    "severity": "warning",
+                    "confirmed": True,
+                    "count": len(sorted_unverified),
+                    "dates": sorted_unverified,
                     "calendar_basis": self.calendar_basis,
+                    "calendar_verified": False,
                     "message": (
-                        f"{len(missing_dates)} weekday(s) have no persisted NAV row; offline local "
-                        "calendar has no authoritative 3-market holiday schedule so these may be "
-                        "market-wide holidays and are not asserted as confirmed missing-NAV blockers"
+                        f"offline trading calendar unavailable for {len(sorted_unverified)} date(s) "
+                        f"outside verified coverage: {calendar_error}"
                     ),
                 }
-            ]
-        return [
-            {
-                "code": "MISSING_BUSINESS_DAY_NAV",
-                "severity": "warning",
-                "confirmed": True,
-                "count": len(missing_dates),
-                "dates": missing_dates,
-                "calendar_basis": self.calendar_basis,
-                "message": f"{len(missing_dates)} business day(s) have no persisted NAV row in range",
-            }
-        ]
+            )
+        return gaps, effective_verified
 
     def _sum_external_flows_in_window(
         self,
@@ -371,7 +462,7 @@ class PerformanceQueryService:
             end_date=end_date,
             frequency=frequency,
         )
-        gaps = self._missing_business_day_gaps(
+        gaps, effective_verified = self._missing_business_day_gaps(
             daily_in_window,
             start_date=start_date,
             end_date=end_date,
@@ -392,7 +483,7 @@ class PerformanceQueryService:
             "start_date": start_date.isoformat() if start_date else None,
             "end_date": end_date.isoformat() if end_date else None,
             "calendar_basis": self.calendar_basis,
-            "calendar_verified": self.calendar_verified,
+            "calendar_verified": effective_verified,
             "count": len(selected),
             "points": [format_nav_point(p) for p in selected],
             "gaps": gaps,
@@ -411,6 +502,12 @@ class PerformanceQueryService:
         gaps: list[dict[str, Any]] = []
 
         if not all_points:
+            cal_gaps, effective_verified = self._missing_business_day_gaps(
+                [],
+                start_date=start_date,
+                end_date=end_date,
+            )
+            gaps.extend(cal_gaps)
             gaps.append({
                 "code": "NAV_HISTORY_EMPTY",
                 "message": f"account {cleaned} has no persisted NAV history",
@@ -419,6 +516,8 @@ class PerformanceQueryService:
                 "status": "unavailable",
                 "account_id": cleaned,
                 "currency": "CNY",
+                "calendar_basis": self.calendar_basis,
+                "calendar_verified": effective_verified,
                 "anchor_date": None,
                 "end_date": None,
                 "opening_assets": None,
@@ -482,13 +581,13 @@ class PerformanceQueryService:
         )
 
         if anchor_point is not None and end_point is not None:
-            gaps.extend(
-                self._missing_business_day_gaps(
-                    window_points,
-                    start_date=anchor_point.nav_date,
-                    end_date=end_point.nav_date,
-                )
+            cal_gaps, effective_verified = self._missing_business_day_gaps(
+                window_points,
+                start_date=anchor_point.nav_date,
+                end_date=end_point.nav_date,
+                extra_probe_dates=(start_date, end_date),
             )
+            gaps.extend(cal_gaps)
             net_flow, flow_gaps = self._sum_external_flows_in_window(
                 cleaned,
                 after_date=anchor_point.nav_date,
@@ -496,6 +595,16 @@ class PerformanceQueryService:
             )
             gaps.extend(flow_gaps)
         else:
+            cal_gaps, effective_verified = self._missing_business_day_gaps(
+                [],
+                start_date=start_date,
+                end_date=end_date,
+                extra_probe_dates=(
+                    anchor_point.nav_date if anchor_point is not None else None,
+                    end_point.nav_date if end_point is not None else None,
+                ),
+            )
+            gaps.extend(cal_gaps)
             net_flow = None
 
         metrics = compute_period_return(
@@ -568,7 +677,7 @@ class PerformanceQueryService:
             "account_id": cleaned,
             "currency": "CNY",
             "calendar_basis": self.calendar_basis,
-            "calendar_verified": self.calendar_verified,
+            "calendar_verified": effective_verified,
             **metrics,
             "reconciliation": reconciliation,
             "gaps": gaps,
@@ -590,7 +699,7 @@ class PerformanceQueryService:
             frequency="daily",
         )
         dd = compute_drawdown(selected)
-        gaps = self._missing_business_day_gaps(
+        gaps, effective_verified = self._missing_business_day_gaps(
             selected,
             start_date=start_date,
             end_date=end_date,
@@ -610,7 +719,7 @@ class PerformanceQueryService:
             "start_date": start_date.isoformat() if start_date else (selected[0].nav_date.isoformat() if selected else None),
             "end_date": end_date.isoformat() if end_date else (selected[-1].nav_date.isoformat() if selected else None),
             "calendar_basis": self.calendar_basis,
-            "calendar_verified": self.calendar_verified,
+            "calendar_verified": effective_verified,
             **dd,
             "gaps": gaps,
         }
@@ -673,6 +782,8 @@ class PerformanceQueryService:
             "account_id": cleaned,
             "group_by": group_by,
             "currency": "CNY",
+            "calendar_basis": period_res.get("calendar_basis", self.calendar_basis),
+            "calendar_verified": bool(period_res.get("calendar_verified", self.calendar_verified)),
             "anchor_date": period_res.get("anchor_date"),
             "end_date": period_res.get("end_date"),
             "pnl": total_pnl,

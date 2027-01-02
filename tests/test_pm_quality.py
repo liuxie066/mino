@@ -928,21 +928,21 @@ def test_weekend_and_monday_transition_nav_freshness(
 @pytest.mark.parametrize(
     ("now_utc", "receipt_obs", "expect_stale", "expected_nav_date"),
     [
-        # Thu Oct 1 08:30 CST (first holiday day, Wed Sep 30 NAV already written) -> fresh
-        (datetime(2026, 10, 1, 0, 30, tzinfo=UTC), "2026-10-01T00:11:00Z", False, "2026-09-30"),
-        # Mon Oct 5 12:00 CST (mid-holiday) -> fresh
-        (datetime(2026, 10, 5, 4, 0, tzinfo=UTC), "2026-10-05T00:11:00Z", False, "2026-09-30"),
-        # Thu Oct 8 08:24 CST (reopen day before 08:25) -> fresh
-        (datetime(2026, 10, 8, 0, 24, tzinfo=UTC), "2026-10-07T09:11:00Z", False, "2026-09-30"),
-        # Thu Oct 8 08:26 CST (reopen day after 08:25; Thu market still trading) -> fresh
-        (datetime(2026, 10, 8, 0, 26, tzinfo=UTC), "2026-10-08T00:11:00Z", False, "2026-09-30"),
-        # Fri Oct 9 08:24 CST (day after reopen before 08:25 grace) -> fresh
-        (datetime(2026, 10, 9, 0, 24, tzinfo=UTC), "2026-10-08T09:11:00Z", False, "2026-09-30"),
-        # Fri Oct 9 08:26 CST (past grace without Thu Oct 8 NAV) -> STALE!
-        (datetime(2026, 10, 9, 0, 26, tzinfo=UTC), "2026-10-09T00:11:00Z", True, "2026-10-08"),
+        # Fri 2027-01-01 08:30 CST (New Year all-3-market holiday; Thu 2026-12-31 NAV written) -> fresh
+        (datetime(2027, 1, 1, 0, 30, tzinfo=UTC), "2027-01-01T00:11:00Z", False, "2026-12-31"),
+        # Sat 2027-01-02 08:25 CST (day after New Year all-3-market holiday) -> fresh
+        (datetime(2027, 1, 2, 0, 25, tzinfo=UTC), "2027-01-02T00:11:00Z", False, "2026-12-31"),
+        # Mon 2027-01-04 08:24 CST (reopen day before 08:25) -> fresh
+        (datetime(2027, 1, 4, 0, 24, tzinfo=UTC), "2027-01-02T00:11:00Z", False, "2026-12-31"),
+        # Mon 2027-01-04 08:26 CST (reopen day after 08:25; Mon market still trading) -> fresh
+        (datetime(2027, 1, 4, 0, 26, tzinfo=UTC), "2027-01-04T00:11:00Z", False, "2026-12-31"),
+        # Tue 2027-01-05 08:24 CST (day after reopen before 08:25 grace) -> fresh
+        (datetime(2027, 1, 5, 0, 24, tzinfo=UTC), "2027-01-04T09:11:00Z", False, "2026-12-31"),
+        # Tue 2027-01-05 08:26 CST (past grace without Mon 2027-01-04 NAV) -> STALE!
+        (datetime(2027, 1, 5, 0, 26, tzinfo=UTC), "2027-01-05T00:11:00Z", True, "2027-01-04"),
     ],
 )
-def test_configured_multi_day_holiday_keeps_pre_holiday_nav_fresh_until_post_reopen_deadline(
+def test_all_market_holiday_keeps_pre_holiday_nav_fresh_until_post_reopen_deadline(
     monkeypatch,
     tmp_path: Path,
     now_utc: datetime,
@@ -950,15 +950,11 @@ def test_configured_multi_day_holiday_keeps_pre_holiday_nav_fresh_until_post_reo
     expect_stale: bool,
     expected_nav_date: str,
 ):
-    _configure_with_holidays(
-        monkeypatch,
-        tmp_path,
-        holidays=["2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07"],
-    )
+    _configure_with_holidays(monkeypatch, tmp_path)
     _forbid_opend_calendar(monkeypatch)
     receipt_store = FutuSyncEvidenceStore(tmp_path / "receipts")
     _publish_receipt(receipt_store, _receipt(observed_at_utc=receipt_obs))
-    pre_holiday_nav = _final_nav_on(date(2026, 9, 30), observed_at_utc="2026-10-01T00:12:00Z")
+    pre_holiday_nav = _final_nav_on(date(2026, 12, 31), observed_at_utc="2027-01-01T00:12:00Z")
     storage = SimpleNamespace(
         get_latest_nav=lambda _account, *, fresh=False: pre_holiday_nav,
         audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
@@ -1217,7 +1213,6 @@ def test_evaluate_nav_freshness_rejects_naive_clock_invalid_date_and_plus_one_da
     invalid = evaluate_nav_freshness(
         "not-a-date",
         now=datetime(2026, 12, 30, 0, 26, tzinfo=UTC),
-        holidays=[],
     )
     assert invalid.status == "unknown"
     assert invalid.reason_code == "NAV_EVIDENCE_MISSING"
@@ -1229,7 +1224,6 @@ def test_evaluate_nav_freshness_rejects_naive_clock_invalid_date_and_plus_one_da
     plus_one = evaluate_nav_freshness(
         date(2026, 12, 31),
         now=datetime(2026, 12, 30, 1, 0, tzinfo=UTC),
-        holidays=[],
     )
     assert plus_one.status == "unknown"
     assert plus_one.reason_code == "NAV_EVIDENCE_CLOCK_SKEW"
@@ -1238,29 +1232,29 @@ def test_evaluate_nav_freshness_rejects_naive_clock_invalid_date_and_plus_one_da
 
 
 @pytest.mark.parametrize(
-    "bad_holidays",
+    ("out_of_coverage_now_utc", "expected_by_iso"),
     [
-        ["2026-12-29bad"],
-        ["bad"],
-        {"2026-12-29": True},
+        # Tue 2028-01-04 09:00 CST -> checks Mon 2028-01-03 (after 2027-12-31 coverage end)
+        (datetime(2028, 1, 4, 1, 0, tzinfo=UTC), "2028-01-04T00:25:00Z"),
+        # Mon 2024-01-01 09:00 CST -> checks Fri 2023-12-29 (before 2024-01-01 coverage start)
+        (datetime(2024, 1, 1, 1, 0, tzinfo=UTC), "2024-01-01T00:25:00Z"),
     ],
 )
-def test_invalid_offline_holiday_config_rejected_and_quality_refresh_publishes_fail_closed(
+def test_out_of_coverage_static_calendar_publishes_fail_closed_and_emits_incident(
     monkeypatch,
     tmp_path: Path,
-    bad_holidays,
+    out_of_coverage_now_utc: datetime,
+    expected_by_iso: str,
 ):
     from src.app.incident_service import IncidentService
-    from src.app.quality.nav_freshness import OfflineHolidayConfigError
-    from src.cli.runtime import build_offline_calendar
 
     data_dir = tmp_path / "data"
     artifact_path = data_dir / "quality" / "status.v1.json"
     receipt_store = FutuSyncEvidenceStore(data_dir / "futu_sync_receipts")
-    now_utc = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)  # Wed 2026-12-30 09:00 CST
+    in_coverage_now = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)  # Wed 2026-12-30 09:00 CST
 
-    # First publish a healthy green artifact with valid config so we prove bad config overwrites it
-    _configure_with_holidays(monkeypatch, tmp_path, holidays=["2026-01-01"])
+    # First publish a healthy green artifact inside coverage so we prove out-of-coverage overwrites it
+    _configure_with_holidays(monkeypatch, tmp_path)
     _forbid_opend_calendar(monkeypatch)
     _publish_receipt(receipt_store, _receipt(observed_at_utc="2026-12-30T00:11:00Z"))
     tue_nav = _final_nav_on(date(2026, 12, 29), observed_at_utc="2026-12-30T00:12:00Z")
@@ -1268,42 +1262,52 @@ def test_invalid_offline_holiday_config_rejected_and_quality_refresh_publishes_f
         get_latest_nav=lambda _account, *, fresh=False: tue_nav,
         audit_nav_history_duplicates=lambda account: {"success": True, "duplicate_group_count": 0},
     )
+    current_now = [in_coverage_now]
     service = PMQualityService(
         storage,
         receipt_store=receipt_store,
         artifact_store=QualityArtifactStore(artifact_path),
-        instance_id="holiday-test",
-        now_fn=lambda: now_utc,
+        instance_id="coverage-boundary-test",
+        now_fn=lambda: current_now[0],
     )
     green = service.refresh(accounts=["lx"])
     assert {item["dataset_id"]: item["status"] for item in green["datasets"]}["pm.nav"] == "trusted"
 
-    # Now switch nav.holidays to a malformed value
-    cfg_path = tmp_path / "config.yaml"
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    cfg["nav"] = {"holidays": bad_holidays}
-    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    config.reload_config()
+    # Now advance/move clock outside static coverage (2024-2027)
+    current_now[0] = out_of_coverage_now_utc
+    _publish_receipt(
+        receipt_store,
+        _receipt(
+            observed_at_utc=(
+                out_of_coverage_now_utc.replace(hour=0, minute=11, second=0)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+        ),
+    )
 
-    # 1. Shared offline calendar builder strictly rejects bad holiday config (zero [:10] silent truncation)
-    with pytest.raises(OfflineHolidayConfigError):
-        build_offline_calendar()
-
-    # 2. PMQualityService.refresh does NOT crash; atomically overwrites stale green artifact fail-closed
+    # 1. PMQualityService.refresh does NOT crash; atomically overwrites stale green artifact fail-closed
     published = service.refresh(accounts=["lx"])
     datasets = {item["dataset_id"]: item for item in published["datasets"]}
     assert datasets["pm.nav"]["status"] == "untrusted"
     assert datasets["pm.nav"]["reason_codes"] == ["NAV_CALENDAR_CONFIG_INVALID"]
     assert "nav_freshness:calendar_config_invalid" in datasets["pm.nav"]["blocked_by"]
     assert datasets["pm.nav"]["freshness"]["status"] == "unknown"
-    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == "2026-12-30T00:25:00Z"
-    assert "invalid" in datasets["pm.nav"]["checks"][0]["message"].lower()
+    assert datasets["pm.nav"]["freshness"]["expected_by_utc"] == expected_by_iso
+    assert datasets["pm.nav"]["extensions"]["pm"]["expected_nav_date"] is None
+    assert "calendar_out_of_coverage" in (
+        datasets["pm.nav"]["extensions"]["pm"].get("calendar_error") or ""
+    )
+    assert "unavailable" in datasets["pm.nav"]["checks"][0]["message"].lower()
     assert service.read_published() == published
 
-    # 3. IncidentService emits NAV_CALENDAR_CONFIG_INVALID anchored to 08:25 CST window (never swallowed)
-    incidents = IncidentService(data_dir=data_dir, now_utc_factory=lambda: now_utc).list_incidents()
+    # 2. IncidentService emits NAV_CALENDAR_CONFIG_INVALID anchored to 08:25 CST window (never swallowed)
+    incidents = IncidentService(
+        data_dir=data_dir,
+        now_utc_factory=lambda: out_of_coverage_now_utc,
+    ).list_incidents()
     cal_inc = [item for item in incidents["incidents"] if item["error_code"] == "NAV_CALENDAR_CONFIG_INVALID"]
     assert len(cal_inc) == 1
-    assert cal_inc[0]["occurred_at"] == "2026-12-30T00:25:00.000000Z"
+    assert cal_inc[0]["occurred_at"] == expected_by_iso.replace("Z", ".000000Z")
     assert cal_inc[0]["account"] == "lx"
-    assert "invalid" in (cal_inc[0].get("error_reason") or "").lower()
+    assert "unavailable" in (cal_inc[0].get("error_reason") or "").lower()

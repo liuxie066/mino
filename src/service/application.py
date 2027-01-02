@@ -1781,20 +1781,12 @@ class PortfolioService:
         )
 
     def sync_status_service(self, **kwargs: Any):
-        from src import config as _cfg
-        from src.app.business_calendar_service import BusinessCalendarService
+        from src.app.quality.nav_freshness import load_offline_nav_calendar
         from src.app.sync_status_service import SyncStatusService
 
         calendar = kwargs.pop("calendar", None)
         if calendar is None:
-            raw_cal = str(_cfg.get("nav.calendar_source") or "").strip().lower()
-            futu_profiles = dict(_cfg.get("futu.profiles") or {})
-            if raw_cal in {"static", "exchange_static", "static_exchange_calendar"} or (
-                not raw_cal
-                and getattr(self.storage, "backend_name", None) == "sqlite"
-                and not futu_profiles
-            ):
-                calendar = BusinessCalendarService.from_static_exchange_calendar()
+            calendar = load_offline_nav_calendar()
         now_utc_factory = kwargs.pop("now_utc_factory", self._now_utc_factory)
         if now_utc_factory is not None:
             kwargs["now_utc_factory"] = now_utc_factory

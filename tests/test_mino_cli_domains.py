@@ -1266,30 +1266,33 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     rc_qs = cli_main(["quality", "status", "--account", "acct-b", "--json"], service=svc)
     qs_out = json.loads(capsys.readouterr().out)
     assert rc_qs == 0
-    assert qs_out["data"]["calendar_basis"] == "offline_weekday_heuristic"
-    assert qs_out["data"]["calendar_verified"] is False
+    assert qs_out["data"]["calendar_basis"] == "static_exchange_calendar"
+    assert qs_out["data"]["calendar_verified"] is True
+    assert qs_out["meta"]["calendar_verified"] is True
+    assert qs_out["data"]["expected_nav_date"] == "2025-12-31"
     nav_check = next(c for c in qs_out["data"]["checks"] if c["domain"] == "nav")
     assert nav_check["blockers"] == []
-    assert nav_check["status"] == "ok"  # NOT asserted as confirmed missing-NAV blocker/stale!
-    assert any(g["code"] == "UNVERIFIED_WEEKDAY_GAP" and g["confirmed"] is False for g in nav_check["gaps"])
-    assert any(w["code"] == "OFFLINE_CALENDAR_UNVERIFIED" for w in qs_out["warnings"])
+    assert nav_check["status"] == "ok"
+    assert nav_check["gaps"] == []
+    assert qs_out["warnings"] == []
 
     rc_qc = cli_main(["quality", "check", "--account", "acct-b", "--json"], service=svc)
     qc_out = json.loads(capsys.readouterr().out)
     assert rc_qc == 0
     assert qc_out["data"]["blockers"] == []
-    assert qc_out["data"]["calendar_verified"] is False
+    assert qc_out["data"]["calendar_basis"] == "static_exchange_calendar"
+    assert qc_out["data"]["calendar_verified"] is True
 
     # 1b. performance nav / return / drawdown / attribution across 2025-12-31 .. 2026-01-02
+    #     2026-01-01 is closed across CN/HK/US in the static calendar -> ZERO gaps!
     rc_pn = cli_main(["performance", "nav", "--account", "acct-a", "--from", "2025-12-31", "--to", "2026-01-02", "--json"], service=svc)
     pn_out = json.loads(capsys.readouterr().out)
     assert rc_pn == 0
     assert pn_out["status"] == "ok"
-    assert pn_out["data"]["calendar_basis"] == "offline_weekday_heuristic"
-    assert pn_out["data"]["calendar_verified"] is False
-    assert pn_out["data"]["gaps"][0]["code"] == "UNVERIFIED_WEEKDAY_GAP"
-    assert pn_out["data"]["gaps"][0]["confirmed"] is False
-    assert pn_out["data"]["gaps"][0]["dates"] == ["2026-01-01"]
+    assert pn_out["data"]["calendar_basis"] == "static_exchange_calendar"
+    assert pn_out["data"]["calendar_verified"] is True
+    assert pn_out["meta"]["calendar_verified"] is True
+    assert pn_out["data"]["gaps"] == []
 
     rc_pr = cli_main(["performance", "return", "--account", "acct-a", "--from", "2026-01-01", "--to", "2026-01-02", "--json"], service=svc)
     pr_out = json.loads(capsys.readouterr().out)
@@ -1297,7 +1300,7 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     assert pr_out["status"] == "ok"
     assert pr_out["data"]["pnl"] == "2000.00"
     assert pr_out["data"]["return_rate"] == "0.020000"
-    assert pr_out["data"]["gaps"][0]["code"] == "UNVERIFIED_WEEKDAY_GAP"
+    assert pr_out["data"]["gaps"] == []
 
     rc_pd = cli_main(["performance", "drawdown", "--account", "acct-a", "--from", "2025-12-31", "--to", "2026-01-02", "--json"], service=svc)
     pd_out = json.loads(capsys.readouterr().out)
@@ -1311,10 +1314,10 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
 
     assert calls == [], f"Unexpected OpenD calendar calls: {calls}"
 
-    # 2. When nav.holidays configures 2026-01-01 locally, ZERO gaps are emitted across the holiday!
+    # 2. Legacy nav.holidays in config.yaml is ignored (cannot exempt open US/HK days or crash offline CLI)
     cfg_path = Path(env["MINO_CONFIG_FILE"])
     cfg_path.write_text(
-        cfg_path.read_text(encoding="utf-8") + "nav:\n  holidays:\n    - '2026-01-01'\n",
+        cfg_path.read_text(encoding="utf-8") + "nav:\n  holidays:\n    - '2026-01-02'\n",
         encoding="utf-8",
     )
     app_config.reload_config()
@@ -1322,7 +1325,8 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     rc_qs_hol = cli_main(["quality", "status", "--account", "acct-b", "--json"], service=svc)
     qs_hol = json.loads(capsys.readouterr().out)
     assert rc_qs_hol == 0
-    assert qs_hol["data"]["calendar_basis"] == "offline_configured_holidays"
+    assert qs_hol["data"]["calendar_basis"] == "static_exchange_calendar"
+    assert qs_hol["data"]["calendar_verified"] is True
     nav_check_hol = next(c for c in qs_hol["data"]["checks"] if c["domain"] == "nav")
     assert nav_check_hol["gaps"] == []
     assert qs_hol["warnings"] == []
@@ -1330,7 +1334,8 @@ def test_offline_calendar_blocks_opend_and_handles_cross_holiday_honestly(
     rc_pn_hol = cli_main(["performance", "nav", "--account", "acct-a", "--from", "2025-12-31", "--to", "2026-01-02", "--json"], service=svc)
     pn_hol = json.loads(capsys.readouterr().out)
     assert rc_pn_hol == 0
-    assert pn_hol["data"]["calendar_basis"] == "offline_configured_holidays"
+    assert pn_hol["data"]["calendar_basis"] == "static_exchange_calendar"
+    assert pn_hol["data"]["calendar_verified"] is True
     assert pn_hol["data"]["gaps"] == []
     assert calls == []
 

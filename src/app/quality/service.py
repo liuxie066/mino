@@ -23,9 +23,7 @@ from .futu_evidence import (
     source_receipt_complete,
 )
 from .nav_freshness import (
-    OfflineHolidayConfigError,
     evaluate_nav_freshness,
-    invalid_calendar_nav_freshness,
     load_offline_nav_calendar,
     nav_observed_at_utc,
 )
@@ -79,12 +77,7 @@ class PMQualityService:
         observed_at = _iso(now)
         normalized_accounts = list(dict.fromkeys(str(item).strip().lower() for item in accounts))
         mapping_states = resolve_account_mappings(normalized_accounts)
-        nav_calendar: BusinessCalendarService | None = None
-        nav_calendar_error: str | None = None
-        try:
-            nav_calendar = load_offline_nav_calendar()
-        except OfflineHolidayConfigError as exc:
-            nav_calendar_error = str(exc)
+        nav_calendar = load_offline_nav_calendar()
         datasets = []
         runtime_checks = []
         for account in normalized_accounts:
@@ -97,7 +90,6 @@ class PMQualityService:
                     observed_at,
                     now=now,
                     nav_calendar=nav_calendar,
-                    nav_calendar_error=nav_calendar_error,
                     receipt=receipt,
                     freshness=freshness,
                     mapping_state=mapping_state,
@@ -173,7 +165,6 @@ class PMQualityService:
         *,
         now: datetime,
         nav_calendar: BusinessCalendarService | None,
-        nav_calendar_error: str | None,
         receipt: dict[str, Any] | None,
         freshness: ReceiptFreshness,
         mapping_state: dict[str, Any],
@@ -241,7 +232,6 @@ class PMQualityService:
             },
             now=now,
             nav_calendar=nav_calendar,
-            nav_calendar_error=nav_calendar_error,
         )
         nav_history = self._nav_history_dataset(account, observed_at)
         if nav_history["status"] != "trusted" and nav_dataset["status"] == "trusted":
@@ -552,7 +542,6 @@ class PMQualityService:
         *,
         now: datetime,
         nav_calendar: BusinessCalendarService | None,
-        nav_calendar_error: str | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         try:
             latest = self._read_latest_nav(account)
@@ -560,19 +549,12 @@ class PMQualityService:
             latest = None
         details = dict(_value(latest, "details", {}) or {})
         valuation_quality = details.get("valuation_quality") or {}
-        if nav_calendar_error is not None:
-            nav_freshness = invalid_calendar_nav_freshness(
-                _value(latest, "date") if latest else None,
-                now=now,
-                observed_at_utc=nav_observed_at_utc(details),
-            )
-        else:
-            nav_freshness = evaluate_nav_freshness(
-                _value(latest, "date") if latest else None,
-                now=now,
-                observed_at_utc=nav_observed_at_utc(details),
-                calendar=nav_calendar,
-            )
+        nav_freshness = evaluate_nav_freshness(
+            _value(latest, "date") if latest else None,
+            now=now,
+            observed_at_utc=nav_observed_at_utc(details),
+            calendar=nav_calendar,
+        )
         clock_skew = nav_freshness.reason_code == "NAV_EVIDENCE_CLOCK_SKEW"
         nav_date_label = (
             nav_freshness.latest_nav_date.isoformat()
@@ -647,6 +629,7 @@ class PMQualityService:
             usable_for=["official_nav"] if gate["status"] == "trusted" else [],
             freshness=nav_freshness.as_payload(fallback_observed_at_utc=observed_at),
         )
+        effective_calendar_error = nav_freshness.calendar_error
         if gate["reason_code"] == "NAV_EVIDENCE_STALE" and nav_freshness.latest_nav_date is not None and nav_freshness.expected_nav_date is not None:
             nav["checks"][0]["message"] = (
                 f"pm.nav is stale: latest NAV date {nav_freshness.latest_nav_date.isoformat()} "
@@ -657,9 +640,9 @@ class PMQualityService:
                 f"pm.nav clock skew: latest NAV date {nav_freshness.latest_nav_date.isoformat()} "
                 "is strictly after today's Asia/Shanghai date."
             )
-        elif gate["reason_code"] == "NAV_CALENDAR_CONFIG_INVALID" and nav_calendar_error:
+        elif gate["reason_code"] == "NAV_CALENDAR_CONFIG_INVALID" and effective_calendar_error:
             nav["checks"][0]["message"] = (
-                f"pm.nav offline holiday calendar config is invalid: {nav_calendar_error}"
+                f"pm.nav offline trading calendar is unavailable: {effective_calendar_error}"
             )
         pm_extensions: dict[str, Any] = {
             "latest_nav_date": (
@@ -674,8 +657,8 @@ class PMQualityService:
             ),
             "required_trigger_at_utc": _iso(nav_freshness.required_trigger_at_utc),
         }
-        if nav_calendar_error is not None:
-            pm_extensions["calendar_error"] = nav_calendar_error
+        if effective_calendar_error is not None:
+            pm_extensions["calendar_error"] = effective_calendar_error
         nav["extensions"] = {"pm": pm_extensions}
         return [prices, fx], nav
 
