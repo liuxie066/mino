@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.57 - 2027-01-02
+
+- Switch offline quality freshness, CLI quality/performance, and read-side `SyncStatusService` defaults to the built-in authoritative static CN/HK/US exchange calendar (`2024-01-01..2027-12-31`, zero OpenD / network I/O) and remove retired `nav.holidays` / `calendar.holidays` read-side consumers (#220).
+- Fail closed with `NAV_CALENDAR_CONFIG_INVALID` and `calendar_verified=false` whenever any window day, traversed day (including weekends), `latest_nav_date`, or requested performance range exceeds verified static coverage, and guard `date.max` iteration against overflow (#220).
+- Re-evaluate persisted `pm.nav` quality artifacts locally on read across `quality` CLI and `IncidentService` without triggering refresh—clearing legacy false-positive `NAV_EVIDENCE_STALE` while preserving all non-freshness blockers, flagging single-market misses, and rejecting unverified missing-date/timestamp artifacts (#220).
+
 ## 0.2.56 - 2026-12-31
 
 - Fix US batch quote `TypeError` by removing the stale `canonical_names` argument from the `fetch_us_batch` call site (#218).
