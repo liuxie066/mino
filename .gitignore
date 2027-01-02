@@ -13,6 +13,7 @@ __pycache__/
 
 # 测试/IDE
 .pytest_cache/
+.hypothesis/
 .DS_Store
 .vscode/
 

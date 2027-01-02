@@ -25,13 +25,13 @@ Mino 投资组合管理工具，以唯一 `mino` CLI + 本地 HTTP 服务完成�
 ## 安装、启动与构建
 
 以下从仓库根目录执行。Python 以 CI 的 **3.12** 为验证基线；依赖来源为
-`requirements.txt`，pytest 由 CI 额外安装，Ruff 是本文件要求的本地开发检查工具。
+`requirements.txt`，`pytest` 由 CI 额外安装，`ruff` 与 `hypothesis` 均为本地开发/测试工具（仅用于开发测试，不写入 `requirements.txt` 或 Release 运行包）。
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements.txt pytest ruff
+python -m pip install -r requirements.txt pytest ruff hypothesis
 ./mino admin config init                         # 预览，不覆盖已有配置
 ./mino admin config init --apply --confirm       # 仅在首次创建配置时执行
 ./mino admin ls                                  # 本地配置/环境摘要，不连接外部服务
