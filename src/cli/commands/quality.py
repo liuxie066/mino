@@ -6,7 +6,13 @@ from datetime import UTC, date, datetime
 from typing import Any, Mapping, Optional
 
 from src import config
-from src.app.quality.nav_freshness import latest_required_nav_window
+from src.app.business_calendar_service import TradingCalendarUnavailableError
+from src.app.quality.nav_freshness import (
+    latest_required_nav_window,
+    reevaluate_artifact_nav_dataset,
+    resolve_expected_nav_date_strict,
+)
+from src.domain.nav.exchange_calendar import CalendarUnavailableError
 
 from ..formatting import render_csv, render_key_values, render_table
 from ..runtime import CliError, build_offline_calendar
@@ -269,7 +275,7 @@ def _classify_gap_domain(gap_code: str) -> str:
         return "fx"
     if "EFFECT" in code or "COMPENSATION" in code or "CASH_FLOW" in code:
         return "cash_flows"
-    if "NAV" in code or code == "UNVERIFIED_WEEKDAY_GAP":
+    if "NAV" in code:
         return "nav"
     if "PRICE" in code:
         return "prices"
@@ -278,28 +284,59 @@ def _classify_gap_domain(gap_code: str) -> str:
     return "holdings"
 
 
-def _normalize_offline_gap(gap: Mapping[str, Any], cal_meta: Mapping[str, Any]) -> dict[str, Any]:
-    """Never assert an unverified offline weekday gap as a confirmed missing-NAV warning/blocker."""
-    code = str(gap.get("code") or "")
-    if code == "NAV_BEHIND_BUSINESS_DAY" and not bool(cal_meta.get("calendar_verified", False)):
-        details = dict(gap.get("details") or {})
-        return {
-            "code": "UNVERIFIED_WEEKDAY_GAP",
-            "original_code": "NAV_BEHIND_BUSINESS_DAY",
-            "severity": "info",
-            "confirmed": False,
-            "message": (
-                f"latest NAV date {details.get('latest_nav_date')} precedes offline heuristic weekday "
-                f"{details.get('expected_nav_date')}; without an authoritative 3-market holiday schedule, "
-                "this may be a market-wide holiday and is not asserted as a confirmed missing-NAV blocker"
-            ),
-            "details": {
-                **details,
-                "calendar_basis": cal_meta.get("calendar_basis"),
-                "calendar_verified": False,
-            },
-        }
-    return dict(gap)
+def _reevaluate_artifact_datasets(
+    quality_artifact: Mapping[str, Any],
+    *,
+    offline_cal: Any,
+) -> tuple[list[Any], dict[str, bool], dict[str, str]]:
+    """Return locally re-evaluated artifact datasets plus per-account pm.nav verification maps."""
+    datasets = (
+        quality_artifact.get("datasets")
+        if isinstance(quality_artifact.get("datasets"), list)
+        else []
+    )
+    artifact_obs = (
+        quality_artifact.get("observed_at_utc")
+        or quality_artifact.get("generated_at")
+        or quality_artifact.get("checked_at_utc")
+    )
+    siblings_by_account: dict[str, list[Mapping[str, Any]]] = {}
+    for ds in datasets:
+        if not isinstance(ds, Mapping):
+            continue
+        scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
+        acc = str(scope.get("account") or "").strip()
+        siblings_by_account.setdefault(acc, []).append(ds)
+
+    rewritten: list[Any] = []
+    verified_by_account: dict[str, bool] = {}
+    cal_errors_by_account: dict[str, str] = {}
+    for ds in datasets:
+        if isinstance(ds, Mapping) and str(ds.get("dataset_id") or "").strip() == "pm.nav":
+            scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
+            acc = str(scope.get("account") or "").strip()
+            sibs = [other for other in siblings_by_account.get(acc, ()) if other is not ds]
+            reeval = reevaluate_artifact_nav_dataset(
+                ds,
+                artifact_observed_at=artifact_obs,
+                sibling_datasets=sibs,
+                calendar=offline_cal,
+            )
+            rewritten.append(reeval.dataset)
+            if acc:
+                prev = verified_by_account.get(acc, True)
+                verified_by_account[acc] = prev and reeval.calendar_verified
+                if (
+                    reeval.freshness is not None
+                    and reeval.freshness.reason_code == "NAV_CALENDAR_CONFIG_INVALID"
+                ):
+                    cal_errors_by_account[acc] = (
+                        reeval.freshness.calendar_error
+                        or "offline trading calendar outside verified static coverage"
+                    )
+        else:
+            rewritten.append(ds)
+    return rewritten, verified_by_account, cal_errors_by_account
 
 
 _EVIDENCE_REF_ID_KEYS: tuple[str, ...] = (
@@ -365,19 +402,24 @@ def _artifact_nav_expected_date(
 ) -> Optional[str]:
     if not isinstance(quality_artifact, Mapping) or offline_cal is None:
         return None
-    datasets = quality_artifact.get("datasets")
+    datasets, _, _ = _reevaluate_artifact_datasets(
+        quality_artifact,
+        offline_cal=offline_cal,
+    )
     nav_ds: Optional[Mapping[str, Any]] = None
-    if isinstance(datasets, list):
-        for ds in datasets:
-            if not isinstance(ds, Mapping):
-                continue
-            if str(ds.get("dataset_id") or "").strip() != "pm.nav":
-                continue
-            scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
-            if str(scope.get("account") or "").strip() == account_id:
-                nav_ds = ds
-                break
+    for ds in datasets:
+        if not isinstance(ds, Mapping):
+            continue
+        if str(ds.get("dataset_id") or "").strip() != "pm.nav":
+            continue
+        scope = ds.get("scope") if isinstance(ds.get("scope"), Mapping) else {}
+        if str(scope.get("account") or "").strip() == account_id:
+            nav_ds = ds
+            break
     if nav_ds is not None:
+        reasons = nav_ds.get("reason_codes") if isinstance(nav_ds.get("reason_codes"), list) else []
+        if "NAV_CALENDAR_CONFIG_INVALID" in reasons:
+            return None
         ext = nav_ds.get("extensions")
         pm_ext = ext.get("pm") if isinstance(ext, Mapping) else None
         raw_exp = pm_ext.get("expected_nav_date") if isinstance(pm_ext, Mapping) else None
@@ -402,8 +444,11 @@ def _artifact_nav_expected_date(
         return None
     if obs_dt.tzinfo is None:
         return None
-    window = latest_required_nav_window(obs_dt.astimezone(UTC))
-    return offline_cal.previous_business_day(before=window.run_day).isoformat()
+    try:
+        window = latest_required_nav_window(obs_dt.astimezone(UTC))
+        return resolve_expected_nav_date_strict(offline_cal, run_day=window.run_day).isoformat()
+    except (TradingCalendarUnavailableError, CalendarUnavailableError):
+        return None
 
 
 def _artifact_nav_blockers(
@@ -411,12 +456,18 @@ def _artifact_nav_blockers(
     *,
     account_id: str,
     nav_up_to_date: bool,
+    offline_cal: Any = None,
 ) -> list[dict[str, Any]]:
     if not isinstance(quality_artifact, Mapping):
         return []
-    datasets = quality_artifact.get("datasets")
-    if not isinstance(datasets, list):
-        return []
+    if offline_cal is not None:
+        datasets, _, _ = _reevaluate_artifact_datasets(
+            quality_artifact,
+            offline_cal=offline_cal,
+        )
+    else:
+        raw_ds = quality_artifact.get("datasets")
+        datasets = raw_ds if isinstance(raw_ds, list) else []
     blockers: list[dict[str, Any]] = []
     for ds in datasets:
         if not isinstance(ds, Mapping):
@@ -487,16 +538,14 @@ def _build_domain_checks(
     domains: list[str],
     checked_at_utc: str,
     quality_artifact: Optional[Mapping[str, Any]],
-    cal_meta: Mapping[str, Any],
     query_expected_nav_date: Optional[str] = None,
     offline_cal: Any = None,
-) -> tuple[list[dict[str, Any]], bool, dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     account_id = str(acc_report["account_id"])
-    raw_gaps = list(acc_report.get("gaps") or [])
-    normalized_gaps = [_normalize_offline_gap(g, cal_meta) for g in raw_gaps]
+    raw_gaps = [dict(g) for g in (acc_report.get("gaps") or [])]
 
     by_domain: dict[str, list[dict[str, Any]]] = {d: [] for d in VALID_QUALITY_DOMAINS}
-    for gap in normalized_gaps:
+    for gap in raw_gaps:
         dom = _classify_gap_domain(str(gap.get("code") or ""))
         by_domain.setdefault(dom, []).append(gap)
 
@@ -525,25 +574,16 @@ def _build_domain_checks(
             quality_artifact,
             account_id=account_id,
             nav_up_to_date=bool(acc_report.get("nav_up_to_date", False)),
+            offline_cal=offline_cal,
         )
         if artifact_nav_blockers:
             nav_gaps = by_domain.setdefault("nav", [])
-            if any(b.get("code") == "NAV_EVIDENCE_STALE" for b in artifact_nav_blockers):
-                nav_gaps[:] = [
-                    g for g in nav_gaps if g.get("code") != "UNVERIFIED_WEEKDAY_GAP"
-                ]
             existing_codes = {str(g.get("code") or "") for g in nav_gaps}
             for blocker in artifact_nav_blockers:
                 if str(blocker.get("code") or "") not in existing_codes:
                     nav_gaps.append(blocker)
                     existing_codes.add(str(blocker.get("code") or ""))
                     artifact_nav_merged = True
-
-    has_unverified_weekday_gap = any(
-        g.get("code") == "UNVERIFIED_WEEKDAY_GAP"
-        for dom_list in by_domain.values()
-        for g in dom_list
-    )
 
     if artifact_nav_merged:
         all_account_gaps = [g for dom_list in by_domain.values() for g in dom_list]
@@ -611,7 +651,7 @@ def _build_domain_checks(
             "blockers": blockers,
             "affected_metrics": _DOMAIN_AFFECTED_METRICS[dom] if (blockers or warnings or status == "unavailable") else [],
         })
-    return checks, has_unverified_weekday_gap, account_state
+    return checks, account_state
 
 
 def _render_quality_checks_table(envelope: Mapping[str, Any]) -> str:
@@ -779,16 +819,29 @@ def _build_artifact_fallback_checks(
     *,
     accounts: tuple[str, ...],
     domains: list[str],
-) -> tuple[list[dict[str, Any]], list[str], str, list[dict[str, Any]]]:
+    offline_cal: Any = None,
+) -> tuple[list[dict[str, Any]], list[str], str, list[dict[str, Any]], bool, Optional[str]]:
     """Project local quality/status.v1.json datasets into domain checks without remote storage calls.
 
+    - Pure-local re-evaluates ``pm.nav`` datasets with the authoritative static exchange calendar
+      so stale/false-positive/out-of-coverage legacy artifacts are corrected on read without
+      triggering any online refresh.
     - Unknown dataset IDs are NEVER mapped to holdings; they emit UNKNOWN_QUALITY_DATASET warning.
     - Trusted datasets with required_evidence_complete=false or empty evidence_refs are marked
       ``unavailable`` (QUALITY_EVIDENCE_INCOMPLETE), NEVER ``ok``.
     - Missing accounts or missing domain evidence are always marked ``unavailable`` with explicit
       gaps/warnings and are NEVER reported as ``ok`` or silent empty ``checks=[]``.
     """
-    datasets = quality_artifact.get("datasets") if isinstance(quality_artifact.get("datasets"), list) else []
+    if offline_cal is not None:
+        datasets, nav_verified_by_account, nav_cal_errors = _reevaluate_artifact_datasets(
+            quality_artifact,
+            offline_cal=offline_cal,
+        )
+    else:
+        raw_ds = quality_artifact.get("datasets")
+        datasets = raw_ds if isinstance(raw_ds, list) else []
+        nav_verified_by_account = {}
+        nav_cal_errors = {}
     observed_at = str(
         quality_artifact.get("observed_at_utc")
         or quality_artifact.get("generated_at")
@@ -915,11 +968,18 @@ def _build_artifact_fallback_checks(
                 reasons = ds.get("reason_codes") if isinstance(ds.get("reason_codes"), list) else []
                 code = str(reasons[0]) if reasons else f"{ds_status.upper() or 'UNHEALTHY'}"
                 severity = "blocker" if ds_status in {"untrusted", "unavailable"} else "warning"
+                ds_checks = ds.get("checks") if isinstance(ds.get("checks"), list) else []
+                first_msg = (
+                    ds_checks[0].get("message")
+                    if ds_checks and isinstance(ds_checks[0], Mapping)
+                    else None
+                )
                 gap_entry = {
                     "code": code,
                     "severity": severity,
                     "dataset_id": ds_id,
                     "status": ds_status,
+                    **({"message": str(first_msg)} if first_msg else {}),
                 }
                 dom_gaps.append(gap_entry)
                 if severity == "blocker":
@@ -944,7 +1004,39 @@ def _build_artifact_fallback_checks(
                 "blockers": blockers,
                 "affected_metrics": _DOMAIN_AFFECTED_METRICS[dom] if dom_gaps else [],
             })
-    return checks, target_accounts, observed_at, warnings
+
+    scoped_cal_error: Optional[str] = None
+    for acc in target_accounts:
+        if acc in nav_cal_errors:
+            scoped_cal_error = nav_cal_errors[acc]
+            break
+
+    # Verify calendar_verified honestly against scoped pm.nav re-evaluation & artifact window.
+    if offline_cal is None or not bool(getattr(offline_cal, "is_verified", False)):
+        cal_verified = False
+    elif scoped_cal_error is not None:
+        cal_verified = False
+    elif "nav" in domains:
+        cal_verified = bool(target_accounts) and all(
+            nav_verified_by_account.get(acc) is True for acc in target_accounts
+        )
+    else:
+        cal_verified = False
+        if observed_at:
+            try:
+                obs_dt = datetime.fromisoformat(observed_at.strip().replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                obs_dt = None
+            if obs_dt is not None and obs_dt.tzinfo is not None:
+                try:
+                    window = latest_required_nav_window(obs_dt.astimezone(UTC))
+                    resolve_expected_nav_date_strict(offline_cal, run_day=window.run_day)
+                    cal_verified = True
+                except (TradingCalendarUnavailableError, CalendarUnavailableError) as exc:
+                    scoped_cal_error = str(exc)
+                    cal_verified = False
+
+    return checks, target_accounts, observed_at, warnings, cal_verified, scoped_cal_error
 
 
 def _detect_storage_backend_without_init(service: Any) -> str:
@@ -959,6 +1051,7 @@ def _run_non_sqlite_artifact_quality(
     args: argparse.Namespace,
     service: Any,
     domains: list[str],
+    offline_cal: Any,
     cal_meta: Mapping[str, Any],
     storage_backend: str,
     command_name: str,
@@ -976,10 +1069,18 @@ def _run_non_sqlite_artifact_quality(
             status="unavailable",
         )
 
-    checks, resolved_accounts, checked_at, extra_warnings = _build_artifact_fallback_checks(
+    (
+        checks,
+        resolved_accounts,
+        checked_at,
+        extra_warnings,
+        effective_calendar_verified,
+        scoped_cal_error,
+    ) = _build_artifact_fallback_checks(
         quality_artifact,
         accounts=requested_accounts,
         domains=domains,
+        offline_cal=offline_cal,
     )
     if not resolved_accounts:
         raise CliError(
@@ -998,6 +1099,13 @@ def _run_non_sqlite_artifact_quality(
         },
         *extra_warnings,
     ]
+    if scoped_cal_error is not None:
+        warnings.append({
+            "code": "NAV_CALENDAR_CONFIG_INVALID",
+            "calendar_basis": cal_meta["calendar_basis"],
+            "calendar_verified": False,
+            "message": scoped_cal_error,
+        })
 
     all_blockers = [
         {"account_id": c["account_id"], "domain": c["domain"], **b}
@@ -1012,7 +1120,7 @@ def _run_non_sqlite_artifact_quality(
         "read_only": True,
         "quality": quality_verdict,
         "calendar_basis": cal_meta["calendar_basis"],
-        "calendar_verified": False,
+        "calendar_verified": effective_calendar_verified,
         "accounts": resolved_accounts,
         "domains": domains,
         "expected_nav_date": None,
@@ -1040,7 +1148,7 @@ def _run_non_sqlite_artifact_quality(
             "scope_mode": scope_mode,
             "read_only": True,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_calendar_verified,
         },
         warnings=tuple(warnings),
         status=overall_status,
@@ -1056,8 +1164,8 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
         getattr(args, "domains", None),
     )
 
-    # Strictly read-only & offline: uses local configured holidays only, NEVER connects OpenD
-    # and NEVER calls refresh_quality_status().
+    # Strictly read-only & offline: uses authoritative static exchange calendar only,
+    # NEVER connects OpenD and NEVER calls refresh_quality_status().
     offline_cal, cal_meta = build_offline_calendar()
     storage_backend = _detect_storage_backend_without_init(service)
 
@@ -1067,6 +1175,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
             args=args,
             service=service,
             domains=domains,
+            offline_cal=offline_cal,
             cal_meta=cal_meta,
             storage_backend=storage_backend,
             command_name="mino quality status",
@@ -1088,26 +1197,28 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
         run_date=effective_run_date,
     )
 
+    calendar_error = sync_report.get("calendar_error")
+    effective_calendar_verified = bool(cal_meta.get("calendar_verified", False)) and (
+        calendar_error is None
+    )
+
     checks: list[dict[str, Any]] = []
-    any_unverified_gap = False
     checked_at = str(sync_report.get("checked_at_utc") or "")
     expected_nav_date = sync_report.get("expected_nav_date")
     summary_payload = sync_report.get("summary")
 
     account_states: list[dict[str, Any]] = []
     for acc_rep in sync_report.get("accounts") or []:
-        acc_checks, acc_unverified, acc_state = _build_domain_checks(
+        acc_checks, acc_state = _build_domain_checks(
             acc_rep,
             domains=domains,
             checked_at_utc=checked_at,
             quality_artifact=quality_artifact,
-            cal_meta=cal_meta,
             query_expected_nav_date=expected_nav_date,
             offline_cal=offline_cal,
         )
         checks.extend(acc_checks)
         account_states.append(acc_state)
-        any_unverified_gap = any_unverified_gap or acc_unverified
     reconciled_summary = _reconcile_summary_with_merged_accounts(
         summary_payload,
         account_states=account_states,
@@ -1129,12 +1240,12 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
     else:
         overall_status = "ok" if quality_verdict in {"ok", "empty"} else "partial"
 
-    if any_unverified_gap and "nav" in domains:
+    if calendar_error is not None:
         warnings.append({
-            "code": "OFFLINE_CALENDAR_UNVERIFIED",
+            "code": "NAV_CALENDAR_CONFIG_INVALID",
             "calendar_basis": cal_meta["calendar_basis"],
             "calendar_verified": False,
-            "message": cal_meta["note"],
+            "message": str(calendar_error),
         })
 
     return CommandResult(
@@ -1142,7 +1253,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
             "read_only": True,
             "quality": quality_verdict,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_calendar_verified,
             "accounts": list(scope.accounts),
             "domains": domains,
             "expected_nav_date": expected_nav_date,
@@ -1156,7 +1267,7 @@ def _cmd_quality_status(args: argparse.Namespace, service: Any) -> CommandResult
             "scope_mode": scope.mode,
             "read_only": True,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_calendar_verified,
         },
         warnings=tuple(warnings),
         status=overall_status,
@@ -1176,6 +1287,7 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             args=args,
             service=service,
             domains=list(VALID_QUALITY_DOMAINS),
+            offline_cal=offline_cal,
             cal_meta=cal_meta,
             storage_backend=storage_backend,
             command_name="mino quality check",
@@ -1222,8 +1334,8 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     quality_artifact = service.quality_status()
     checked_at = ""
     expected_nav_date = None
+    calendar_error: Optional[str] = None
     checks: list[dict[str, Any]] = []
-    any_unverified_gap = False
     reconciled_summary: Any = None
     try:
         sync_svc = service.sync_status_service(calendar=offline_cal)
@@ -1237,20 +1349,19 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
         )
         checked_at = str(sync_report.get("checked_at_utc") or "")
         expected_nav_date = sync_report.get("expected_nav_date")
+        calendar_error = sync_report.get("calendar_error")
         account_states: list[dict[str, Any]] = []
         for acc_rep in sync_report.get("accounts") or []:
-            acc_checks, acc_unverified, acc_state = _build_domain_checks(
+            acc_checks, acc_state = _build_domain_checks(
                 acc_rep,
                 domains=list(VALID_QUALITY_DOMAINS),
                 checked_at_utc=checked_at,
                 quality_artifact=quality_artifact,
-                cal_meta=cal_meta,
                 query_expected_nav_date=expected_nav_date,
                 offline_cal=offline_cal,
             )
             checks.extend(acc_checks)
             account_states.append(acc_state)
-            any_unverified_gap = any_unverified_gap or acc_unverified
         reconciled_summary = _reconcile_summary_with_merged_accounts(
             sync_report.get("summary"),
             account_states=account_states,
@@ -1258,6 +1369,12 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     except Exception as exc:
         db_readable = False
         storage_error = storage_error or (str(exc) or exc.__class__.__name__)
+
+    effective_calendar_verified = (
+        bool(cal_meta.get("calendar_verified", False))
+        and (calendar_error is None)
+        and db_readable
+    )
 
     all_blockers = [
         {"account_id": c["account_id"], "domain": c["domain"], **b}
@@ -1293,12 +1410,12 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
     else:
         status = "ok" if quality_verdict in {"ok", "empty"} else "partial"
 
-    if any_unverified_gap:
+    if calendar_error is not None:
         warnings.append({
-            "code": "OFFLINE_CALENDAR_UNVERIFIED",
+            "code": "NAV_CALENDAR_CONFIG_INVALID",
             "calendar_basis": cal_meta["calendar_basis"],
             "calendar_verified": False,
-            "message": cal_meta["note"],
+            "message": str(calendar_error),
         })
 
     return CommandResult(
@@ -1306,7 +1423,7 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             "read_only": True,
             "quality": quality_verdict,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_calendar_verified,
             "storage": {
                 "backend": backend,
                 "readable": db_readable,
@@ -1327,7 +1444,7 @@ def _cmd_quality_check(args: argparse.Namespace, service: Any) -> CommandResult:
             "scope_mode": scope.mode,
             "read_only": True,
             "calendar_basis": cal_meta["calendar_basis"],
-            "calendar_verified": False,
+            "calendar_verified": effective_calendar_verified,
         },
         warnings=tuple(warnings),
         status=status,

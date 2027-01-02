@@ -14,6 +14,10 @@ from src import config
 from src.app.nav_history_receipt_service import _BLOCKING_STATUSES as NAV_BLOCKING_STATUSES
 from src.app.operation_state._base import OperationStateBase
 from src.app.business_calendar_service import CALENDAR_FAILURE_REASONS
+from src.app.quality.nav_freshness import (
+    load_offline_nav_calendar,
+    reevaluate_artifact_nav_dataset,
+)
 from src.domain.incidents import (
     DEFAULT_INCIDENTS_LIMIT,
     DEFAULT_INSTANCE_ID,
@@ -754,7 +758,40 @@ class IncidentService:
             )
 
         # B. Datasets (status in {"untrusted", "unavailable"}) — never read incidents[].status
-        for ds in datasets:
+        # Pure-local static-calendar re-evaluation of pm.nav datasets so legacy artifacts
+        # cannot emit false NAV_EVIDENCE_STALE, hide stale single-market misses, or bypass
+        # out-of-coverage NAV_CALENDAR_CONFIG_INVALID before the first post-upgrade refresh.
+        offline_nav_cal = load_offline_nav_calendar()
+        artifact_obs_raw = payload.get("observed_at_utc") or payload.get("generated_at")
+        siblings_by_account: dict[str, list[Mapping[str, Any]]] = {}
+        for ds_item in datasets:
+            if not isinstance(ds_item, Mapping):
+                continue
+            ds_scope = ds_item.get("scope") if isinstance(ds_item.get("scope"), Mapping) else {}
+            ds_acc = str(ds_scope.get("account") or "").strip()
+            siblings_by_account.setdefault(ds_acc, []).append(ds_item)
+
+        effective_datasets: list[Any] = []
+        for ds_item in datasets:
+            if isinstance(ds_item, Mapping) and str(ds_item.get("dataset_id") or "").strip() == "pm.nav":
+                ds_scope = ds_item.get("scope") if isinstance(ds_item.get("scope"), Mapping) else {}
+                ds_acc = str(ds_scope.get("account") or "").strip()
+                sibs = [
+                    other
+                    for other in siblings_by_account.get(ds_acc, ())
+                    if other is not ds_item
+                ]
+                reeval = reevaluate_artifact_nav_dataset(
+                    ds_item,
+                    artifact_observed_at=artifact_obs_raw,
+                    sibling_datasets=sibs,
+                    calendar=offline_nav_cal,
+                )
+                effective_datasets.append(reeval.dataset)
+            else:
+                effective_datasets.append(ds_item)
+
+        for ds in effective_datasets:
             if not isinstance(ds, Mapping):
                 continue
             ds_status = str(ds.get("status") or "").strip().lower()

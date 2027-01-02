@@ -73,6 +73,15 @@
   核实缺失必需元数据时无成功缓存发布；无 finality 的历史兼容路径仍按原约定工作。
 - **证据**：[回归测试](tests/test_nav_bulk_upsert_minimal.py)、[存储实现](src/feishu/repositories/nav_history_repository.py)。
 
+### 读写双侧交易日历必须共用单一权威口径并严格超界 fail-closed
+
+- **触发条件**：新增或修改离线质量门禁、CLI 状态检查、`SyncStatusService`、业绩缺口统计、`IncidentService` 产物读取，或引入/退役节假日配置键时。
+- **错误原因**：2027-01-02 08:25 CST 生产误报 `NAV_EVIDENCE_STALE`：写侧 `DailyNavJobService` 按三市场交易日历正确跳过全三市元旦休市 `2027-01-01`，但读侧 `load_offline_nav_calendar()` / `build_offline_calendar()` / `PerformanceQueryService` 仍读取已退役手工配置 `nav.holidays` / `calendar.holidays`（停留在 2026-10-07 且混入单市场假期），导致跨年误报与单市场假期漏报。R1 复核进一步检出：仅靠 `previous_business_day` 抛错会被先跳过周末的逻辑绕过（`2028-01-03`/`2028-01-01` 窗口日与 `2023-12-29` `latest_nav_date` 越界漏检）、升级后首刷前旧 `quality/status.v1.json` 产物未被本地重判、`performance return/attribution` 被实际锚点覆盖请求截止日、`SyncStatusService` 默认仍走 `futu_opend` 以及 `9999-12-31` 日期步进溢出。
+- **下次检查方式**：所有离线读侧（含 `load_offline_nav_calendar`、`build_offline_calendar`、`PerformanceQueryService`、`SyncStatusService` 默认路径）统一使用仓内权威静态 CN/HK/US 交易所日历（零 OpenD/网络），禁止重新引入手工 `holidays` 配置分支；静态日历覆盖核验（`2024-01-01..2027-12-31`）必须同时覆盖窗口日、回溯各日（含周末）、参与判断的 `latest_nav_date` 与业绩请求起止边界，并对 `date.max` 防溢出；读取历史 `quality/status.v1.json` 产物时必须经 `reevaluate_artifact_nav_dataset` 纯本地重判 `pm.nav`（保其他阻断、纠偏误报/漏报、拦截越界、缺证据不标 `calendar_verified=True`）。运行 `python3 -m pytest tests/test_offline_static_calendar_plan_a.py tests/test_pm_quality.py tests/test_mino_cli_domains.py -q`。
+- **证据**：[静态三市场日历](src/domain/nav/exchange_calendar.py)、
+  [离线新鲜度与产物重判](src/app/quality/nav_freshness.py)、
+  [方案 A 与 R1 反例回归测试](tests/test_offline_static_calendar_plan_a.py)。
+
 ## 工程实现
 
 ### 跨账户异步回读须以代际号拦截迟到响应
