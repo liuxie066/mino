@@ -421,14 +421,19 @@ class NavCalculator:
                     "nav > 0 and shares >= 0"
                 )
 
+        persisted_total_value_dec = cls.quantize_money(total_value_dec)
         if last_nav is not None:
-            shares_change_dec = cf_for_shares_dec / last_nav_nav_dec
-            shares_dec = last_nav_shares_dec + shares_change_dec
+            shares_change_dec = cls.quantize_money(cf_for_shares_dec / last_nav_nav_dec)
+            shares_dec = cls.quantize_money(last_nav_shares_dec + shares_change_dec)
         else:
-            shares_change_dec = cf_for_shares_dec
-            shares_dec = total_value_dec
+            shares_change_dec = cls.quantize_money(cf_for_shares_dec)
+            shares_dec = persisted_total_value_dec
 
-        nav_dec = (total_value_dec / shares_dec) if shares_dec > 0 else Decimal("1.0")
+        nav_dec = (
+            (persisted_total_value_dec / shares_dec)
+            if shares_dec > 0
+            else Decimal("1.0")
+        )
         if shares_dec <= 0 and total_value_dec > 0:
             import logging
             logging.getLogger(__name__).warning(
@@ -812,8 +817,7 @@ class NavCalculator:
                     cls.to_decimal(effective_cash_flow) / last_nav_nav_dec
                 )
                 expected_shares = cls.quantize_money(
-                    last_nav_shares_dec
-                    + cls.to_decimal(effective_cash_flow) / last_nav_nav_dec
+                    last_nav_shares_dec + expected_share_change
                 )
                 if not cls.money_equal(nav_share_change_dec, expected_share_change):
                     errors.append(
