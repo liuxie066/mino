@@ -749,3 +749,258 @@ def test_custom_nav_invalid_query(business, query):
     response = get(business[1], 'nav-history?' + query)
     assert response.status_code == 400
     assert response.json()['error_code'] == 'INVALID_REQUEST'
+
+
+def test_gap_static_calendar_coverage_bounds_and_extremes():
+    from datetime import date
+    from src.domain.nav.exchange_calendar import (
+        CalendarUnavailableError,
+        StaticExchangeCalendar,
+        StaticExchangeCalendarProvider,
+    )
+    from src.web.repository import gap
+
+    static_cal = StaticExchangeCalendar()
+
+    # 1. Cross-boundary weekend bridge (2027-12-31 Fri -> 2028-01-03 Mon):
+    #    classification stays weekend_bridge, but calendar_verified MUST be False (even with True hint)
+    for hint in (False, True):
+        res = gap('2027-12-31', '2028-01-03', calendar_verified_hint=hint, calendar=static_cal)
+        assert res == {
+            'gap_type': 'weekend_bridge',
+            'is_anomalous_gap': False,
+            'gap_dates': [],
+            'calendar_verified': False,
+            'previous_nav_date': '2027-12-31',
+        }
+
+    # 2. Pre-coverage start endpoint (2023-12-29 Fri -> 2024-01-02 Tue):
+    #    2024-01-01 is an in-coverage holiday, but 2023-12-29..2023-12-31 are out of coverage -> fail closed
+    for hint in (False, True):
+        res = gap('2023-12-29', '2024-01-02', calendar_verified_hint=hint, calendar=static_cal)
+        assert res == {
+            'gap_type': 'weekday_gap',
+            'is_anomalous_gap': True,
+            'gap_dates': ['2024-01-01'],
+            'calendar_verified': False,
+            'previous_nav_date': '2023-12-29',
+        }
+
+    # 3. Out-of-coverage consecutive weekdays (2028-01-03 -> 2028-01-04):
+    #    classification stays continuous, calendar_verified MUST be False (even with True hint)
+    for hint in (False, True):
+        res = gap('2028-01-03', '2028-01-04', calendar_verified_hint=hint, calendar=static_cal)
+        assert res == {
+            'gap_type': 'continuous',
+            'is_anomalous_gap': False,
+            'gap_dates': [],
+            'calendar_verified': False,
+            'previous_nav_date': '2028-01-03',
+        }
+
+    # 4. Out-of-coverage weekday gap (2028-01-03 -> 2028-01-05):
+    #    MUST NOT raise CalendarUnavailableError and hint MUST NOT bypass out-of-coverage
+    for hint in (False, True):
+        res = gap('2028-01-03', '2028-01-05', calendar_verified_hint=hint, calendar=static_cal)
+        assert res == {
+            'gap_type': 'weekday_gap',
+            'is_anomalous_gap': True,
+            'gap_dates': ['2028-01-04'],
+            'calendar_verified': False,
+            'previous_nav_date': '2028-01-03',
+        }
+
+    # 5. Single authority: uses StaticExchangeCalendar's actually held _provider.is_in_coverage
+    #    across both endpoints AND every intermediate day including weekends
+    narrow_cal = StaticExchangeCalendar(
+        provider=StaticExchangeCalendarProvider(
+            coverage_start=date(2026, 1, 1),
+            coverage_end=date(2026, 12, 31),
+        )
+    )
+    assert gap('2026-12-31', '2027-01-04', calendar_verified_hint=True, calendar=narrow_cal) == {
+        'gap_type': 'weekday_gap',
+        'is_anomalous_gap': True,
+        'gap_dates': ['2027-01-01'],
+        'calendar_verified': False,
+        'previous_nav_date': '2026-12-31',
+    }
+
+    seen_days = []
+
+    class WeekendHoleProvider(StaticExchangeCalendarProvider):
+        def is_in_coverage(self, day: date) -> bool:
+            seen_days.append(day)
+            if day == date(2026, 12, 12):  # Saturday hole inside otherwise-covered endpoints
+                return False
+            return super().is_in_coverage(day)
+
+    hole_cal = StaticExchangeCalendar(provider=WeekendHoleProvider())
+    hole_res = gap('2026-12-11', '2026-12-14', calendar_verified_hint=True, calendar=hole_cal)
+    assert hole_res == {
+        'gap_type': 'weekend_bridge',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'calendar_verified': False,
+        'previous_nav_date': '2026-12-11',
+    }
+    assert seen_days == [
+        date(2026, 12, 11),
+        date(2026, 12, 12),
+        date(2026, 12, 13),
+        date(2026, 12, 14),
+    ]
+
+    # 6. In-range behavior preserved
+    assert gap('2026-12-10', '2026-12-11', calendar=static_cal)['calendar_verified'] is True
+    assert gap('2026-12-11', '2026-12-14', calendar=static_cal) == {
+        'gap_type': 'weekend_bridge',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'calendar_verified': True,
+        'previous_nav_date': '2026-12-11',
+    }
+    assert gap('2026-12-31', '2027-01-04', calendar=static_cal) == {
+        'gap_type': 'holiday_bridge',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'holiday_dates': ['2027-01-01'],
+        'calendar_verified': True,
+        'previous_nav_date': '2026-12-31',
+    }
+    assert gap('2026-12-14', '2026-12-16', calendar_verified_hint=True, calendar=static_cal) == {
+        'gap_type': 'holiday_bridge',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'holiday_dates': ['2026-12-15'],
+        'calendar_verified': True,
+        'previous_nav_date': '2026-12-14',
+    }
+    assert gap('2026-12-16', '2026-12-18', calendar=static_cal) == {
+        'gap_type': 'weekday_gap',
+        'is_anomalous_gap': True,
+        'gap_dates': ['2026-12-17'],
+        'calendar_verified': False,
+        'previous_nav_date': '2026-12-16',
+    }
+
+    # 7. Extreme dates (date.max / date.min) must never raise OverflowError
+    assert gap('9999-12-30', '9999-12-31', calendar_verified_hint=True, calendar=static_cal) == {
+        'gap_type': 'continuous',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'calendar_verified': False,
+        'previous_nav_date': '9999-12-30',
+    }
+    assert gap('9999-12-29', '9999-12-31', calendar_verified_hint=True, calendar=static_cal) == {
+        'gap_type': 'weekday_gap',
+        'is_anomalous_gap': True,
+        'gap_dates': ['9999-12-30'],
+        'calendar_verified': False,
+        'previous_nav_date': '9999-12-29',
+    }
+    same_max = gap('9999-12-31', '9999-12-31', calendar_verified_hint=True, calendar=static_cal)
+    assert same_max['calendar_verified'] is False and same_max['is_anomalous_gap'] is False
+    assert gap('0001-01-01', '0001-01-02', calendar=static_cal) == {
+        'gap_type': 'continuous',
+        'is_anomalous_gap': False,
+        'gap_dates': [],
+        'calendar_verified': False,
+        'previous_nav_date': '0001-01-01',
+    }
+
+    # 8. No-calendar compatibility (calendar=None)
+    assert gap('2028-01-03', '2028-01-04', calendar=None)['calendar_verified'] is True
+    assert gap('2027-12-31', '2028-01-03', calendar=None)['calendar_verified'] is True
+    assert gap('2028-01-03', '2028-01-05', calendar_verified_hint=True, calendar=None)['gap_type'] == 'holiday_bridge'
+    assert gap('2028-01-03', '2028-01-05', calendar=None)['gap_type'] == 'weekday_gap'
+    assert gap('9999-12-30', '9999-12-31', calendar=None)['gap_type'] == 'continuous'
+    assert gap('9999-12-31', '9999-12-31', calendar=None)['is_anomalous_gap'] is False
+
+    # 9. Custom calendar without is_in_coverage raising CalendarUnavailableError fails closed
+    class UnavailableCalendar:
+        def explain(self, _day):
+            raise CalendarUnavailableError('out of coverage')
+
+    assert gap('2028-01-03', '2028-01-05', calendar=UnavailableCalendar()) == {
+        'gap_type': 'weekday_gap',
+        'is_anomalous_gap': True,
+        'gap_dates': ['2028-01-04'],
+        'calendar_verified': False,
+        'previous_nav_date': '2028-01-03',
+    }
+
+
+def test_navs_out_of_coverage_fail_closed_and_ui_payload(business):
+    settings, client = business
+    with sqlite3.connect(settings.sqlite_db_path) as db:
+        db.execute("DELETE FROM nav_history WHERE account='acct_primary'")
+        nav_rows = [
+            ('o1', 'acct_primary', '2023-12-29', '1000', '1000', '1.000000', '100', '900', '0', '{}'),
+            ('o2', 'acct_primary', '2024-01-02', '1050', '1000', '1.050000', '100', '950', '0', json.dumps({'calendar_verified': True})),
+            ('o3', 'acct_primary', '2026-12-31', '1100', '1000', '1.100000', '100', '1000', '0', '{}'),
+            ('o4', 'acct_primary', '2027-01-04', '1155', '1000', '1.155000', '100', '1055', '0', '{}'),
+            ('o5', 'acct_primary', '2027-12-31', '1200', '1000', '1.200000', '100', '1100', '0', '{}'),
+            ('o6', 'acct_primary', '2028-01-03', '1260', '1000', '1.260000', '100', '1160', '0', json.dumps({'trading_calendar_verified': True})),
+            ('o7', 'acct_primary', '2028-01-04', '1323', '1000', '1.323000', '100', '1223', '0', '{}'),
+            ('o8', 'acct_primary', '2028-01-06', '1389.15', '1000', '1.389150', '100', '1289.15', '0', json.dumps({'gap_calendar': {'all_intermediate_closed': True}})),
+        ]
+        for rid, acct, day, tv, sh, nv, cv, sv, fv, dj in nav_rows:
+            db.execute(
+                "INSERT INTO nav_history(record_id,account,date,total_value,shares,nav,cash_value,stock_value,fund_value,details_json,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, acct, day, tv, sh, nv, cv, sv, fv, dj, day + 'T00:15:00Z', day + 'T00:15:00Z'),
+            )
+
+    hist_resp = get(client, 'nav-history?range=all')
+    assert hist_resp.status_code == 200
+    hist = hist_resp.json()
+    by_date = {r['date']: r for r in hist['table_rows']}
+    series_by_date = {r['date']: r for r in hist['series']}
+
+    # 2023-12-29 -> 2024-01-02 (hint=True MUST NOT bypass pre-coverage endpoint)
+    assert by_date['2024-01-02']['gap_meta']['gap_type'] == 'weekday_gap'
+    assert by_date['2024-01-02']['gap_meta']['is_anomalous_gap'] is True
+    assert by_date['2024-01-02']['gap_meta']['calendar_verified'] is False
+    assert by_date['2024-01-02']['gap_meta']['gap_dates'] == ['2024-01-01']
+    assert by_date['2024-01-02']['daily_nav_change'] is None
+    assert by_date['2024-01-02']['metric_null_reasons']['daily_nav_change']['code'] == 'NON_CONSECUTIVE_WEEKDAY_GAP'
+
+    # 2026-12-31 -> 2027-01-04 (in-range New Year's holiday still verified & computes daily_nav_change)
+    assert by_date['2027-01-04']['gap_meta']['gap_type'] == 'holiday_bridge'
+    assert by_date['2027-01-04']['gap_meta']['calendar_verified'] is True
+    assert by_date['2027-01-04']['daily_nav_change'] == '0.050000'
+
+    # 2027-12-31 -> 2028-01-03 (weekend bridge crossing coverage end -> unverified, no misleading weekday gap label)
+    assert by_date['2028-01-03']['gap_meta']['gap_type'] == 'weekend_bridge'
+    assert by_date['2028-01-03']['gap_meta']['is_anomalous_gap'] is False
+    assert by_date['2028-01-03']['gap_meta']['calendar_verified'] is False
+    assert by_date['2028-01-03']['daily_nav_change'] is None
+    assert by_date['2028-01-03']['metric_null_reasons']['daily_nav_change']['code'] == 'CALENDAR_UNVERIFIED'
+    assert by_date['2028-01-03']['metric_null_reasons']['pnl']['code'] == 'NON_CONSECUTIVE_WEEKEND'
+    assert series_by_date['2028-01-03']['calendar_verified'] is False
+
+    # 2028-01-03 -> 2028-01-04 (consecutive out-of-coverage days -> continuous, unverified, daily_nav_change None)
+    assert by_date['2028-01-04']['gap_meta']['gap_type'] == 'continuous'
+    assert by_date['2028-01-04']['gap_meta']['is_anomalous_gap'] is False
+    assert by_date['2028-01-04']['gap_meta']['calendar_verified'] is False
+    assert by_date['2028-01-04']['daily_nav_change'] is None
+    assert by_date['2028-01-04']['metric_null_reasons']['daily_nav_change']['code'] == 'CALENDAR_UNVERIFIED'
+    assert by_date['2028-01-04']['metric_null_reasons']['pnl']['code'] == 'PNL_NULL_IN_RECORD'
+
+    # 2028-01-04 -> 2028-01-06 (out-of-coverage weekday gap with True hint -> fail closed, no CalendarUnavailableError)
+    assert by_date['2028-01-06']['gap_meta']['gap_type'] == 'weekday_gap'
+    assert by_date['2028-01-06']['gap_meta']['is_anomalous_gap'] is True
+    assert by_date['2028-01-06']['gap_meta']['calendar_verified'] is False
+    assert by_date['2028-01-06']['gap_meta']['gap_dates'] == ['2028-01-05']
+    assert by_date['2028-01-06']['daily_nav_change'] is None
+    assert by_date['2028-01-06']['metric_null_reasons']['daily_nav_change']['code'] == 'NON_CONSECUTIVE_WEEKDAY_GAP'
+
+    # Overview endpoint consumes the latest out-of-coverage row cleanly
+    ov_resp = get(client, 'overview')
+    assert ov_resp.status_code == 200
+    ov = ov_resp.json()
+    assert ov['latest_nav']['date'] == '2028-01-06'
+    assert ov['latest_nav']['daily_nav_change'] is None
+    assert ov['gap_meta']['calendar_verified'] is False
+    assert ov['gap_meta']['gap_type'] == 'weekday_gap'
+    assert ov['metric_null_reasons']['daily_nav_change']['code'] == 'NON_CONSECUTIVE_WEEKDAY_GAP'

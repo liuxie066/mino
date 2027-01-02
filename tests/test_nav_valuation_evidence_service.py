@@ -1126,3 +1126,103 @@ def test_futu_scheduled_capture_can_be_archived_and_replayed(tmp_path):
     saved = store.save(prepared)
     loaded = store.load(saved["valuation_ref"], expected_account="lx", expected_nav_date="2026-08-13")
     assert loaded["artifact"]["preparation"] == "futu_scheduled_capture"
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"source_run_id": ""}, "scope is incomplete"),
+        ({"source_effect_store_revision": ""}, "scope is incomplete"),
+        ({"expected_holdings_digest": "not-a-digest"}, "holdings digest is invalid"),
+        ({"expected_cash_flow_fingerprint": "not-a-digest"}, "cash-flow fingerprint is invalid"),
+        ({"valuation_as_of": "not-a-timestamp"}, "Invalid isoformat"),
+        ({"usdcny": "0"}, "USDCNY"),
+        ({"hkdcny": "-0.5"}, "HKDCNY"),
+        (
+            {
+                "write": True,
+                "confirm": False,
+                "source_run_id": "",
+                "source_effect_store_revision": "",
+            },
+            "write requires confirm and expected digest",
+        ),
+    ],
+)
+def test_historical_prepare_manual_input_validation_precedes_isolated_preview_context(
+    monkeypatch, overrides, match
+):
+    import tempfile
+    from src import config
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("disk or preview-context isolation must not be touched before pure input validation")
+
+    monkeypatch.setattr(config, "get_sqlite_db_path", _forbid)
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _forbid)
+    monkeypatch.setattr(
+        HistoricalNavValuationEvidenceService,
+        "_copy_sqlite_readonly",
+        staticmethod(_forbid),
+    )
+
+    service = HistoricalNavValuationEvidenceService(
+        storage=None,
+        portfolio=None,
+        evidence_store=object(),
+    )
+    monkeypatch.setattr(service, "_isolated_preview_context", _forbid)
+
+    kwargs = {
+        "account": "lx",
+        "nav_date": "2026-08-13",
+        "source_run_id": "daily-nav-job-source:lx",
+        "expected_holdings_digest": HOLDINGS_DIGEST,
+        "expected_cash_flow_fingerprint": CASH_FLOW_FINGERPRINT,
+        "source_effect_store_revision": "cfs_source",
+        "valuation_as_of": "2026-08-14T08:11:45+08:00",
+        "usdcny": "7.2",
+        "hkdcny": "0.92",
+    }
+    kwargs.update(overrides)
+
+    with pytest.raises(ValueError, match=match):
+        service.prepare(**kwargs)
+
+
+def test_historical_prepare_source_valuation_ref_preserves_isolated_preview_context(monkeypatch):
+    from contextlib import contextmanager
+
+    entered = []
+    delegated = {}
+
+    service = HistoricalNavValuationEvidenceService(
+        storage=None,
+        portfolio=None,
+        evidence_store=object(),
+    )
+
+    @contextmanager
+    def fake_ctx(*, write: bool):
+        entered.append(write)
+        yield ("iso_storage", "iso_portfolio", "iso_op", "iso_receipt")
+
+    def fake_prepare_from_ref(**kwargs):
+        delegated.update(kwargs)
+        return {"success": True, "status": "preview", "holdings_source": "source_valuation_ref"}
+
+    monkeypatch.setattr(service, "_isolated_preview_context", fake_ctx)
+    monkeypatch.setattr(service, "_prepare_from_source_valuation_ref", fake_prepare_from_ref)
+
+    result = service.prepare(
+        account="lx",
+        nav_date="2026-08-13",
+        source_valuation_ref="val-ref-123",
+    )
+    assert result["status"] == "preview"
+    assert entered == [False]
+    assert delegated["storage"] == "iso_storage"
+    assert delegated["portfolio"] == "iso_portfolio"
+    assert delegated["operation_state_store"] == "iso_op"
+    assert delegated["receipt_store"] == "iso_receipt"
+    assert delegated["source_valuation_ref"] == "val-ref-123"
